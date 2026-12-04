@@ -41,6 +41,7 @@ interface WorkerStatus {
   currentTask: string | null
   currentAccountName?: string
   accountCount: number
+  activeLocalCampaigns?: string[]
 }
 
 type PushEvent = (channel: string, data: any) => void
@@ -51,11 +52,14 @@ export class WorkerService {
   private taskCooldownTimer: NodeJS.Timeout | null = null
   private running = false
   private currentTask: string | null = null
+  private currentCampaignId: string | null = null
   private currentAccountName: string | undefined = undefined
   private taskQueue: TaskPayload[] = []
   private roundRobinIndex: Record<string, number> = {}
   private ipv6Available = false
   private localTimers: Record<string, NodeJS.Timeout> = {}
+  private cancelledCampaignIds: Set<string> = new Set()
+  private activeTaskContext: BrowserContext | null = null
   private activePlatformFilter: string | null = null
 
   private readonly ipv6Service = new Ipv6Service()
@@ -172,10 +176,47 @@ export class WorkerService {
     this.socket = null
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer)
     if (this.taskCooldownTimer) clearTimeout(this.taskCooldownTimer)
+
+    // Dừng toàn bộ lịch trình cục bộ đang hoạt động khi Worker dừng
+    for (const campaignId of Object.keys(this.localTimers)) {
+      clearInterval(this.localTimers[campaignId])
+      delete this.localTimers[campaignId]
+      this.cancelledCampaignIds.add(campaignId)
+    }
+    this.taskQueue = this.taskQueue.filter(t => {
+      const cid = t.campaignId || t.campaign?.id
+      return !cid || !cid.startsWith('local_')
+    })
+    if (this.currentCampaignId) {
+      this.cancelledCampaignIds.add(this.currentCampaignId)
+    }
+    if (this.activeTaskContext) {
+      void this.activeTaskContext.close().catch(() => {})
+    }
+
     this.nurturingService.stopNurturing()
     this.currentTask = null
+    this.currentCampaignId = null
     this.localProxyService.stop()
     this.pushEvent('worker:status', this.getStatus())
+  }
+
+  private getActiveLocalCampaigns(): string[] {
+    const active = new Set<string>(Object.keys(this.localTimers))
+    for (const task of this.taskQueue) {
+      const cid = task.campaignId || task.campaign?.id
+      if (cid && cid.startsWith('local_') && !this.cancelledCampaignIds.has(cid)) {
+        active.add(cid)
+      }
+    }
+    if (
+      this.currentCampaignId &&
+      this.currentCampaignId.startsWith('local_') &&
+      !this.cancelledCampaignIds.has(this.currentCampaignId)
+    ) {
+      active.add(this.currentCampaignId)
+    }
+    return Array.from(active)
   }
 
   getStatus(): WorkerStatus {
@@ -192,6 +233,7 @@ export class WorkerService {
       currentTask: this.currentTask,
       currentAccountName: this.currentAccountName,
       accountCount: accounts.length,
+      activeLocalCampaigns: this.getActiveLocalCampaigns(),
     }
   }
 
@@ -297,11 +339,13 @@ export class WorkerService {
     }
 
     const campaignId = config.id || (config.platform === 'THREADS' ? 'local_threads' : 'local_autopost')
+    this.cancelledCampaignIds.delete(campaignId)
     if (this.localTimers[campaignId]) {
       clearInterval(this.localTimers[campaignId])
     }
 
     const fireTask = () => {
+      if (this.cancelledCampaignIds.has(campaignId)) return
       this.taskQueue.push({
         id: `task_${Date.now()}`,
         campaignId,
@@ -317,6 +361,7 @@ export class WorkerService {
         ...config // Gắn luôn config (bao gồm metadata.postData)
       })
       console.log(`[LocalScheduler] Fired task cho ${campaignId} (${config.platform})`)
+      this.pushEvent('worker:status', this.getStatus())
       this.processNextTask()
     }
 
@@ -329,14 +374,29 @@ export class WorkerService {
       this.localTimers[campaignId] = setInterval(fireTask, intervalMs)
       console.log(`[LocalScheduler] Lên lịch lặp lại mỗi ${config.metadata.schedule.interval} phút`)
     }
+    this.pushEvent('worker:status', this.getStatus())
   }
 
   stopLocalCampaign(campaignId = 'local_autopost') {
     if (this.localTimers[campaignId]) {
       clearInterval(this.localTimers[campaignId])
       delete this.localTimers[campaignId]
-      console.log(`[LocalScheduler] Đã dừng lịch trình ${campaignId}`)
+      console.log(`[LocalScheduler] Đã dừng lịch trình lặp lại ${campaignId}`)
     }
+
+    this.cancelledCampaignIds.add(campaignId)
+    const beforeLen = this.taskQueue.length
+    this.taskQueue = this.taskQueue.filter(t => (t.campaignId || t.campaign?.id) !== campaignId)
+    if (beforeLen !== this.taskQueue.length) {
+      console.log(`[LocalScheduler] Đã xóa ${beforeLen - this.taskQueue.length} task chờ của ${campaignId}`)
+    }
+
+    if (this.currentCampaignId === campaignId && this.activeTaskContext) {
+      console.log(`[LocalScheduler] Đang đóng trình duyệt của tác vụ ${campaignId} đang chạy...`)
+      void this.activeTaskContext.close().catch(() => {})
+    }
+
+    this.pushEvent('worker:status', this.getStatus())
   }
 
   private async processNextTask() {
@@ -346,6 +406,11 @@ export class WorkerService {
       return
     }
     const task = this.taskQueue.shift()!
+    const taskCampaignId = task.campaignId || task.campaign?.id || null
+    if (taskCampaignId && this.cancelledCampaignIds.has(taskCampaignId)) {
+      console.log(`[Worker] Bỏ qua task ${task.id} vì lịch trình ${taskCampaignId} đã bị dừng`)
+      return this.processNextTask()
+    }
     if (this.activePlatformFilter && task.campaign?.platform !== this.activePlatformFilter) {
       console.log(`[Worker] Bỏ qua task ${task.id} (${task.campaign?.platform}) vì đang trong chế độ ưu tiên ${this.activePlatformFilter}`)
       return this.processNextTask()
@@ -364,6 +429,7 @@ export class WorkerService {
     }
 
     this.currentTask = task.id
+    this.currentCampaignId = taskCampaignId
     this.currentAccountName = undefined
     this.pushEvent('worker:status', this.getStatus())
     console.log(`▶️ Executing task ${task.id}: ${task.campaign.actionType}`)
@@ -454,7 +520,11 @@ export class WorkerService {
   }
 
   private finishTask() {
+    if (this.currentCampaignId && !this.localTimers[this.currentCampaignId]) {
+      this.cancelledCampaignIds.delete(this.currentCampaignId)
+    }
     this.currentTask = null
+    this.currentCampaignId = null
     this.currentAccountName = undefined
     this.pushEvent('worker:status', this.getStatus())
     if (this.taskQueue.length > 0) {
@@ -652,9 +722,15 @@ export class WorkerService {
     }
 
     const proxyUrl = bound ? 'http://127.0.0.1:8888' : undefined
+    const taskCampaignId = task.campaignId || task.campaign?.id
+    const shouldStop = () => !this.running || (Boolean(taskCampaignId) && this.cancelledCampaignIds.has(taskCampaignId!))
     const { context, page } = await this.createBrowserContext(account.id, proxyUrl)
+    this.activeTaskContext = context
 
     try {
+      if (shouldStop()) {
+        return false
+      }
       const platformDomain = task.campaign.platform === 'TIKTOK'
         ? '.tiktok.com'
         : (task.campaign.platform === 'THREADS' ? '.threads.net' : '.facebook.com')
@@ -707,6 +783,9 @@ export class WorkerService {
       }
 
       if (isLoginScreen) {
+        if (shouldStop()) {
+          return false
+        }
         console.error('❌ Session cookie hết hạn! Cập nhật status → CHECKPOINT')
         this.store.updateAccountStatus(account.id, 'CHECKPOINT')
         return false
@@ -719,11 +798,16 @@ export class WorkerService {
         }
       } catch {}
 
-      const result = await (executor as any).performAction(page, task, account, () => !this.running)
-      await page.waitForTimeout(5000)
+      const result = await (executor as any).performAction(page, task, account, shouldStop)
+      if (!shouldStop()) {
+        await page.waitForTimeout(5000).catch(() => {})
+      }
 
       return result
     } finally {
+      if (this.activeTaskContext === context) {
+        this.activeTaskContext = null
+      }
       // FIX #2: Với launchPersistentContext, context IS the browser → phải dùng context.close()
       // context.browser()?.close() sẽ trả về null và browser không bao giờ đóng gây memory leak
       await context.close().catch(() => {})

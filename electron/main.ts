@@ -733,6 +733,11 @@ function setupIpcHandlers(
     return { success: true }
   })
 
+  ipcMain.handle('campaign:stopLocal', async (_e, campaignId?: string) => {
+    workerService?.stopLocalCampaign(campaignId || 'local_autopost')
+    return { success: true }
+  })
+
   ipcMain.handle('campaign:cancel', async (_e, id: string) => {
     return campaignService.cancelCampaign(id)
   })

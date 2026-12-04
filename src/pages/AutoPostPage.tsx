@@ -22,6 +22,8 @@ export default function AutoPostPage({ addLog, session }: Props) {
   const [isAnonymous, setIsAnonymous] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{text: string, type: 'success' | 'error'} | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isScheduleActive, setIsScheduleActive] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
 
   useEffect(() => {
     (window as any).electronAPI?.getAutoPostConfig().then((config: any) => {
@@ -42,6 +44,18 @@ export default function AutoPostPage({ addLog, session }: Props) {
       console.error('Failed to load auto post config:', e);
       setIsLoaded(true);
     });
+
+    const syncStatus = (status: any) => {
+      const active = Boolean(status?.activeLocalCampaigns?.includes('local_autopost'));
+      setIsScheduleActive(active);
+    };
+
+    window.electronAPI?.getWorkerStatus?.().then(syncStatus).catch(() => {});
+    window.electronAPI?.on?.('worker:status', syncStatus);
+
+    return () => {
+      window.electronAPI?.off?.('worker:status', syncStatus);
+    };
   }, []);
 
   useEffect(() => {
@@ -114,8 +128,14 @@ export default function AutoPostPage({ addLog, session }: Props) {
         addLog(`❌ Lỗi: ${res.error}`, 'error');
         setStatusMsg({ text: `Lỗi: ${res.error}`, type: 'error' });
       } else {
+        setIsScheduleActive(true);
         addLog(`✅ Đã lên lịch thành công cho ${groups.length} từ khoá!`, 'success');
-        setStatusMsg({ text: `Đã lên lịch thành công cho ${groups.length} từ khoá! Cứ mỗi ${interval} phút Bot sẽ chạy 1 lần.`, type: 'success' });
+        setStatusMsg({
+          text: repeatEnabled
+            ? `Đã lên lịch thành công cho ${groups.length} từ khoá! Cứ mỗi ${interval} phút Bot sẽ chạy 1 lần.`
+            : `Đã kích hoạt chạy 1 lần cho ${groups.length} từ khoá!`,
+          type: 'success'
+        });
         // Khởi động bot luôn để người dùng thấy nó chạy
         await window.electronAPI?.startWorker?.();
       }
@@ -124,6 +144,22 @@ export default function AutoPostPage({ addLog, session }: Props) {
       setStatusMsg({ text: `Lỗi hệ thống: ${err.message}`, type: 'error' });
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleStopSchedule = async () => {
+    if (isStopping) return;
+    setIsStopping(true);
+    try {
+      await window.electronAPI?.stopLocalCampaign?.('local_autopost');
+      setIsScheduleActive(false);
+      addLog('⏹️ Đã dừng lịch trình Auto Post nhóm.', 'warning');
+      setStatusMsg({ text: 'Đã dừng lịch trình Auto Post thành công.', type: 'success' });
+    } catch (err: any) {
+      addLog(`❌ Lỗi khi dừng lịch trình: ${err.message}`, 'error');
+      setStatusMsg({ text: `Lỗi khi dừng lịch trình: ${err.message}`, type: 'error' });
+    } finally {
+      setIsStopping(false);
     }
   };
 
@@ -388,20 +424,63 @@ export default function AutoPostPage({ addLog, session }: Props) {
           </div>
         )}
 
-        <button 
-          type="button" 
-          onClick={handleSubmit}
-          disabled={isLoading}
-          style={{
-            marginTop: '10px', padding: '14px', background: 'linear-gradient(135deg, var(--accent), #a78bfa)',
-            border: 'none', borderRadius: 'var(--radius-sm)', color: '#fff', fontSize: '15px', fontWeight: 600,
-            cursor: isLoading ? 'not-allowed' : 'pointer', opacity: isLoading ? 0.7 : 1, boxShadow: '0 4px 20px var(--accent-glow)', transition: 'all 0.2s', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px'
-          }}
-          onMouseOver={(e) => !isLoading && (e.currentTarget.style.transform = 'translateY(-2px)')}
-          onMouseOut={(e) => !isLoading && (e.currentTarget.style.transform = 'translateY(0)')}
-        >
-          {isLoading ? '⏳ Đang xử lý...' : '🚀 Kích Hoạt Lịch Trình (Miễn Phí)'}
-        </button>
+        {isScheduleActive && (
+          <div style={{
+            padding: '10px 14px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'rgba(34, 211, 160, 0.1)',
+            border: '1px solid rgba(34, 211, 160, 0.3)',
+            color: 'var(--success)',
+            fontSize: '13px',
+            fontWeight: 500,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px'
+          }}>
+            <span>🟢</span>
+            <span>Lịch trình Auto Post đang hoạt động. Bấm &quot;Dừng Lịch Trình&quot; bất cứ lúc nào để huỷ ngay.</span>
+          </div>
+        )}
+
+        <div style={{ display: 'flex', gap: '12px', marginTop: '10px', flexWrap: 'wrap' }}>
+          <button 
+            type="button" 
+            onClick={handleSubmit}
+            disabled={isLoading || isStopping}
+            style={{
+              flex: 2, minWidth: '220px', padding: '14px', background: 'linear-gradient(135deg, var(--accent), #a78bfa)',
+              border: 'none', borderRadius: 'var(--radius-sm)', color: '#fff', fontSize: '15px', fontWeight: 600,
+              cursor: (isLoading || isStopping) ? 'not-allowed' : 'pointer', opacity: (isLoading || isStopping) ? 0.7 : 1, boxShadow: '0 4px 20px var(--accent-glow)', transition: 'all 0.2s', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px'
+            }}
+            onMouseOver={(e) => !(isLoading || isStopping) && (e.currentTarget.style.transform = 'translateY(-2px)')}
+            onMouseOut={(e) => !(isLoading || isStopping) && (e.currentTarget.style.transform = 'translateY(0)')}
+          >
+            {isLoading ? '⏳ Đang xử lý...' : (isScheduleActive ? '🔄 Chạy Lại Lịch Trình' : '🚀 Kích Hoạt Lịch Trình (Miễn Phí)')}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleStopSchedule}
+            disabled={!isScheduleActive || isStopping}
+            style={{
+              flex: 1, minWidth: '170px', padding: '14px',
+              background: isScheduleActive ? 'linear-gradient(135deg, #ef4444, #dc2626)' : 'rgba(239, 68, 68, 0.12)',
+              border: isScheduleActive ? 'none' : '1px solid rgba(239, 68, 68, 0.35)',
+              borderRadius: 'var(--radius-sm)',
+              color: isScheduleActive ? '#fff' : '#f87171',
+              fontSize: '15px', fontWeight: 600,
+              cursor: (!isScheduleActive || isStopping) ? 'not-allowed' : 'pointer',
+              opacity: (!isScheduleActive || isStopping) ? 0.5 : 1,
+              boxShadow: isScheduleActive ? '0 4px 16px rgba(239, 68, 68, 0.35)' : 'none',
+              transition: 'all 0.2s',
+              display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px'
+            }}
+            onMouseOver={(e) => isScheduleActive && !isStopping && (e.currentTarget.style.transform = 'translateY(-2px)')}
+            onMouseOut={(e) => isScheduleActive && !isStopping && (e.currentTarget.style.transform = 'translateY(0)')}
+          >
+            {isStopping ? '⏳ Đang dừng...' : '⏹️ Dừng Lịch Trình'}
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -29,8 +29,9 @@ export class FacebookExecutor implements IPlatformExecutor {
     this.scannerService = scanner;
   }
 
-  async performAction(page: Page, task: any, account?: any): Promise<boolean | string> {
+  async performAction(page: Page, task: any, account?: any, shouldStop?: () => boolean): Promise<boolean | string> {
     try {
+      if (shouldStop?.()) return false;
       const accountId = account?.id || 'default';
       // 1. Tráo đổi thân phận: Chuyển sang tư cách Page để làm bia đỡ đạn
       await this.switchToPageContext(page, accountId);
@@ -41,6 +42,8 @@ export class FacebookExecutor implements IPlatformExecutor {
         await page.goto(task.campaign.targetUrl, { waitUntil: 'domcontentloaded' });
         await this.automationService.wait(4000);
       }
+
+      if (shouldStop?.()) return false;
 
       const actionType = task.campaign.metadata?.realActionType || task.campaign.actionType;
       switch (actionType) {
@@ -58,10 +61,10 @@ export class FacebookExecutor implements IPlatformExecutor {
           return await this.clickFollowButton(page)
 
         case 'SHARE_GROUP':
-          return await this.shareToGroup(page, task, accountId)
+          return await this.shareToGroup(page, task, accountId, shouldStop)
 
         case 'POST_GROUP':
-          return await this.postToGroup(page, task, accountId)
+          return await this.postToGroup(page, task, accountId, shouldStop)
 
         case 'COMMENT':
           console.warn('[Facebook] COMMENT chưa được implement')
@@ -481,7 +484,7 @@ export class FacebookExecutor implements IPlatformExecutor {
   }
 
 
-  private async shareToGroup(page: Page, task: any, accountId: string = 'default'): Promise<boolean | string> {
+  private async shareToGroup(page: Page, task: any, accountId: string = 'default', shouldStop?: () => boolean): Promise<boolean | string> {
     const campaignMeta = task.campaign?.metadata || {};
     const taskMeta = task.metadata || {};
     let groupIds: string[] = taskMeta.groupIds 
@@ -503,6 +506,10 @@ export class FacebookExecutor implements IPlatformExecutor {
     const MAX_SHARES_PER_PAGE = 5;
 
     for (let i = 0; i < groupIds.length; i++) {
+      if (shouldStop?.() || page.isClosed()) {
+        console.log('[Facebook] Đã nhận lệnh dừng lịch trình Share Group.');
+        return false;
+      }
       if (sharesForCurrentPage >= MAX_SHARES_PER_PAGE) {
           console.log(`[Facebook] Đã share đủ ${MAX_SHARES_PER_PAGE} bài cho Page hiện tại. Tiến hành ĐỔI PAGE KHÁC ngay trong tab này...`);
           if (this.accountPageState[accountId]) {
@@ -1403,7 +1410,7 @@ export class FacebookExecutor implements IPlatformExecutor {
     return true;
   }
 
-  private async postToGroup(page: Page, task: any, accountId: string = 'default'): Promise<boolean | string> {
+  private async postToGroup(page: Page, task: any, accountId: string = 'default', shouldStop?: () => boolean): Promise<boolean | string> {
     try {
       console.log(`[Facebook] Bắt đầu tác vụ POST_GROUP...`);
       const campaignMeta = task.campaign.metadata || {};
@@ -1442,6 +1449,10 @@ export class FacebookExecutor implements IPlatformExecutor {
       let skippedByCooldownCount = 0;
 
       while (groups.length > 0) {
+          if (shouldStop?.() || page.isClosed()) {
+              console.log('[Facebook] Đã nhận lệnh dừng lịch trình Auto Post.');
+              return false;
+          }
           if (postsForCurrentPage >= MAX_POSTS_PER_PAGE) {
               console.log(`[Facebook] Đã đăng đủ ${MAX_POSTS_PER_PAGE} bài cho Page hiện tại. Tiến hành ĐỔI PAGE KHÁC ngay trong tab này...`);
               if (this.accountPageState[accountId]) {
@@ -1559,52 +1570,66 @@ export class FacebookExecutor implements IPlatformExecutor {
             console.log('[Facebook] Xác nhận đã là thành viên của Nhóm!');
           }
 
-          const postBoxSelectors = [
-              'div[role="button"]:has-text("Bạn viết gì đi")',
-              'div[role="button"]:has-text("Write something")',
-              'div[role="button"]:has-text("What\'s on your mind")',
-              'div[role="button"]:has-text("Tạo bài viết công khai")',
-              'div[role="button"]:has-text("Create a public post")',
-              'div[role="button"]:has-text("Write something...")',
-              // Fallback: bất kỳ div[role=button] nào chứa placeholder-like text
-              'div[data-lexical-editor="true"]',
-              'div[contenteditable="true"][role="textbox"]'
-          ];
+          // Chờ trang nhóm ổn định rồi tìm đúng hộp "Bạn viết gì đi..." trên trang nhóm
+          const composerTrigger = page.locator([
+            'div[role="button"]:has-text("Bạn viết gì đi")',
+            'div[role="button"]:has-text("Write something")',
+            'div[role="button"]:has-text("What\'s on your mind")',
+            'div[role="button"]:has-text("Tạo bài viết công khai")',
+            'div[role="button"]:has-text("Create a public post")',
+            'div[role="button"]:has-text("Bắt đầu thảo luận")',
+            'div[role="button"]:has-text("Start a discussion")',
+          ].join(', ')).first();
 
           let clickedBox = false;
-          for (const sel of postBoxSelectors) {
-              if (await this.automationService.simulateHumanClick(page, sel)) {
-                  clickedBox = true;
-                  break;
-              }
+          if (await composerTrigger.isVisible({ timeout: 5000 }).catch(() => false)) {
+            await composerTrigger.scrollIntoViewIfNeeded().catch(() => {});
+            await composerTrigger.click({ force: true }).catch(() => {});
+            clickedBox = true;
           }
 
           if (!clickedBox) {
-              const boxText = page.locator('span, div[role="button"]').filter({ hasText: /viết gì đi|write something|what'?s on your mind|tạo bài viết|create a public post/i }).first();
-              if (await boxText.isVisible().catch(() => false)) {
-                  await boxText.click();
-                  clickedBox = true;
-              }
+            const boxText = page.locator('span, div[role="button"]').filter({
+              hasText: /bạn viết gì đi|write something|what'?s on your mind|tạo bài viết công khai|create a public post|bắt đầu thảo luận|start a discussion/i
+            }).first();
+            if (await boxText.isVisible({ timeout: 3000 }).catch(() => false)) {
+              await boxText.scrollIntoViewIfNeeded().catch(() => {});
+              await boxText.click({ force: true }).catch(() => {});
+              clickedBox = true;
+            }
           }
-          // Fallback cuối: thử click contenteditable trực tiếp nếu nó visible
-          if (!clickedBox) {
-              const editorDirect = page.locator('div[contenteditable="true"][role="textbox"]').first();
-              if (await editorDirect.isVisible().catch(() => false)) {
-                  await editorDirect.click();
-                  clickedBox = true;
+
+          // Chờ modal Tạo bài viết thực sự mở ra (tránh fallback nhầm vào ô bình luận bên dưới feed)
+          let editorLoc = page.locator('div[role="dialog"] div[role="textbox"][contenteditable="true"]').last();
+          if (clickedBox) {
+            const dialogOpened = await editorLoc.waitFor({ state: 'visible', timeout: 8000 }).then(() => true).catch(() => false);
+            if (!dialogOpened) {
+              // Thử click lại bằng simulateHumanClick nếu lần đầu chỉ scroll tới hoặc chưa bật dialog
+              const fallbackSelectors = [
+                'div[role="button"]:has-text("Bạn viết gì đi")',
+                'div[role="button"]:has-text("Write something")',
+                'div[role="button"]:has-text("Tạo bài viết công khai")',
+                'div[role="button"]:has-text("Create a public post")',
+              ];
+              for (const sel of fallbackSelectors) {
+                if (await this.automationService.simulateHumanClick(page, sel)) break;
               }
+              const retried = await editorLoc.waitFor({ state: 'visible', timeout: 6000 }).then(() => true).catch(() => false);
+              if (!retried) {
+                clickedBox = false;
+              }
+            }
           }
 
           if (clickedBox) {
-              await this.automationService.wait(2000);
+              await this.automationService.wait(1500);
               
-              // Bật Đăng ẩn danh nếu được yêu cầu
+              // Bật Đăng ẩn danh nếu được yêu cầu (chỉ tìm bên trong dialog tạo bài viết)
               if (postData.isAnonymous) {
                   console.log('[Facebook] Yêu cầu Đăng Ẩn Danh, đang tìm công tắc...');
                   let toggled = false;
                   try {
-                      // Tìm switch Đăng ẩn danh bằng Playwright (chính xác hơn page.evaluate)
-                      const anonymousSwitch = page.locator('div[role="switch"]').first();
+                      const anonymousSwitch = page.locator('div[role="dialog"] div[role="switch"]').first();
                       if (await anonymousSwitch.isVisible({ timeout: 2000 }).catch(() => false)) {
                           const isChecked = await anonymousSwitch.getAttribute('aria-checked');
                           if (isChecked !== 'true') {
@@ -1615,8 +1640,7 @@ export class FacebookExecutor implements IPlatformExecutor {
                               console.log('[Facebook] Đăng Ẩn Danh đã được bật sẵn.');
                           }
                       } else {
-                          // Thử click vào chữ Đăng ẩn danh nếu không thấy thẻ switch
-                          const textBtn = page.locator('span, div').filter({ hasText: /^Đăng ẩn danh$|^Anonymous post$/i }).first();
+                          const textBtn = page.locator('div[role="dialog"] span, div[role="dialog"] div[role="button"]').filter({ hasText: /^Đăng ẩn danh$|^Anonymous post$/i }).first();
                           if (await textBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
                               await textBtn.click();
                               console.log('[Facebook] Đã click vào chữ Đăng ẩn Danh!');
@@ -1629,16 +1653,11 @@ export class FacebookExecutor implements IPlatformExecutor {
 
                   if (toggled) {
                       console.log('[Facebook] Đã bật Đăng Ẩn Danh!');
-                      await this.automationService.wait(3000); // Chờ popup hướng dẫn đăng ẩn danh (nếu có) xuất hiện
-                      // Thử click nút "Tôi hiểu" hoặc "Đóng" của popup Đăng ẩn danh
-                      const btnGotIt = Array.from(document.querySelectorAll('div[role="button"], span')).find(el => {
-                          const text = (el.textContent || '').toLowerCase();
-                          return text.includes('tôi hiểu') || text.includes('i understand') || text.includes('got it');
-                      });
+                      await this.automationService.wait(2500); // Chờ popup hướng dẫn đăng ẩn danh (nếu có) xuất hiện
                       await page.evaluate(() => {
                           const buttons = Array.from(document.querySelectorAll('div[role="button"]'));
                           for (const btn of buttons) {
-                              const text = (btn.textContent || '').toLowerCase();
+                              const text = (btn.textContent || '').toLowerCase().trim();
                               if (text.includes('tôi hiểu') || text.includes('i understand') || text.includes('got it')) {
                                   (btn as HTMLElement).click();
                                   break;
@@ -1649,13 +1668,21 @@ export class FacebookExecutor implements IPlatformExecutor {
                   }
               }
 
-              // Kiểm tra xem nhóm có yêu cầu phê duyệt không
+              // Chỉ kiểm tra yêu cầu phê duyệt BÊN TRONG dialog tạo bài viết (tránh quét nhầm text trên feed nhóm)
               const requiresApproval = await page.evaluate(() => {
-                 const texts = Array.from(document.querySelectorAll('span, div')).map(el => (el.textContent || '').toLowerCase());
-                 return texts.some(t =>
-                   t.includes('phê duyệt') || t.includes('approval') ||
-                   t.includes('admin review') || t.includes('pending review') ||
-                   t.includes('chờ duyệt') || t.includes('quản trị viên sẽ xem xét')
+                 const dialogs = Array.from(document.querySelectorAll('div[role="dialog"]'));
+                 const activeDialog = dialogs[dialogs.length - 1];
+                 if (!activeDialog) return false;
+                 const dialogText = (activeDialog.textContent || '').toLowerCase();
+                 return (
+                   dialogText.includes('cần quản trị viên phê duyệt') ||
+                   dialogText.includes('quản trị viên sẽ xem xét') ||
+                   dialogText.includes('chờ quản trị viên duyệt') ||
+                   dialogText.includes('phải được quản trị viên phê duyệt') ||
+                   dialogText.includes('requires admin approval') ||
+                   dialogText.includes('pending admin approval') ||
+                   dialogText.includes('subject to admin approval') ||
+                   dialogText.includes('admin review')
                  );
               });
               
@@ -1671,36 +1698,44 @@ export class FacebookExecutor implements IPlatformExecutor {
           }
 
           if (!clickedBox) {
-              console.error('[Facebook] Không tìm thấy ô đăng bài trong nhóm. Có thể nhóm đóng hoặc bị cấm đăng. Bỏ qua nhóm này...');
+              console.error('[Facebook] Không mở được hộp tạo bài viết trong nhóm. Có thể nhóm chưa duyệt thành viên hoặc bị khóa đăng. Bỏ qua nhóm này...');
               groups.splice(currentIndex, 1);
               continue;
           }
 
-          await this.automationService.wait(2000);
+          if (shouldStop?.() || page.isClosed()) return false;
 
-          console.log('[Facebook] Đang dò tìm vùng nhập văn bản (Editor)...');
-          let editorLoc = page.locator('div[role="dialog"] div[role="textbox"][contenteditable="true"]').first();
-          
-          if (!await editorLoc.isVisible()) {
-              editorLoc = page.locator('div[role="textbox"][contenteditable="true"]').last();
-          }
+          console.log('[Facebook] Đang nhập nội dung vào Editor trong hộp thoại...');
+          editorLoc = page.locator('div[role="dialog"] div[role="textbox"][contenteditable="true"]').last();
 
-          if (await editorLoc.isVisible()) {
+          if (await editorLoc.isVisible().catch(() => false)) {
               await editorLoc.click();
-              await this.automationService.wait(1000);
+              await this.automationService.wait(800);
               
               console.log('[Facebook] Bắt đầu gõ nội dung bài đăng...');
-              await editorLoc.fill(content || ' ');
-              await this.automationService.wait(2000);
+              const postText = content || ' ';
+              await editorLoc.fill(postText);
+              await this.automationService.wait(1200);
+
+              // Đảm bảo Lexical editor của Facebook nhận nội dung (nếu fill không cập nhật state text)
+              const currentEditorText = (await editorLoc.textContent().catch(() => '') || '').trim();
+              if (postText.trim() && currentEditorText.length === 0) {
+                console.log('[Facebook] Editor chưa nhận text qua fill(), chuyển sang gõ bàn phím trực tiếp...');
+                await editorLoc.click();
+                await page.keyboard.type(postText, { delay: 15 });
+                await this.automationService.wait(1000);
+              }
           } else {
-              console.error('[Facebook] Không tìm thấy vùng nhập văn bản (Editor). Bỏ qua nhóm này...');
+              console.error('[Facebook] Không tìm thấy vùng nhập văn bản (Editor) trong hộp thoại. Bỏ qua nhóm này...');
               groups.splice(currentIndex, 1);
               continue;
           }
+
+          if (shouldStop?.() || page.isClosed()) return false;
 
           if (imageUrls && imageUrls.length > 0) {
               console.log(`[Facebook] Đang đính kèm ${imageUrls.length} ảnh...`);
-              const addPhotoBtn = page.locator('div[aria-label*="Ảnh/video"], div[aria-label*="Photo/video"], div[aria-label*="Thêm ảnh/video"]').locator('visible=true').first();
+              const addPhotoBtn = page.locator('div[role="dialog"] div[aria-label*="Ảnh/video"], div[role="dialog"] div[aria-label*="Photo/video"], div[role="dialog"] div[aria-label*="Thêm ảnh/video"]').locator('visible=true').first();
               
               if (await addPhotoBtn.isVisible().catch(() => false)) {
                   console.log('[Facebook] Đã tìm thấy nút Thêm Ảnh/Video, tiến hành click...');
@@ -1714,60 +1749,89 @@ export class FacebookExecutor implements IPlatformExecutor {
                       console.log('[Facebook] Upload ảnh thành công thông qua FileChooser.');
                   }
               } else {
-                  console.log('[Facebook] Không tìm thấy nút Thêm Ảnh/Video trên UI, thử tìm trực tiếp thẻ input file...');
-                  const fileInput = page.locator('input[type="file"]').last();
+                  console.log('[Facebook] Không tìm thấy nút Thêm Ảnh/Video trên UI, thử tìm trực tiếp thẻ input file trong hộp thoại...');
+                  const fileInput = page.locator('div[role="dialog"] input[type="file"]').last();
                   if (await fileInput.count() > 0) {
                       await fileInput.setInputFiles(imageUrls);
                       console.log('[Facebook] Upload ảnh thành công trực tiếp qua thẻ input.');
                   }
               }
-              await this.automationService.wait(5000); 
+              await this.automationService.wait(3000); 
           }
 
-          console.log('[Facebook] Đang bấm nút Đăng (Post)...');
+          console.log('[Facebook] Đang chờ nút Đăng (Post) sẵn sàng và bấm...');
           
-          const submitSelectors = [
-              'div[aria-label="Đăng"][role="button"]',
-              'div[aria-label="Post"][role="button"]',
-              'div[aria-label="Đăng bài"][role="button"]',
-              'div[aria-label="Publish"][role="button"]',
-              // Fallback dùng text filter - hoạt động cả VI lẫn EN
-              'div[role="dialog"] div[role="button"]:has-text("Đăng")',
-              'div[role="dialog"] div[role="button"]:has-text("Post")',
-              'div[role="dialog"] div[role="button"]:has-text("Publish")'
-          ];
-          
+          const findEnabledPostButton = async () => {
+              const strictSelectors = [
+                  'div[role="dialog"] div[aria-label="Đăng"][role="button"]',
+                  'div[role="dialog"] div[aria-label="Post"][role="button"]',
+                  'div[role="dialog"] div[aria-label="Đăng bài"][role="button"]',
+                  'div[role="dialog"] div[aria-label="Publish"][role="button"]',
+              ];
+              for (const sel of strictSelectors) {
+                  const btn = page.locator(sel).last();
+                  if (await btn.isVisible().catch(() => false)) {
+                      const disabled = await btn.getAttribute('aria-disabled').catch(() => null);
+                      if (disabled !== 'true') return { btn, sel };
+                  }
+              }
+              const exactTextBtn = page.locator('div[role="dialog"] div[role="button"]').filter({
+                  hasText: /^(Đăng|Post|Đăng bài|Publish)$/i
+              }).last();
+              if (await exactTextBtn.isVisible().catch(() => false)) {
+                  const disabled = await exactTextBtn.getAttribute('aria-disabled').catch(() => null);
+                  if (disabled !== 'true') return { btn: exactTextBtn, sel: 'exactTextBtn' };
+              }
+              return null;
+          };
+
+          // Chờ tối đa 25 giây để ảnh/video upload xong và nút Đăng sáng lên
           let posted = false;
-          for (const sel of submitSelectors) {
-              const btn = page.locator(sel).last();
-              if (await btn.isVisible().catch(() => false)) {
-                  const disabled = await btn.getAttribute('aria-disabled');
-                  if (disabled === 'true') continue;
-                  
-                  await btn.click({ force: true });
-                  console.log(`[Facebook] Đã bấm nút Đăng qua selector: ${sel}`);
+          for (let waitAttempt = 0; waitAttempt < 25; waitAttempt++) {
+              if (shouldStop?.() || page.isClosed()) return false;
+              const found = await findEnabledPostButton();
+              if (found) {
+                  await found.btn.click({ force: true });
+                  console.log(`[Facebook] Đã bấm nút Đăng qua selector: ${found.sel}`);
                   posted = true;
                   break;
               }
+              await this.automationService.wait(1000);
           }
 
           if (posted) {
-              console.log('[Facebook] Bấm Đăng thành công. Đang đợi xác nhận...');
-              await editorLoc.waitFor({ state: 'hidden', timeout: 15000 }).catch(() => {});
-              await this.automationService.wait(3000);
+              console.log('[Facebook] Đã bấm Đăng. Đang đợi Facebook hoàn tất gửi bài (hộp thoại đóng lại)...');
+              let closed = await editorLoc.waitFor({ state: 'hidden', timeout: 8000 }).then(() => true).catch(() => false);
+              if (!closed && !shouldStop?.() && !page.isClosed()) {
+                  // Nếu hộp thoại vẫn chưa đóng, thử bấm lại nếu nút Đăng vẫn còn sẵn sàng
+                  const retryFound = await findEnabledPostButton();
+                  if (retryFound) {
+                      console.log('[Facebook] Hộp thoại chưa đóng, thử bấm lại nút Đăng...');
+                      await retryFound.btn.click({ force: true }).catch(() => {});
+                  }
+                  closed = await editorLoc.waitFor({ state: 'hidden', timeout: 15000 }).then(() => true).catch(() => false);
+              }
+              await this.automationService.wait(4000);
 
-              // Kiểm tra thông báo cấm đăng/hạn chế
+              // Kiểm tra thông báo cấm đăng/hạn chế (chỉ kiểm tra trong dialog/cảnh báo ngắn, tránh dính chữ trong bài viết feed)
               const isRestricted = await page.evaluate(() => {
-                  const texts = Array.from(document.querySelectorAll('span, div, h2')).map(el => (el.textContent || '').toLowerCase());
-                  return texts.some(t => 
-                    t.includes('bạn bị hạn chế') || 
-                    t.includes('hiện tại đang cấm đăng') ||
-                    t.includes('không thể đăng') ||
-                    t.includes("can't post right now") ||
-                    t.includes('hành động của bạn bị hạn chế') ||
-                    t.includes('you are restricted') ||
-                    t.includes("you're restricted")
-                  );
+                  const containers = Array.from(document.querySelectorAll('div[role="dialog"], div[role="alert"]'));
+                  const targetEls = containers.length > 0
+                    ? containers.flatMap(c => Array.from(c.querySelectorAll('span, div, h2')))
+                    : Array.from(document.querySelectorAll('span, h2'));
+                  return targetEls.some(el => {
+                    const t = (el.textContent || '').toLowerCase().trim();
+                    if (!t || t.length > 260) return false;
+                    return (
+                      t.includes('bạn bị hạn chế') ||
+                      t.includes('hiện tại đang cấm đăng') ||
+                      t.includes('tạm thời bị chặn') ||
+                      t.includes("can't post right now") ||
+                      t.includes('hành động của bạn bị hạn chế') ||
+                      t.includes('you are restricted') ||
+                      t.includes("you're restricted")
+                    );
+                  });
               });
 
               if (isRestricted) {
@@ -1781,7 +1845,7 @@ export class FacebookExecutor implements IPlatformExecutor {
               groups.splice(currentIndex, 1); // Xóa khỏi danh sách sau khi đăng thành công
               
               // CHẾ ĐỘ LUÂN PHIÊN: Cứ sau 3 bài đăng thì tranh thủ lướt quét săn khách (nếu tab Săn Khách đang bật)
-              if (this.scannerService && this.scannerService.scanQuicklyWithPage && publishedCount % 3 === 0 && groups.length > 0) {
+              if (this.scannerService && this.scannerService.scanQuicklyWithPage && publishedCount % 3 === 0 && groups.length > 0 && !shouldStop?.()) {
                   try {
                       console.log('[Facebook] 🔄 Kích hoạt chế độ LUÂN PHIÊN: Tạm dừng đăng bài, tranh thủ lướt nhóm săn khách...');
                       await this.scannerService.scanQuicklyWithPage(page, 2);
@@ -1794,7 +1858,11 @@ export class FacebookExecutor implements IPlatformExecutor {
               if (groups.length > 0) {
                  const randomDelay = Math.floor(Math.random() * 40000) + 20000; // 20s - 60s
                  console.log(`[Facebook] Đã đăng ${postsForCurrentPage}/${MAX_POSTS_PER_PAGE} bài của Page này. Nghỉ ngơi ${Math.round(randomDelay/1000)} giây trước khi tiếp tục...`);
-                 await this.automationService.wait(randomDelay);
+                 const steps = Math.ceil(randomDelay / 1000);
+                 for (let s = 0; s < steps; s++) {
+                   if (shouldStop?.() || page.isClosed()) return false;
+                   await this.automationService.wait(1000);
+                 }
               }
           } else {
               console.error('[Facebook] Nút Đăng không sáng hoặc không tìm thấy. Bỏ qua nhóm này...');
@@ -1811,6 +1879,10 @@ export class FacebookExecutor implements IPlatformExecutor {
       return true;
 
     } catch (e) {
+       if (shouldStop?.()) {
+           console.log('[Facebook] Đã dừng tác vụ postToGroup theo yêu cầu.');
+           return false;
+       }
        console.error('[Facebook] Lỗi trong quá trình postToGroup:', e);
        return false;
     }

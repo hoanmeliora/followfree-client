@@ -38,6 +38,7 @@ declare global {
 
       createCampaign: (data: any) => Promise<any>
       createLocalCampaign?: (data: any) => Promise<any>
+      stopLocalCampaign?: (campaignId?: string) => Promise<any>
       getVersion?: () => Promise<string>
       getCampaigns: () => Promise<any>
       getSettings: () => Promise<any>

@@ -14,7 +14,7 @@ export interface IPlatformExecutor {
    * @param task Toàn bộ thông tin của nhiệm vụ
    * @returns true nếu thành công, false nếu lỗi, chuỗi nếu có lỗi cụ thể
    */
-  performAction(page: Page, task: any, account?: any): Promise<boolean | string>
+  performAction(page: Page, task: any, account?: any, shouldStop?: () => boolean): Promise<boolean | string>
 
   /**
    * Thực thi tính năng "Nuôi Nick" (Tự động lướt Newsfeed/Video để tạo Trust Score)

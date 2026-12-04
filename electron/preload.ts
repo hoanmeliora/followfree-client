@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
+const listenerMap = new WeakMap<(...args: any[]) => void, (...args: any[]) => void>()
+
 // Expose safe APIs to React renderer
 contextBridge.exposeInMainWorld('electronAPI', {
   // Auth
@@ -29,6 +31,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Campaigns
   createCampaign: (data: any) => ipcRenderer.invoke('campaign:create', data),
   createLocalCampaign: (data: any) => ipcRenderer.invoke('campaign:local', data),
+  stopLocalCampaign: (campaignId?: string) => ipcRenderer.invoke('campaign:stopLocal', campaignId),
   getCampaigns: () => ipcRenderer.invoke('campaign:list'),
   cancelCampaign: (id: string) => ipcRenderer.invoke('campaign:cancel', id),
   previewTarget: (url: string, actionType: string) => ipcRenderer.invoke('campaign:preview', url, actionType),
@@ -106,10 +109,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Listen to events from main process
   on: (channel: string, callback: (...args: any[]) => void) => {
-    ipcRenderer.on(channel, (_event, ...args) => callback(...args))
+    const wrapped = (_event: any, ...args: any[]) => callback(...args)
+    listenerMap.set(callback, wrapped)
+    ipcRenderer.on(channel, wrapped)
   },
   off: (channel: string, callback: (...args: any[]) => void) => {
-    ipcRenderer.removeListener(channel, callback)
+    const wrapped = listenerMap.get(callback) || callback
+    ipcRenderer.removeListener(channel, wrapped)
   },
   onScannerEvent: (channel: 'scanner:new_lead' | 'scanner:status' | 'scanner:log', callback: (data: any) => void) => {
     const listener = (_event: unknown, data: any) => callback(data)
