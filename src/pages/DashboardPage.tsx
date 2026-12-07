@@ -48,8 +48,15 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
   const [passwordForm, setPasswordForm] = useState({ oldPassword: '', newPassword: '' })
   const [passwordError, setPasswordError] = useState('')
   const [activeTab, setActiveTab] = useState<'dashboard' | 'accounts' | 'campaigns' | 'deposits' | 'emails' | 'autoreg' | 'autopost' | 'threads' | 'tiktok' | 'scanner' | 'ai' | 'settings'>('dashboard')
-  const [appSettings, setAppSettings] = useState({ runHeadless: false, autoJoinKeywords: '' })
-  const [appVersion, setAppVersion] = useState<string>('0.3.0')
+  const [appSettings, setAppSettings] = useState({
+    runHeadless: false,
+    autoJoinKeywords: '',
+    maxPostsPerAccountPerDay: 8,
+    minPostDelaySeconds: 45,
+    maxPostDelaySeconds: 90,
+    randomizeMediaHash: true,
+  })
+  const [appVersion, setAppVersion] = useState<string>('0.3.1')
   const [updateProgress, setUpdateProgress] = useState<{ percent: number; bytesPerSecond: number; total: number; transferred: number } | null>(null)
   const [updateStatus, setUpdateStatus] = useState<string>('')
   const [updateReady, setUpdateReady] = useState(false)
@@ -72,7 +79,7 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
     
     // Load settings
     window.electronAPI?.getSettings?.().then((settings: any) => {
-      if (settings) setAppSettings(settings)
+      if (settings) setAppSettings((prev) => ({ ...prev, ...settings }))
     })
     
     // Load app version
@@ -542,6 +549,73 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
                 </label>
               </div>
 
+              <div style={{ 
+                background: 'rgba(255,255,255,0.02)', 
+                padding: '24px', 
+                borderRadius: '12px', 
+                border: '1px solid var(--border)',
+                backdropFilter: 'blur(10px)',
+                marginTop: '20px'
+              }}>
+                <h3 style={{ fontSize: '14px', marginBottom: '16px', fontWeight: 400, color: 'var(--accent)' }}>Bảo Vệ Nick & Xoay Vòng (Anti-Ban)</h3>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', padding: '12px', background: 'rgba(0,0,0,0.2)', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                    <div>
+                      <div style={{ fontSize: '14px', color: 'var(--text-primary)', fontWeight: 400 }}>Giới hạn bài đăng tối đa / nick / ngày</div>
+                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', fontWeight: 300 }}>Tự động xoay vòng sang nick ít bài nhất và tạm nghỉ khi chạm ngưỡng để tránh bị khoá đăng nhóm.</div>
+                    </div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={appSettings.maxPostsPerAccountPerDay}
+                      onChange={(e) => saveSettingsField('maxPostsPerAccountPerDay', Math.max(1, parseInt(e.target.value, 10) || 8))}
+                      style={{ width: '80px', padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)', textAlign: 'center', fontWeight: 600 }}
+                    />
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', padding: '12px', background: 'rgba(0,0,0,0.2)', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                    <div>
+                      <div style={{ fontSize: '14px', color: 'var(--text-primary)', fontWeight: 400 }}>Giãn cách nghỉ giữa 2 bài đăng nhóm (giây)</div>
+                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', fontWeight: 300 }}>Bot sẽ nghỉ ngẫu nhiên trong khoảng này trước khi chuyển sang nhóm tiếp theo (khuyên dùng 45 – 90 giây).</div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <input
+                        type="number"
+                        min={10}
+                        max={600}
+                        value={appSettings.minPostDelaySeconds}
+                        onChange={(e) => saveSettingsField('minPostDelaySeconds', Math.max(10, parseInt(e.target.value, 10) || 45))}
+                        style={{ width: '68px', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)', textAlign: 'center', fontWeight: 600 }}
+                      />
+                      <span style={{ color: 'var(--text-secondary)', fontSize: '12px' }}>–</span>
+                      <input
+                        type="number"
+                        min={15}
+                        max={900}
+                        value={appSettings.maxPostDelaySeconds}
+                        onChange={(e) => saveSettingsField('maxPostDelaySeconds', Math.max(appSettings.minPostDelaySeconds, parseInt(e.target.value, 10) || 90))}
+                        style={{ width: '68px', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)', textAlign: 'center', fontWeight: 600 }}
+                      />
+                    </div>
+                  </div>
+
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '12px', cursor: 'pointer', padding: '12px', background: 'rgba(0,0,0,0.2)', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                    <input
+                      type="checkbox"
+                      checked={appSettings.randomizeMediaHash}
+                      onChange={(e) => saveSettingsField('randomizeMediaHash', e.target.checked)}
+                      style={{ width: '18px', height: '18px', accentColor: 'var(--accent)' }}
+                    />
+                    <div>
+                      <div style={{ fontSize: '14px', color: 'var(--text-primary)', fontWeight: 400 }}>Tự động đổi mã Hash ảnh khi đăng bài (Anti-Hash)</div>
+                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', fontWeight: 300 }}>Tạo mã tệp duy nhất cho ảnh PNG/JPG trước mỗi lần upload để Facebook không đánh dấu spam ảnh lặp lại.</div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
 
 
               <div style={{ 
@@ -673,6 +747,10 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
   const [showGmailCookieForm, setShowGmailCookieForm] = useState(false)
   const [gmailCookieStr, setGmailCookieStr] = useState('')
   const [filterPlatform, setFilterPlatform] = useState('ALL')
+  const [proxyModalAcc, setProxyModalAcc] = useState<any | null>(null)
+  const [proxyInput, setProxyInput] = useState('')
+  const [proxyError, setProxyError] = useState('')
+  const [isSavingProxy, setIsSavingProxy] = useState(false)
 
   // Form state
   const [platform, setPlatform] = useState('FACEBOOK')
@@ -738,6 +816,27 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
     if (!confirm('Xóa tài khoản này?')) return
     await (window as any).electronAPI?.removeAccount(id)
     loadAccounts()
+  }
+
+  const handleSaveProxy = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!proxyModalAcc || isSavingProxy) return
+    setProxyError('')
+    setIsSavingProxy(true)
+    try {
+      const res = await window.electronAPI?.updateAccountProxy?.(proxyModalAcc.id, proxyInput.trim())
+      if (res?.success) {
+        setProxyModalAcc(null)
+        setProxyInput('')
+        loadAccounts()
+      } else {
+        setProxyError(res?.error || 'Không thể lưu Proxy')
+      }
+    } catch (err: any) {
+      setProxyError(err?.message || 'Lỗi hệ thống')
+    } finally {
+      setIsSavingProxy(false)
+    }
   }
 
   const platformColors = PLATFORM_COLORS
@@ -881,15 +980,41 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
                       : '⚪ Nghỉ ngơi'}
               </div>
 
+              {/* OmniLogin Profile & Daily Stats */}
+              {acc.platform !== 'GMAIL' && acc.platform !== 'GMAIL_OAUTH' && (
+                <div style={{ marginTop: '8px', fontSize: '11px', color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                  <div>
+                    {acc.fingerprint
+                      ? `🖥️ ${acc.fingerprint.osName} • Chrome ${acc.fingerprint.chromeMajor} • ${acc.fingerprint.viewport?.width}x${acc.fingerprint.viewport?.height}`
+                      : '🖥️ Profile cô lập mặc định'}
+                  </div>
+                  <div style={{ color: acc.proxy ? '#4CAF50' : '#f59e0b' }}>
+                    {acc.proxy
+                      ? `🌐 Proxy: ${acc.proxy.includes('@') ? acc.proxy.split('@').pop() : acc.proxy.split(':').slice(0, 2).join(':')}`
+                      : '🌐 Direct IP (Chưa gắn Proxy)'}
+                  </div>
+                  {acc.dailyStats && (
+                    <div style={{ color: 'var(--text-muted)' }}>
+                      📝 {acc.dailyStats.postsToday || 0} bài • 🔍 {acc.dailyStats.scansToday || 0} quét hôm nay
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Mở Browser Button */}
               <button
-                onClick={() => {
+                onClick={async () => {
                   if ((window as any).electronAPI?.openBrowser) {
-                    (window as any).electronAPI.openBrowser(acc.id, acc.platform, acc.cookieData)
+                    const res = await (window as any).electronAPI.openBrowser(acc.id, acc.platform, acc.cookieData)
+                    if (res && res.success === false && res.error) {
+                      alert(res.error)
+                    } else {
+                      loadAccounts()
+                    }
                   }
                 }}
                 style={{
-                  marginTop: '15px',
+                  marginTop: '12px',
                   background: 'rgba(52, 152, 219, 0.2)', border: `1px solid rgba(52, 152, 219, 0.5)`, borderRadius: '4px', color: '#3498db',
                   padding: '6px 12px', cursor: 'pointer', fontSize: '12px', width: '100%', fontWeight: 600, transition: 'all 0.2s'
                 }}
@@ -898,6 +1023,26 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
               >
                 Mở Trình Duyệt
               </button>
+
+              {/* Gắn Proxy riêng */}
+              {acc.platform !== 'GMAIL' && acc.platform !== 'GMAIL_OAUTH' && (
+                <button
+                  onClick={() => {
+                    setProxyModalAcc(acc)
+                    setProxyInput(acc.proxy || '')
+                    setProxyError('')
+                  }}
+                  style={{
+                    marginTop: '8px',
+                    background: 'rgba(167, 139, 250, 0.15)', border: '1px solid rgba(167, 139, 250, 0.4)', borderRadius: '4px', color: '#a78bfa',
+                    padding: '6px 12px', cursor: 'pointer', fontSize: '12px', width: '100%', fontWeight: 600, transition: 'all 0.2s'
+                  }}
+                  onMouseEnter={e => { e.currentTarget.style.background = '#8b5cf6'; e.currentTarget.style.color = '#fff' }}
+                  onMouseLeave={e => { e.currentTarget.style.background = 'rgba(167, 139, 250, 0.15)'; e.currentTarget.style.color = '#a78bfa' }}
+                >
+                  🌐 {acc.proxy ? 'Đổi Proxy riêng' : 'Gắn Proxy riêng'}
+                </button>
+              )}
 
               {/* Mở Xưởng Đẻ Page */}
               {acc.platform === 'FACEBOOK' && (
@@ -926,6 +1071,64 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {proxyModalAcc && (
+        <div style={{
+          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+          background: 'rgba(0,0,0,0.7)', zIndex: 9999,
+          display: 'flex', justifyContent: 'center', alignItems: 'center'
+        }}>
+          <div style={{
+            background: 'var(--bg-card)', padding: '24px', borderRadius: '12px',
+            width: '440px', border: '1px solid var(--border)'
+          }}>
+            <h3 style={{ margin: '0 0 8px 0', color: '#fff' }}>🌐 Cấu hình Proxy cho {proxyModalAcc.username}</h3>
+            <p style={{ margin: '0 0 14px 0', fontSize: '12px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              Hỗ trợ các định dạng: <code>ip:port</code>, <code>ip:port:user:pass</code>, <code>http://user:pass@ip:port</code>, hoặc <code>socks5://user:pass@ip:port</code>. Để trống rồi bấm Lưu để gỡ Proxy.
+            </p>
+            {proxyError && (
+              <div style={{ color: '#f87171', marginBottom: '10px', fontSize: '13px' }}>{proxyError}</div>
+            )}
+            <form onSubmit={handleSaveProxy}>
+              <input
+                type="text"
+                value={proxyInput}
+                onChange={(e) => setProxyInput(e.target.value)}
+                placeholder="Ví dụ: 103.123.45.67:8080:user:pass"
+                autoFocus
+                style={{
+                  width: '100%', padding: '10px 12px', borderRadius: '6px',
+                  border: '1px solid var(--border)', background: 'var(--bg-primary)',
+                  color: 'var(--text-primary)', fontSize: '13px', fontFamily: 'monospace',
+                  marginBottom: '16px', outline: 'none'
+                }}
+              />
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+                <button
+                  type="button"
+                  onClick={() => { setProxyModalAcc(null); setProxyError('') }}
+                  style={{
+                    padding: '8px 14px', borderRadius: '6px', border: '1px solid var(--border)',
+                    background: 'transparent', color: 'var(--text-secondary)', cursor: 'pointer'
+                  }}
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingProxy}
+                  style={{
+                    padding: '8px 16px', borderRadius: '6px', border: 'none',
+                    background: 'var(--accent)', color: '#fff', fontWeight: 600, cursor: 'pointer'
+                  }}
+                >
+                  {isSavingProxy ? 'Đang lưu...' : 'Lưu Proxy'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
     </div>

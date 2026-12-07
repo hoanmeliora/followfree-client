@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getAccounts: () => ipcRenderer.invoke('worker:getAccounts'),
   addAccount: (account: any) => ipcRenderer.invoke('worker:addAccount', account),
   removeAccount: (id: string) => ipcRenderer.invoke('worker:removeAccount', id),
+  updateAccountProxy: (id: string, proxy: string) => ipcRenderer.invoke('account:updateProxy', { id, proxy }),
   autoLoginPlatform: (platform: string) => ipcRenderer.invoke('account:autoLogin', platform),
   loginGmailOAuth: () => ipcRenderer.invoke('account:loginGmailOAuth'),
   addGmailByCookie: (cookieStr: string) => ipcRenderer.invoke('account:addGmailByCookie', cookieStr),
@@ -69,6 +70,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     excludeKeywords?: string[]
     autoFilterSpam?: boolean
     scanComments?: boolean
+    scanCompetitorPages?: boolean
+    competitorPageKeywords?: string[]
     maxPostAgeDays?: number
     maxPostLength?: number
     intervalMinutes: number
@@ -79,6 +82,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   scannerGetLeads: () => ipcRenderer.invoke('scanner:getLeads'),
   scannerUpdateLeadStatus: (id: string, status: string) => ipcRenderer.invoke('scanner:updateLeadStatus', id, status),
   scannerClearLeads: () => ipcRenderer.invoke('scanner:clearLeads'),
+  scannerGetPages: () => ipcRenderer.invoke('scanner:getPages'),
+  scannerRemovePage: (id: string) => ipcRenderer.invoke('scanner:removePage', id),
+  scannerClearPages: () => ipcRenderer.invoke('scanner:clearPages'),
   scannerOpenExternal: (url: string) => ipcRenderer.invoke('scanner:openExternal', url),
 
   // AutoPost
@@ -117,7 +123,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const wrapped = listenerMap.get(callback) || callback
     ipcRenderer.removeListener(channel, wrapped)
   },
-  onScannerEvent: (channel: 'scanner:new_lead' | 'scanner:status' | 'scanner:log', callback: (data: any) => void) => {
+  onScannerEvent: (channel: 'scanner:new_lead' | 'scanner:status' | 'scanner:log' | 'scanner:pages_updated', callback: (data: any) => void) => {
     const listener = (_event: unknown, data: any) => callback(data)
     ipcRenderer.on(channel, listener)
     return () => {

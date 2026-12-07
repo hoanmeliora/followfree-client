@@ -31,6 +31,7 @@ declare global {
       getAccounts: () => Promise<any[]>
       addAccount: (account: any) => Promise<any>
       removeAccount: (id: string) => Promise<any>
+      updateAccountProxy?: (id: string, proxy: string) => Promise<{ success: boolean; error?: string; account?: any }>
       autoLoginPlatform: (platform: string) => Promise<any>
       loginGmailOAuth: () => Promise<any>
       addGmailByCookie: (cookieStr: string) => Promise<any>
@@ -66,6 +67,8 @@ declare global {
         excludeKeywords?: string[]
         autoFilterSpam?: boolean
         scanComments?: boolean
+        scanCompetitorPages?: boolean
+        competitorPageKeywords?: string[]
         maxPostAgeDays?: number
         maxPostLength?: number
         intervalMinutes: number
@@ -81,6 +84,8 @@ declare global {
         excludeKeywords?: string[]
         autoFilterSpam?: boolean
         scanComments?: boolean
+        scanCompetitorPages?: boolean
+        competitorPageKeywords?: string[]
         maxPostAgeDays?: number
         maxPostLength?: number
         intervalMinutes: number
@@ -94,8 +99,14 @@ declare global {
       }>>
       scannerUpdateLeadStatus: (id: string, status: 'new' | 'read' | 'contacted') => Promise<{ success: boolean }>
       scannerClearLeads: () => Promise<{ success: boolean }>
+      scannerGetPages?: () => Promise<Array<{
+        id: string; name: string; pageUrl: string; matchedKeyword?: string; lastPostUrl?: string
+        leadsFoundCount: number; hasActivePosts: boolean; lastScannedAt: number
+      }>>
+      scannerRemovePage?: (id: string) => Promise<{ success: boolean }>
+      scannerClearPages?: () => Promise<{ success: boolean }>
       scannerOpenExternal: (url: string) => Promise<{ success: boolean }>
-      onScannerEvent: (channel: 'scanner:new_lead' | 'scanner:status' | 'scanner:log', cb: (data: any) => void) => () => void
+      onScannerEvent: (channel: 'scanner:new_lead' | 'scanner:status' | 'scanner:log' | 'scanner:pages_updated', cb: (data: any) => void) => () => void
 
       aiGetConfig: () => Promise<any>
       aiSaveConfig: (config: any) => Promise<{ success: boolean; error?: string }>

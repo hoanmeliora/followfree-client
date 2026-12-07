@@ -32,6 +32,7 @@ import { EmailService } from './services/email.service'
 import { AutoRegService } from './services/auto-reg.service'
 import { PageFarmService } from './services/page-farm.service'
 import { AiService } from './services/ai.service'
+import { createDeterministicFingerprint, parseProxyConfig } from './services/browser-profile.service'
 import axios from 'axios'
 
 const isDev = process.env.NODE_ENV === 'development'
@@ -225,19 +226,42 @@ function setupIpcHandlers(
   })
 
   ipcMain.handle('worker:getAccounts', async () => {
-    return storeService.getAccounts()
+    const accounts = storeService.getAccounts()
+    return accounts.map(acc => ({
+      ...acc,
+      dailyStats: storeService.getAccountDailyStats(acc.id),
+    }))
   })
 
   ipcMain.handle('worker:addAccount', async (_e, account) => {
+    const id = 'manual_' + Date.now()
+    const fingerprint = createDeterministicFingerprint(id, account?.userAgent)
     const newAcc = { 
       ...account, 
-      id: 'manual_' + Date.now(), 
+      id, 
       isManual: true, 
-      status: 'ACTIVE' 
+      status: 'ACTIVE',
+      userAgent: fingerprint.userAgent,
+      fingerprint,
     }
     storeService.addAccounts([newAcc])
     workerService?.reportCapacityUpdate()
     return { success: true }
+  })
+
+  ipcMain.handle('account:updateProxy', async (_e, { id, proxy }: { id: string; proxy: string }) => {
+    if (!id || typeof id !== 'string') return { success: false, error: 'Thiếu ID tài khoản' }
+    const cleanProxy = (proxy || '').trim()
+    if (cleanProxy && !parseProxyConfig(cleanProxy)) {
+      return {
+        success: false,
+        error: 'Định dạng Proxy không hợp lệ. Hỗ trợ: ip:port, ip:port:user:pass, http://user:pass@ip:port hoặc socks5://...',
+      }
+    }
+    const updated = storeService.updateAccountProxy(id, cleanProxy)
+    if (!updated) return { success: false, error: 'Không tìm thấy tài khoản' }
+    workerService?.reportCapacityUpdate()
+    return { success: true, account: updated }
   })
 
   ipcMain.handle('worker:removeAccount', async (_e, id: string) => {
@@ -260,6 +284,11 @@ function setupIpcHandlers(
   }
 
   ipcMain.handle('account:openBrowser', async (_e, { id, platform, cookieStr }) => {
+    const upperPlatform = (platform || '').toUpperCase()
+    if (upperPlatform !== 'GMAIL' && upperPlatform !== 'GMAIL_OAUTH' && workerService) {
+      return await workerService.openAccountBrowser(id)
+    }
+
     return new Promise((resolve) => {
       const randomUserAgent = getRandomUserAgent(id)
       const config = getPlatformConfig(platform)
@@ -449,7 +478,9 @@ function setupIpcHandlers(
 
   ipcMain.handle('account:autoLogin', async (_e, platform: string) => {
     return new Promise((resolve) => {
-      const randomUserAgent = getRandomUserAgent()
+      const accountId = 'auto_' + Date.now()
+      const fingerprint = createDeterministicFingerprint(accountId)
+      const randomUserAgent = fingerprint.userAgent || getRandomUserAgent(accountId)
       
       const loginWin = new BrowserWindow({
         width: 450,
@@ -551,14 +582,15 @@ function setupIpcHandlers(
             }
             
               const newAcc = { 
-                id: 'auto_' + Date.now(), 
+                id: accountId, 
                 platform: platform.toUpperCase(), 
                 username: extractedName, 
                 avatarUrl: avatarUrl,
                 cookieData: JSON.stringify(cookies),
                 status: 'ACTIVE',
                 isManual: true,
-                userAgent: randomUserAgent
+                userAgent: randomUserAgent,
+                fingerprint,
               }
               
               storeService.addAccounts([newAcc])
@@ -799,6 +831,8 @@ function setupIpcHandlers(
     excludeKeywords?: string[]
     autoFilterSpam?: boolean
     scanComments?: boolean
+    scanCompetitorPages?: boolean
+    competitorPageKeywords?: string[]
     maxPostAgeDays?: number
     maxPostLength?: number
     intervalMinutes: number
@@ -822,6 +856,16 @@ function setupIpcHandlers(
   })
   ipcMain.handle('scanner:clearLeads', async () => {
     storeService.clearLeads()
+    return { success: true }
+  })
+  ipcMain.handle('scanner:getPages', async () => storeService.getDiscoveredPages())
+  ipcMain.handle('scanner:removePage', async (_e, id: string) => {
+    if (typeof id !== 'string') return { success: false }
+    storeService.removeDiscoveredPage(id)
+    return { success: true }
+  })
+  ipcMain.handle('scanner:clearPages', async () => {
+    storeService.clearDiscoveredPages()
     return { success: true }
   })
   

@@ -12,6 +12,11 @@ import { FacebookExecutor } from './platforms/facebook.executor'
 import { TikTokExecutor } from './platforms/tiktok.executor'
 import { ThreadsExecutor } from './platforms/threads.executor'
 import { NurturingService } from './nurturing/nurturing.service'
+import {
+  ensureAccountFingerprint,
+  parseProxyConfig,
+  buildAntiDetectInitScript,
+} from './browser-profile.service'
 
 
 
@@ -60,6 +65,7 @@ export class WorkerService {
   private localTimers: Record<string, NodeJS.Timeout> = {}
   private cancelledCampaignIds: Set<string> = new Set()
   private activeTaskContext: BrowserContext | null = null
+  private activeProfileIds: Set<string> = new Set()
   private activePlatformFilter: string | null = null
 
   private readonly ipv6Service = new Ipv6Service()
@@ -107,8 +113,10 @@ export class WorkerService {
         await this.injectSessionCookies(created.context, account, '.facebook.com')
         return created
       },
-      () => this.currentTask !== null || this.nurturingService.isRunning(),
+      // Chỉ chặn Scanner toàn cục khi Nurturing đang chạy; khi Worker đăng bài thì Scanner vẫn được chạy song song bằng nick khác đang rảnh!
+      () => this.nurturingService.isRunning(),
       (channel, data) => this.pushEvent(channel, data),
+      (accountId) => this.activeProfileIds.has(accountId),
     )
 
     // Liên kết Scanner vào FacebookExecutor để kích hoạt chế độ Luân phiên (Đăng bài 🔄 Săn khách)
@@ -346,6 +354,13 @@ export class WorkerService {
 
     const fireTask = () => {
       if (this.cancelledCampaignIds.has(campaignId)) return
+      const alreadyPendingOrRunning =
+        this.currentCampaignId === campaignId ||
+        this.taskQueue.some(t => (t.campaignId || t.campaign?.id) === campaignId)
+      if (alreadyPendingOrRunning) {
+        console.log(`[LocalScheduler] Bỏ qua lượt hẹn giờ của ${campaignId} vì vẫn còn tác vụ đang chạy/chờ bàn giao.`)
+        return
+      }
       this.taskQueue.push({
         id: `task_${Date.now()}`,
         campaignId,
@@ -416,9 +431,8 @@ export class WorkerService {
       return this.processNextTask()
     }
 
-    // FIX #1: Nếu không có IPv6 VÀ không có proxy → giới hạn 3 tài khoản luân phiên
     if (!this.ipv6Available) {
-      console.warn('[Worker] 🚨 Mạng không có IPv6 - Bật chế độ giới hạn 3 tài khoản luân phiên')
+      console.warn('[Worker] 🚨 Mạng không có IPv6 - Bật chế độ giới hạn 5 tài khoản luân phiên trên IPv4')
     }
 
     const executor = this.executorRegistry.get(task.campaign.platform)
@@ -456,13 +470,35 @@ export class WorkerService {
 
       if (!this.ipv6Available) {
         matchingAccounts = matchingAccounts.filter((a) => {
+          // Nick đã gắn Proxy riêng thì không bị giới hạn 5 nick IPv4
+          if (parseProxyConfig(a.proxy)) return true
           if (this.store.activeIpv4Accounts.has(a.id)) return true
-          if (this.store.activeIpv4Accounts.size < 3) {
+          if (this.store.activeIpv4Accounts.size < 5) {
             this.store.activeIpv4Accounts.add(a.id)
             return true
           }
           return false
         })
+      }
+
+      const isGroupPostTask =
+        task.campaign.actionType === 'POST_GROUP' || task.campaign.actionType === 'SHARE_GROUP'
+      const dailyLimit = this.store.getSettings().maxPostsPerAccountPerDay ?? 8
+
+      if (isGroupPostTask && dailyLimit > 0) {
+        const underLimit = matchingAccounts.filter((a) => {
+          const stats = this.store.getAccountDailyStats(a.id)
+          return stats.postsToday < dailyLimit
+        })
+        if (underLimit.length === 0 && matchingAccounts.length > 0) {
+          console.warn(
+            `[Worker] 🛡️ Tất cả ${matchingAccounts.length} tài khoản đã đạt giới hạn an toàn ${dailyLimit} bài/ngày. Tạm dừng để bảo vệ dàn nick!`,
+          )
+          this.reportTaskResult(task.id, '', false, `Daily safety cap (${dailyLimit} posts/account) reached`)
+          this.finishTask()
+          return
+        }
+        matchingAccounts = underLimit
       }
 
       if (matchingAccounts.length === 0) {
@@ -476,17 +512,83 @@ export class WorkerService {
       }
 
       const platform = task.campaign.platform
-      if (this.roundRobinIndex[platform] === undefined) {
-        this.roundRobinIndex[platform] = 0
+      // Không mở trùng 1 nick đang chạy Scanner/Manual cùng lúc
+      const idleMatchingAccounts = matchingAccounts.filter((a) => !this.activeProfileIds.has(a.id))
+      if (idleMatchingAccounts.length === 0) {
+        console.log('[Worker] ⏳ Tất cả tài khoản phù hợp đang bận quét/chạy tác vụ khác. Hoãn task 15 giây để tránh đụng profile...')
+        this.taskQueue.unshift(task)
+        this.currentTask = null
+        this.currentCampaignId = null
+        this.currentAccountName = undefined
+        this.pushEvent('worker:status', this.getStatus())
+        this.taskCooldownTimer = setTimeout(() => this.processNextTask(), 15_000)
+        return
       }
-      const index = this.roundRobinIndex[platform] % matchingAccounts.length
-      const account = matchingAccounts[index]
-      this.roundRobinIndex[platform]++
+
+      let account: any
+      if (isGroupPostTask) {
+        const lastAccountId = (task as any).metadata?.lastAccountId as string | undefined
+        // Ưu tiên nick đăng ít bài nhất trong ngày, không trùng nick vừa chạy lượt trước (nếu có nick khác), và nghỉ lâu nhất
+        const sorted = [...idleMatchingAccounts].sort((a, b) => {
+          if (lastAccountId && idleMatchingAccounts.length > 1) {
+            const isLastA = a.id === lastAccountId ? 1 : 0
+            const isLastB = b.id === lastAccountId ? 1 : 0
+            if (isLastA !== isLastB) return isLastA - isLastB
+          }
+          const statA = this.store.getAccountDailyStats(a.id)
+          const statB = this.store.getAccountDailyStats(b.id)
+          if (statA.postsToday !== statB.postsToday) return statA.postsToday - statB.postsToday
+          return (statA.lastActiveAt || 0) - (statB.lastActiveAt || 0)
+        })
+        account = sorted[0]
+        const accStats = this.store.getAccountDailyStats(account.id)
+        console.log(`[Worker] 🔄 Xoay vòng chọn nick "${account.username}" (đã đăng ${accStats.postsToday}/${dailyLimit} bài hôm nay)`)
+      } else {
+        if (this.roundRobinIndex[platform] === undefined) {
+          this.roundRobinIndex[platform] = 0
+        }
+        const index = this.roundRobinIndex[platform] % idleMatchingAccounts.length
+        account = idleMatchingAccounts[index]
+        this.roundRobinIndex[platform]++
+      }
 
       this.currentAccountName = account.username
       this.pushEvent('worker:status', this.getStatus())
 
       const result = await this.executeWithPlaywright(task, account, executor)
+
+      // Nếu nick hiện tại đã hoàn thành lượt random 2-5 bài (hoặc chạm trần ngày) mà vẫn còn nhóm chưa đăng -> giao phần còn lại cho nick kế tiếp trong dàn 4 nick
+      const remainingGroups = (task as any).metadata?.remainingGroups
+      if (
+        isGroupPostTask &&
+        Array.isArray(remainingGroups) &&
+        remainingGroups.length > 0 &&
+        this.running &&
+        (!taskCampaignId || !this.cancelledCampaignIds.has(taskCampaignId))
+      ) {
+        const hasEligibleForNextTurn = accounts.some((a) => {
+          if ((a.platform || '').toUpperCase() !== platform.toUpperCase()) return false
+          if (a.status !== 'ACTIVE') return false
+          if (!this.ipv6Available && !parseProxyConfig(a.proxy) && !this.store.activeIpv4Accounts.has(a.id) && this.store.activeIpv4Accounts.size >= 5) {
+            return false
+          }
+          const postsToday = this.store.getAccountDailyStats(a.id).postsToday
+          return dailyLimit <= 0 || postsToday < dailyLimit
+        })
+
+        if (hasEligibleForNextTurn) {
+          console.log(`[Worker] 🔄 Chuyển ${remainingGroups.length} nhóm còn lại sang lượt tiếp theo (xoay sang nick khác).`)
+          this.taskQueue.push({
+            ...task,
+            id: `task_${Date.now()}_handoff`,
+            metadata: {
+              ...((task as any).metadata || {}),
+              remainingGroups,
+              lastAccountId: account.id,
+            },
+          } as TaskPayload)
+        }
+      }
       
       if (result === 'ALREADY_DONE') {
          this.reportTaskResult(task.id, account.id, false, 'ALREADY_DONE')
@@ -528,116 +630,234 @@ export class WorkerService {
     this.currentAccountName = undefined
     this.pushEvent('worker:status', this.getStatus())
     if (this.taskQueue.length > 0) {
-      this.taskCooldownTimer = setTimeout(() => this.processNextTask(), TASK_COOLDOWN_MS)
+      const nextTask = this.taskQueue[0]
+      const isHandoff = nextTask?.id?.endsWith('_handoff')
+      // Khi bàn giao nhóm còn lại sang nick khác: nghỉ ngẫu nhiên 3-6 phút để đỡ giống bot và giảm tải mỗi lượt
+      const cooldownMs = isHandoff
+        ? (Math.floor(Math.random() * 180_000) + 180_000)
+        : TASK_COOLDOWN_MS
+      if (isHandoff) {
+        console.log(`[Worker] ⏳ Chờ ${Math.round(cooldownMs / 60_000)} phút rồi xoay sang nick tiếp theo đăng phần nhóm còn lại...`)
+      }
+      this.taskCooldownTimer = setTimeout(() => this.processNextTask(), cooldownMs)
     }
   }
 
-  private async createBrowserContext(accountId: string, proxyUrl?: string): Promise<{ context: BrowserContext, page: Page }> {
-    const { FingerprintGenerator } = require('fingerprint-generator');
-    const { app } = require('electron');
-    const path = require('path');
-    const fs = require('fs');
-    
-    const profilePath = path.join(app.getPath('userData'), 'profiles', accountId);
-    
-    // FIX #4: Đảm bảo thư mục profile tồn tại trước khi Playwright dùng (Windows cần mkdir explicit)
+  isProfileBusy(accountId: string): boolean {
+    return this.activeProfileIds.has(accountId)
+  }
+
+  /**
+   * Opens an isolated Playwright browser profile using the exact same fingerprint,
+   * proxy, and persistent profile directory as automated tasks (OmniLogin behavior).
+   */
+  async openAccountBrowser(accountId: string): Promise<{ success: boolean; error?: string }> {
+    const account = this.store.getAccounts().find(a => a.id === accountId)
+    if (!account) return { success: false, error: 'Không tìm thấy tài khoản' }
+    if (this.activeProfileIds.has(accountId)) {
+      return {
+        success: false,
+        error: 'Profile của nick này đang chạy tác vụ tự động. Vui lòng đợi xong hoặc dừng trước khi mở thủ công.',
+      }
+    }
+
+    const platform = (account.platform || 'FACEBOOK').toUpperCase()
+    const domainMap: Record<string, { url: string; cookieDomain: string }> = {
+      FACEBOOK: { url: 'https://www.facebook.com', cookieDomain: '.facebook.com' },
+      TIKTOK: { url: 'https://www.tiktok.com', cookieDomain: '.tiktok.com' },
+      THREADS: { url: 'https://www.threads.net', cookieDomain: '.threads.net' },
+      YOUTUBE: { url: 'https://www.youtube.com', cookieDomain: '.youtube.com' },
+      INSTAGRAM: { url: 'https://www.instagram.com', cookieDomain: '.instagram.com' },
+      X: { url: 'https://x.com', cookieDomain: '.x.com' },
+      TWITTER: { url: 'https://x.com', cookieDomain: '.x.com' },
+    }
+    const target = domainMap[platform] || domainMap.FACEBOOK
+
+    let fallbackProxyUrl: string | undefined
+    if (!parseProxyConfig(account.proxy) && this.ipv6Available) {
+      const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
+      if (fixedIp && (await this.ipv6Service.bindIpToSystem(fixedIp))) {
+        this.localProxyService.start(8888)
+        this.localProxyService.setBindIp(fixedIp)
+        fallbackProxyUrl = 'http://127.0.0.1:8888'
+      }
+    }
+
+    const { context, page } = await this.createBrowserContext(accountId, fallbackProxyUrl, { forceHeadless: false })
+    await this.injectSessionCookies(context, account, target.cookieDomain).catch(() => {})
+
+    let latestCookies: any[] = []
+    let syncTimer: NodeJS.Timeout | null = null
+
+    const captureCookies = async () => {
+      try {
+        const cookies = await context.cookies()
+        if (cookies && cookies.length > 0) {
+          latestCookies = cookies
+        }
+      } catch {}
+    }
+
+    syncTimer = setInterval(() => {
+      void captureCookies()
+    }, 3000)
+
+    context.on('close', () => {
+      if (syncTimer) {
+        clearInterval(syncTimer)
+        syncTimer = null
+      }
+      if (latestCookies.length > 0) {
+        const newCookieStr = JSON.stringify(latestCookies)
+        this.store.updateAccountCookie(accountId, newCookieStr)
+        const hasLoginCookie = latestCookies.some(
+          c => c.name === 'c_user' || c.name === 'sessionid' || c.name === 'ds_user_id',
+        )
+        if (hasLoginCookie) {
+          this.store.updateAccountStatus(accountId, 'ACTIVE')
+        }
+        this.reportCapacityUpdate()
+        console.log(`[OmniProfile] Đã lưu ${latestCookies.length} cookies cho ${account.username} sau khi đóng trình duyệt.`)
+      }
+    })
+
+    void page.goto(target.url, { waitUntil: 'domcontentloaded', timeout: 35000 }).catch(() => {})
+    void captureCookies()
+    return { success: true }
+  }
+
+  private async createBrowserContext(
+    accountId: string,
+    proxyUrl?: string,
+    options?: { forceHeadless?: boolean },
+  ): Promise<{ context: BrowserContext; page: Page }> {
+    const { app } = require('electron')
+    const path = require('path')
+    const fs = require('fs')
+
+    const profilePath = path.join(app.getPath('userData'), 'profiles', accountId)
+
+    // Đảm bảo thư mục profile tồn tại và xoá lock file sót lại nếu crash
     if (!fs.existsSync(profilePath)) {
-      fs.mkdirSync(profilePath, { recursive: true });
+      fs.mkdirSync(profilePath, { recursive: true })
     } else {
-      // Xoá lock file nếu trình duyệt trước đó crash, tránh lỗi treo about:blank
-      const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket'];
+      const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket']
       for (const lf of lockFiles) {
-        const lfPath = path.join(profilePath, lf);
+        const lfPath = path.join(profilePath, lf)
         if (fs.existsSync(lfPath)) {
-           try { fs.unlinkSync(lfPath); } catch {}
+          try { fs.unlinkSync(lfPath) } catch {}
         }
       }
     }
 
-    const fingerprintGenerator = new FingerprintGenerator({
-        browsers: [{ name: 'chrome', minVersion: 110 }],
-        devices: ['desktop'],
-        operatingSystems: ['windows', 'macos'],
-    });
-    const fingerprint = fingerprintGenerator.getFingerprint();
-    
-    const settings = this.store.getSettings();
-    const isHeadless = settings?.runHeadless ?? false;
+    const account = accountId ? this.store.getAccounts().find(a => a.id === accountId) : undefined
+    const { fingerprint, changed } = ensureAccountFingerprint(
+      accountId || 'default',
+      account?.userAgent,
+      account?.fingerprint,
+    )
+    if (changed && account) {
+      this.store.updateAccountFingerprint(account.id, fingerprint)
+    }
 
-    // FIX #3: headless phải nằm trực tiếp trong options của launchPersistentContext
+    const settings = this.store.getSettings()
+    const isHeadless = options?.forceHeadless === false ? false : (settings?.runHeadless ?? false)
+
+    // Ưu tiên Proxy riêng gắn trên nick, sau đó mới tới fallback IPv6 local proxy
+    const accountProxy = parseProxyConfig(account?.proxy)
+    const effectiveProxy = accountProxy
+      ? {
+          server: accountProxy.server,
+          ...(accountProxy.username ? { username: accountProxy.username } : {}),
+          ...(accountProxy.password ? { password: accountProxy.password } : {}),
+        }
+      : proxyUrl
+        ? { server: proxyUrl }
+        : undefined
+
+    const launchArgs = [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--test-type',
+      '--disable-dev-shm-usage',
+      '--disable-web-security',
+      '--disable-blink-features=AutomationControlled',
+      '--disk-cache-size=20000000',
+      '--js-flags=--max-old-space-size=2048',
+      '--disable-features=PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies',
+      '--autoplay-policy=user-gesture-required',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-session-crashed-bubble',
+      '--hide-crash-restore-bubble',
+    ]
+
+    if (effectiveProxy) {
+      // Chặn rò rỉ IP thật qua WebRTC khi chạy qua Proxy
+      launchArgs.push('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
+    }
+
     const contextOptions: any = {
-       headless: isHeadless,
-       colorScheme: 'dark',
-       viewport: { width: 1280, height: 800 },
-       userAgent: (() => {
-           const accUserAgent = accountId ? this.store.getAccounts().find(a => a.id === accountId)?.userAgent : null;
-           if (accUserAgent && !accUserAgent.includes('Mobile') && !accUserAgent.includes('Android') && !accUserAgent.includes('iPhone')) {
-               return accUserAgent;
-           }
-           return fingerprint.fingerprint.navigator.userAgent;
-       })(),
-       executablePath: (() => {
-           const fs = require('fs');
-           if (process.platform === 'win32') {
-               const paths = [
-                   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-                   'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-                   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
-               ];
-               for (const p of paths) if (fs.existsSync(p)) return p;
-           } else if (process.platform === 'darwin') {
-               const paths = [
-                   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-                   '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
-               ];
-               for (const p of paths) if (fs.existsSync(p)) return p;
-           }
-           return undefined;
-       })(),
-       args: [
-         '--no-sandbox',
-         '--disable-setuid-sandbox',
-         '--test-type',
-         '--disable-dev-shm-usage',
-         '--disable-web-security',
-         '--disk-cache-size=20000000',
-         '--js-flags=--max-old-space-size=2048',
-         '--disable-features=PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies',
-         '--autoplay-policy=user-gesture-required',
-         '--no-first-run',
-         '--no-default-browser-check',
-         '--disable-session-crashed-bubble',
-         '--hide-crash-restore-bubble'
-       ]
+      headless: isHeadless,
+      colorScheme: 'dark',
+      viewport: fingerprint.viewport,
+      deviceScaleFactor: fingerprint.deviceScaleFactor,
+      locale: 'vi-VN',
+      timezoneId: fingerprint.timezoneId,
+      userAgent: fingerprint.userAgent,
+      executablePath: (() => {
+        if (process.platform === 'win32') {
+          const paths = [
+            'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+            'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+            'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+          ]
+          for (const p of paths) if (fs.existsSync(p)) return p
+        } else if (process.platform === 'darwin') {
+          const paths = [
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+          ]
+          for (const p of paths) if (fs.existsSync(p)) return p
+        }
+        return undefined
+      })(),
+      args: launchArgs,
     }
 
-    // TẠM THỜI TẮT PROXY ĐỂ TEST XEM CÓ PHẢI DO PROXY GÂY TREO KHÔNG
-    proxyUrl = undefined;
-    
-    if (proxyUrl) {
-       contextOptions.proxy = { server: proxyUrl }
+    if (effectiveProxy) {
+      contextOptions.proxy = effectiveProxy
     }
 
-    console.log('[Worker] Đang mở trình duyệt qua Playwright với options:', { ...contextOptions, proxy: proxyUrl });
-    
-    // Dùng Môi trường cứng (Persistent Context) để lưu Cache, LocalStorage chống Checkpoint
-    const context = await chromium.launchPersistentContext(profilePath, contextOptions);
-    console.log('[Worker] Đã mở trình duyệt thành công!');
-    
-    // Bỏ qua FingerprintInjector vì nó gây treo (hang) với playwright-extra stealth,
-    // stealth plugin đã lo việc evasion, ta chỉ cần userAgent từ FingerprintGenerator.
+    console.log(
+      `[OmniProfile] Mở profile "${account?.username || accountId}" | OS=${fingerprint.osName} | GPU=${fingerprint.webglVendor} | VP=${fingerprint.viewport.width}x${fingerprint.viewport.height} | Proxy=${effectiveProxy ? (accountProxy?.display || effectiveProxy.server) : 'Direct'}`,
+    )
 
-    // Lấy trang đầu tiên có sẵn trong context và đóng tất cả tab thừa từ phiên trước
-    const pages = context.pages();
-    const page = pages.length > 0 ? pages[0] : await context.newPage();
-    if (pages.length > 1) {
-      for (let i = 1; i < pages.length; i++) {
-        await pages[i].close().catch(() => {});
+    this.activeProfileIds.add(accountId)
+    try {
+      const context = await chromium.launchPersistentContext(profilePath, contextOptions)
+      context.on('close', () => {
+        this.activeProfileIds.delete(accountId)
+      })
+
+      // Inject lớp Anti-Detect (Canvas, WebGL, Audio, ClientHints, Screen) đồng bộ theo Profile ID
+      await context.addInitScript(buildAntiDetectInitScript(fingerprint))
+
+      // Lấy trang đầu tiên có sẵn trong context và đóng tất cả tab thừa từ phiên trước
+      const pages = context.pages()
+      const page = pages.length > 0 ? pages[0] : await context.newPage()
+      if (pages.length > 1) {
+        for (let i = 1; i < pages.length; i++) {
+          await pages[i].close().catch(() => {})
+        }
       }
+      await page.bringToFront().catch(() => {})
+
+      return { context, page }
+    } catch (err) {
+      this.activeProfileIds.delete(accountId)
+      throw err
     }
-    await page.bringToFront().catch(() => {});
-    
-    return { context, page }
   }
 
   /** Loads the stored login cookies into the browser profile when it has no active session yet. */

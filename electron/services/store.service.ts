@@ -1,4 +1,5 @@
 import Store from 'electron-store'
+import { AccountFingerprint } from './browser-profile.service'
 
 interface Session {
   token: string
@@ -21,15 +22,34 @@ export function getRestrictionCooldownMs(restrictCount: number): number {
   return RESTRICTION_COOLDOWNS_MS[index]
 }
 
-interface SocialAccount {
+export interface AccountDailyStats {
+  dayKey: string
+  postsToday: number
+  scansToday: number
+  lastActiveAt?: number
+}
+
+export interface AppSettings {
+  runHeadless: boolean
+  autoJoinKeywords?: string
+  maxPostsPerAccountPerDay?: number
+  minPostDelaySeconds?: number
+  maxPostDelaySeconds?: number
+  randomizeMediaHash?: boolean
+}
+
+export interface SocialAccount {
   id: string
   platform: string
   username: string
+  avatarUrl?: string
   cookieData: string
   tokenData?: string
   status: string
   isManual?: boolean
   userAgent?: string
+  proxy?: string        // Proxy riêng cố định cho profile (http://user:pass@ip:port, socks5://..., ip:port:user:pass)
+  fingerprint?: AccountFingerprint // Bộ dấu vân tay phần cứng cố định cho nick
   assignedIp?: string   // IPv6 cố định được gán 1 lần duy nhất khi lần đầu nhận từ server
   restrictedAt?: number // Lưu thời điểm bị cấm đăng để có thể thử lại sau cooldown
   restrictCount?: number // Số lần bị hạn chế liên tiếp, dùng để tăng dần thời gian chờ
@@ -47,9 +67,7 @@ interface AppData {
     email: string
     password: string
   } | null
-  appSettings: {
-    runHeadless: boolean
-  }
+  appSettings: AppSettings
   scannerConfig: ScannerConfig
   leads: ScrapedLead[]
   autoPostConfig: AutoPostConfig
@@ -112,6 +130,17 @@ export interface AiConfig {
   commentAccountSelection: 'random' | 'first_active'
 }
 
+export interface DiscoveredPage {
+  id: string
+  name: string
+  pageUrl: string
+  matchedKeyword?: string
+  lastPostUrl?: string
+  leadsFoundCount: number
+  hasActivePosts: boolean
+  lastScannedAt: number
+}
+
 export interface ScannerConfig {
   industryMode?: 'RECRUITMENT' | 'SPA_BEAUTY';
   groups: string[];
@@ -121,6 +150,8 @@ export interface ScannerConfig {
   excludeKeywords?: string[];
   autoFilterSpam?: boolean;
   scanComments?: boolean;
+  scanCompetitorPages?: boolean;
+  competitorPageKeywords?: string[];
   maxPostAgeDays?: number; // Chỉ quét bài đăng trong vòng N ngày đổ lại (mặc định 3)
   maxPostLength?: number; // Bỏ qua bài viết dài hơn N ký tự (0 = không giới hạn, mặc định 400 để né bài tuyển dụng/JD dài)
   intervalMinutes: number;
@@ -148,7 +179,11 @@ const schema = {
   appSettings: {
     type: 'object',
     default: {
-      runHeadless: false
+      runHeadless: false,
+      maxPostsPerAccountPerDay: 8,
+      minPostDelaySeconds: 45,
+      maxPostDelaySeconds: 90,
+      randomizeMediaHash: true,
     }
   },
   autoPostConfig: {
@@ -351,12 +386,20 @@ export class StoreService {
       ; (this.store as any).set('autoPostConfig', { ...current, ...config })
   }
 
-  getSettings(): { runHeadless: boolean } {
-    return (this.store as any).get('appSettings') ?? { runHeadless: false }
+  getSettings(): AppSettings {
+    const defaults: AppSettings = {
+      runHeadless: false,
+      maxPostsPerAccountPerDay: 8,
+      minPostDelaySeconds: 45,
+      maxPostDelaySeconds: 90,
+      randomizeMediaHash: true,
+    }
+    return { ...defaults, ...(((this.store as any).get('appSettings') as Partial<AppSettings>) ?? {}) }
   }
 
-  updateSettings(settings: { runHeadless: boolean }): void {
-    (this.store as any).set('appSettings', settings)
+  updateSettings(settings: Partial<AppSettings>): void {
+    const current = this.getSettings()
+    ;(this.store as any).set('appSettings', { ...current, ...settings })
   }
 
   getGroupBlacklist(): string[] {
@@ -379,7 +422,10 @@ export class StoreService {
   }
 
   private static normalizeGroupKey(groupUrl: string): string {
-    return groupUrl.split(/[?#]/)[0].replace(/\/+$/, '').toLowerCase()
+    const clean = (groupUrl || '').split(/[?#]/)[0].replace(/\/+$/, '').toLowerCase()
+    const groupMatch = clean.match(/\/groups\/([^/]+)/)
+    if (groupMatch) return `group:${groupMatch[1]}`
+    return clean
   }
 
   private static currentDayKey(): string {
@@ -478,6 +524,79 @@ export class StoreService {
     }
   }
 
+  updateAccountProxy(id: string, proxy: string): SocialAccount | null {
+    const accounts = this.getAccounts()
+    const index = accounts.findIndex(a => a.id === id)
+    if (index === -1) return null
+    const clean = proxy.trim()
+    if (clean) {
+      accounts[index].proxy = clean
+    } else {
+      delete accounts[index].proxy
+    }
+    this.saveAccounts(accounts)
+    return accounts[index]
+  }
+
+  updateAccountFingerprint(id: string, fingerprint: AccountFingerprint): void {
+    const accounts = this.getAccounts()
+    const index = accounts.findIndex(a => a.id === id)
+    if (index !== -1) {
+      accounts[index].fingerprint = fingerprint
+      accounts[index].userAgent = fingerprint.userAgent
+      this.saveAccounts(accounts)
+    }
+  }
+
+  getAccountDailyStats(accountId: string): AccountDailyStats {
+    const dayKey = StoreService.currentDayKey()
+    const all = ((this.store as any).get('accountDailyStats') as Record<string, AccountDailyStats>) ?? {}
+    const entry = all[accountId]
+    if (!entry || entry.dayKey !== dayKey) {
+      return { dayKey, postsToday: 0, scansToday: 0, lastActiveAt: entry?.lastActiveAt }
+    }
+    return entry
+  }
+
+  getAllAccountDailyStats(): Record<string, AccountDailyStats> {
+    const dayKey = StoreService.currentDayKey()
+    const all = ((this.store as any).get('accountDailyStats') as Record<string, AccountDailyStats>) ?? {}
+    const out: Record<string, AccountDailyStats> = {}
+    for (const [accId, entry] of Object.entries(all)) {
+      if (!entry) continue
+      out[accId] = entry.dayKey === dayKey
+        ? entry
+        : { dayKey, postsToday: 0, scansToday: 0, lastActiveAt: entry.lastActiveAt }
+    }
+    return out
+  }
+
+  incrementAccountDailyPost(accountId: string, count = 1): void {
+    const dayKey = StoreService.currentDayKey()
+    const all = ((this.store as any).get('accountDailyStats') as Record<string, AccountDailyStats>) ?? {}
+    const prev = this.getAccountDailyStats(accountId)
+    all[accountId] = {
+      dayKey,
+      postsToday: prev.postsToday + count,
+      scansToday: prev.scansToday,
+      lastActiveAt: Date.now(),
+    }
+    ;(this.store as any).set('accountDailyStats', all)
+  }
+
+  incrementAccountDailyScan(accountId: string): void {
+    const dayKey = StoreService.currentDayKey()
+    const all = ((this.store as any).get('accountDailyStats') as Record<string, AccountDailyStats>) ?? {}
+    const prev = this.getAccountDailyStats(accountId)
+    all[accountId] = {
+      dayKey,
+      postsToday: prev.postsToday,
+      scansToday: prev.scansToday + 1,
+      lastActiveAt: Date.now(),
+    }
+    ;(this.store as any).set('accountDailyStats', all)
+  }
+
   addAccounts(newAccounts: SocialAccount[]): void {
     const existing = this.getAccounts()
     const merged = [...existing]
@@ -524,6 +643,8 @@ export class StoreService {
       excludeKeywords: [],
       autoFilterSpam: true,
       scanComments: true,
+      scanCompetitorPages: false,
+      competitorPageKeywords: [],
       maxPostAgeDays: 3,
       maxPostLength: 30,
       intervalMinutes: 1,
@@ -574,6 +695,75 @@ export class StoreService {
   clearLeads(): void {
     (this.store as any).set('leads', []);
     (this.store as any).set('scannedPostIds', []);
+  }
+
+  getDiscoveredPages(): DiscoveredPage[] {
+    const raw = ((this.store as any).get('discoveredPages') as DiscoveredPage[]) ?? []
+    const invalidNames = new Set(['video', 'trang chủ', 'trang chu', 'home', 'watch', 'facebook', 'fanpage', 'thông báo'])
+    return raw.map((p) => {
+      if (invalidNames.has((p.name || '').trim().toLowerCase())) {
+        const slug = p.pageUrl.split('/').filter(Boolean).pop() || p.id
+        return { ...p, name: slug }
+      }
+      return p
+    })
+  }
+
+  upsertDiscoveredPage(input: {
+    id: string
+    name: string
+    pageUrl: string
+    matchedKeyword?: string
+    lastPostUrl?: string
+    hasActivePosts?: boolean
+    lastScannedAt?: number
+    addedLeads?: number
+  }): DiscoveredPage {
+    const pages = this.getDiscoveredPages()
+    const cleanId = input.id.toLowerCase().trim()
+    const idx = pages.findIndex((p) => p.id === cleanId || p.pageUrl.toLowerCase() === input.pageUrl.toLowerCase())
+    const now = input.lastScannedAt ?? Date.now()
+
+    if (idx !== -1) {
+      const existing = pages[idx]
+      const updated: DiscoveredPage = {
+        ...existing,
+        name: input.name && input.name !== 'Fanpage' ? input.name : existing.name,
+        pageUrl: input.pageUrl || existing.pageUrl,
+        matchedKeyword: input.matchedKeyword || existing.matchedKeyword,
+        lastPostUrl: input.lastPostUrl || existing.lastPostUrl,
+        hasActivePosts: input.hasActivePosts ?? existing.hasActivePosts,
+        leadsFoundCount: existing.leadsFoundCount + (input.addedLeads ?? 0),
+        lastScannedAt: now,
+      }
+      pages.splice(idx, 1)
+      pages.unshift(updated)
+      ;(this.store as any).set('discoveredPages', pages.slice(0, 300))
+      return updated
+    }
+
+    const created: DiscoveredPage = {
+      id: cleanId,
+      name: input.name || cleanId,
+      pageUrl: input.pageUrl,
+      matchedKeyword: input.matchedKeyword,
+      lastPostUrl: input.lastPostUrl,
+      hasActivePosts: input.hasActivePosts ?? true,
+      leadsFoundCount: input.addedLeads ?? 0,
+      lastScannedAt: now,
+    }
+    pages.unshift(created)
+    ;(this.store as any).set('discoveredPages', pages.slice(0, 300))
+    return created
+  }
+
+  removeDiscoveredPage(id: string): void {
+    const pages = this.getDiscoveredPages().filter((p) => p.id !== id)
+    ;(this.store as any).set('discoveredPages', pages)
+  }
+
+  clearDiscoveredPages(): void {
+    ;(this.store as any).set('discoveredPages', [])
   }
 
   getScannedPostIds(): string[] {

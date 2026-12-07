@@ -52,8 +52,12 @@ export function parsePostAgeDays(timeStr?: string, referenceDate: Date = new Dat
   const monthMatch = s.match(/(\d+)\s*(?:tháng|thang|month|months)\s*(?:trước|ago)?$/i)
   if (monthMatch) return parseInt(monthMatch[1], 10) * 30
 
-  // Ngày tháng cụ thể: "24 Tháng 10 lúc 14:00" hoặc "24 tháng 10" hoặc "24 thg 10"
-  const vnDateMatch = s.match(/(\d{1,2})\s+(?:tháng|thg)\s+(\d{1,2})(?:\s+năm\s+(\d{4}))?/i)
+  // Năm / years: "1 năm", "2 years ago"
+  const yearMatch = s.match(/(\d+)\s*(?:năm|nam|year|years)\s*(?:trước|ago)?$/i)
+  if (yearMatch) return parseInt(yearMatch[1], 10) * 365
+
+  // Ngày tháng cụ thể: "24 Tháng 10 lúc 14:00", "24 tháng 10, 2024" hoặc "24 thg 10 năm 2024"
+  const vnDateMatch = s.match(/(\d{1,2})\s+(?:tháng|thg)\s+(\d{1,2})(?:\s*(?:năm|,)\s*(\d{4}))?/i)
   if (vnDateMatch) {
     const day = parseInt(vnDateMatch[1], 10)
     const month = parseInt(vnDateMatch[2], 10) - 1
@@ -1132,9 +1136,10 @@ export function evaluateCandidateComment(
 export class ScannerService {
   private timer: NodeJS.Timeout | null = null
   private cycleInProgress = false
-  private accountRotation = 0
   private quickScanGroupIndex = 0 // Xoay vòng nhóm khi quét luân phiên
   private currentContext: BrowserContext | null = null
+  private keywordGroupCache = new Map<string, { urls: string[]; cachedAt: number }>()
+  private competitorTargetCache = new Map<string, { urls: string[]; cachedAt: number }>()
 
   constructor(
     private readonly store: StoreService,
@@ -1143,6 +1148,7 @@ export class ScannerService {
     private readonly createContext: CreateContext,
     private readonly isWorkerBusy: () => boolean,
     private readonly pushEvent: PushEvent,
+    private readonly isAccountBusy: (accountId: string) => boolean = () => false,
   ) { }
 
   getConfig(): ScannerConfig {
@@ -1159,6 +1165,8 @@ export class ScannerService {
     excludeKeywords?: string[]
     autoFilterSpam?: boolean
     scanComments?: boolean
+    scanCompetitorPages?: boolean
+    competitorPageKeywords?: string[]
     maxPostAgeDays?: number
     maxPostLength?: number
     intervalMinutes: number
@@ -1172,9 +1180,12 @@ export class ScannerService {
     const commentKeywords = Array.from(new Set((input.commentKeywords ?? []).map((k) => k.trim()).filter((k) => k.length > 0)))
     const excludeKeywords = Array.from(new Set((input.excludeKeywords ?? []).map((k) => k.trim()).filter((k) => k.length > 0)))
 
-    if (groups.length === 0) return { success: false, error: 'Cần ít nhất 1 nhóm hợp lệ' }
+    const competitorPageKeywords = Array.from(new Set((input.competitorPageKeywords ?? []).map((k) => k.trim()).filter((k) => k.length > 0)))
+    if (groups.length === 0 && competitorPageKeywords.length === 0) {
+      return { success: false, error: 'Cần ít nhất 1 nhóm mục tiêu hoặc 1 từ khóa/link Quét Page đối thủ' }
+    }
     if (groups.length > MAX_GROUPS) return { success: false, error: `Tối đa ${MAX_GROUPS} nhóm` }
-    if (keywords.length === 0) return { success: false, error: 'Cần ít nhất 1 từ khóa tìm kiếm' }
+    if (keywords.length === 0 && competitorPageKeywords.length === 0) return { success: false, error: 'Cần ít nhất 1 từ khóa tìm kiếm' }
 
     const rawRecipient = (input.notifyRecipient ?? '').trim()
     const notifyRecipient = rawRecipient ? normalizeRecipientInput(rawRecipient) : ''
@@ -1194,6 +1205,8 @@ export class ScannerService {
       excludeKeywords,
       autoFilterSpam: input.autoFilterSpam ?? true,
       scanComments: input.scanComments ?? false,
+      scanCompetitorPages: input.scanCompetitorPages ?? false,
+      competitorPageKeywords,
       maxPostAgeDays,
       maxPostLength,
       intervalMinutes,
@@ -1208,8 +1221,9 @@ export class ScannerService {
 
   start(): { success: boolean; error?: string } {
     const config = this.store.getScannerConfig()
-    if (config.groups.length === 0 || config.keywords.length === 0) {
-      return { success: false, error: 'Hãy lưu danh sách nhóm và từ khóa trước' }
+    const hasPageTargets = (config.competitorPageKeywords?.length ?? 0) > 0
+    if ((config.groups.length === 0 && !hasPageTargets) || (config.keywords.length === 0 && !hasPageTargets)) {
+      return { success: false, error: 'Hãy lưu danh sách nhóm (hoặc Page đối thủ) và từ khóa trước' }
     }
     this.store.updateScannerConfig({ isRunning: true })
     this.log('▶️ Bắt đầu săn khách')
@@ -1251,13 +1265,28 @@ export class ScannerService {
 
   private async runCycle(): Promise<void> {
     if (!this.isRunning()) return
-    const intervalMs = this.store.getScannerConfig().intervalMinutes * 60 * 1000
+    const configuredMinutes = this.store.getScannerConfig().intervalMinutes
 
-    if (this.cycleInProgress || this.isWorkerBusy()) {
+    // Chế độ chạy liên tục: nếu cấu hình <= 3 phút thì nghỉ ngẫu nhiên từ 1 đến 3 phút (60s - 180s)
+    // Nếu cấu hình > 3 phút thì thêm ±15% ngẫu nhiên quanh mức cấu hình để tránh nhịp máy móc
+    const getNextDelayMs = (): number => {
+      if (configuredMinutes <= 3) {
+        return randomBetween(60_000, 180_000)
+      }
+      const baseMs = configuredMinutes * 60 * 1000
+      const jitter = Math.round(baseMs * 0.15)
+      return randomBetween(Math.max(60_000, baseMs - jitter), baseMs + jitter)
+    }
+
+    if (this.cycleInProgress || this.isWorkerBusy() || !this.pickAccount()) {
+      if (this.isRunning() && !this.cycleInProgress && !this.isWorkerBusy() && !this.pickAccount()) {
+        this.log('⏳ Hiện chưa có nick Facebook rảnh (đang chạy tác vụ khác), thử lại sau 1 phút...')
+      }
       this.scheduleNext(BUSY_RETRY_MS)
       return
     }
 
+    let nextDelayMs = getNextDelayMs()
     this.cycleInProgress = true
     this.emitStatus()
     try {
@@ -1268,20 +1297,32 @@ export class ScannerService {
       this.cycleInProgress = false
       this.currentContext = null
       this.emitStatus()
+      nextDelayMs = getNextDelayMs()
       if (this.isRunning()) {
-        const mins = this.store.getScannerConfig().intervalMinutes
-        this.log(`⏳ Nghỉ ${mins} phút để thu hồi RAM & tránh checkpoint Facebook, sau đó sẽ tự động vào quét lượt tiếp theo...`)
+        const totalSecs = Math.round(nextDelayMs / 1000)
+        const minsPart = Math.floor(totalSecs / 60)
+        const secsPart = totalSecs % 60
+        const waitText = secsPart > 0 ? `${minsPart} phút ${secsPart} giây` : `${minsPart} phút`
+        this.log(`⏳ Nghỉ ngẫu nhiên ${waitText} để thu hồi RAM & tránh checkpoint Facebook, sau đó sẽ tự động vào quét lượt tiếp theo...`)
       }
-      this.scheduleNext(intervalMs)
+      this.scheduleNext(nextDelayMs)
     }
   }
 
   private pickAccount() {
     const accounts = this.store
       .getAccounts()
-      .filter((a) => (a.platform || '').toUpperCase() === 'FACEBOOK' && a.status === 'ACTIVE')
+      .filter((a) => (a.platform || '').toUpperCase() === 'FACEBOOK' && a.status === 'ACTIVE' && !this.isAccountBusy(a.id))
     if (accounts.length === 0) return null
-    return accounts[this.accountRotation++ % accounts.length]
+
+    // Xoay vòng công bằng giữa 3-4 nick: ưu tiên nick quét ít nhất hôm nay và nghỉ lâu nhất
+    const sorted = [...accounts].sort((a, b) => {
+      const statA = this.store.getAccountDailyStats(a.id)
+      const statB = this.store.getAccountDailyStats(b.id)
+      if (statA.scansToday !== statB.scansToday) return statA.scansToday - statB.scansToday
+      return (statA.lastActiveAt || 0) - (statB.lastActiveAt || 0)
+    })
+    return sorted[0]
   }
 
   private async scanAllGroups(): Promise<void> {
@@ -1292,10 +1333,12 @@ export class ScannerService {
       return
     }
 
-    this.log(`🔍 Bắt đầu lượt quét ${config.groups.length} nhóm bằng tài khoản ${account.username}`)
+    this.store.incrementAccountDailyScan(account.id)
+    const scanStats = this.store.getAccountDailyStats(account.id)
+    this.log(`🔍 Bắt đầu lượt quét ${config.groups.length} nhóm bằng tài khoản ${account.username} (lượt #${scanStats.scansToday} hôm nay)`)
 
     let proxyUrl: string | undefined
-    if (this.ipv6Service.isAvailable) {
+    if (!account.proxy && this.ipv6Service.isAvailable) {
       const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
       const bound = await this.ipv6Service.bindIpToSystem(fixedIp)
       if (bound) {
@@ -1341,7 +1384,46 @@ export class ScannerService {
       // 1. KIỂM TRA VÀ CHUYỂN NGAY VỀ TÀI KHOẢN CÁ NHÂN NẾU ĐANG KẸT Ở FANPAGE
       await this.ensurePersonalProfile(page)
 
-      // Biến đổi danh sách đầu vào (chứa cả URL và Từ khóa) thành danh sách URL nhóm thuần
+      // 2. Ưu tiên Quét Fanpage & Bài viết đối thủ trước (chỉ ~40-60s) để cập nhật ngay Kho Page Tiềm Năng
+      const pageKeywordPool = (config.competitorPageKeywords && config.competitorPageKeywords.length > 0)
+        ? config.competitorPageKeywords
+        : config.keywords
+      if ((config.scanCompetitorPages || (config.competitorPageKeywords && config.competitorPageKeywords.length > 0)) && this.isRunning() && !browserClosedExternally && pageKeywordPool.length > 0) {
+        const searchKeywords = pageKeywordPool.filter((k) => k.trim().length >= 3).slice(0, 5)
+        if (searchKeywords.length > 0) {
+          this.log(`🎯 Đang tìm Fanpage & Bài viết đối thủ (${searchKeywords.join(', ')})...`)
+          const competitorPosts = await this.discoverCompetitorPostUrls(page, searchKeywords)
+          const limitedPosts = competitorPosts.slice(0, 12)
+          this.log(`📌 Tìm thấy ${competitorPosts.length} bài viết/video từ Page còn hoạt động (<= 2 tháng), tiến hành quét bình luận ${limitedPosts.length} bài...`)
+
+          for (const postUrl of limitedPosts) {
+            if (!this.isRunning() || browserClosedExternally) break
+            try {
+              const compResult = await this.scanCompetitorPostComments(page, postUrl, config)
+              cycleLeads.push(...compResult.newLeads)
+              newLeads += compResult.newLeads.length
+              if (compResult.newLeads.length > 0 && config.notifyRecipient && this.isRunning() && !browserClosedExternally) {
+                try {
+                  await this.sendDigest(page, config.notifyRecipient, compResult.newLeads, compResult.pageName || 'Page đối thủ')
+                  this.log(`📨 Đã gửi ${compResult.newLeads.length} khách bình luận từ Page đối thủ vào Messenger`)
+                } catch (err) {
+                  this.log(`⚠️ Chưa gửi được tin nhắn báo khách Page đối thủ: ${(err as Error).message}`)
+                }
+              }
+            } catch (err) {
+              if ((err as Error).message === 'SESSION_EXPIRED') {
+                this.log(`🚨 Tài khoản ${account.username} hết phiên đăng nhập -> đánh dấu CHECKPOINT`)
+                this.store.updateAccountStatus(account.id, 'CHECKPOINT')
+                break
+              }
+              this.log(`⚠️ Bỏ qua bài viết đối thủ ${postUrl}: ${(err as Error).message}`)
+            }
+            await sleep(randomBetween(2000, 3500))
+          }
+        }
+      }
+
+      // 3. Biến đổi danh sách nhóm đầu vào (chứa cả URL và Từ khóa) thành danh sách URL nhóm thuần
       const targetGroupUrls = new Set<string>()
       for (const input of config.groups) {
         if (!this.isRunning()) break
@@ -1350,26 +1432,36 @@ export class ScannerService {
           continue
         }
 
-        // Nếu là từ khoá, tiến hành tìm kiếm nhóm
+        // Nếu là từ khoá, ưu tiên dùng cache 3 giờ để tránh gọi trang Search liên tục mỗi 1-3 phút
+        const kwKey = input.trim().toLowerCase()
+        const cached = this.keywordGroupCache.get(kwKey)
+        if (cached && Date.now() - cached.cachedAt < 3 * 60 * 60_000 && cached.urls.length > 0) {
+          this.log(`⚡ Dùng lại ${cached.urls.length} nhóm đã tìm cho từ khoá "${input}" (tránh tìm kiếm lặp lại)`)
+          for (const u of cached.urls) targetGroupUrls.add(u)
+          continue
+        }
+
         this.log(`🔍 Tìm kiếm các nhóm cho từ khoá: "${input}"...`)
         try {
           await page.goto(`https://www.facebook.com/groups/search/groups/?q=${encodeURIComponent(input)}`, { waitUntil: 'domcontentloaded' })
           await sleep(3000)
 
           let foundCount = 0
+          const foundForKeyword: string[] = []
           for (let i = 0; i < 5; i++) { // Scroll 5 lần để kiếm cỡ 10-20 nhóm là đẹp
             const urls = await page.evaluate(() => {
               const resultUrls: string[] = []
-              const groupPattern = /https:\/\/(?:www|m|web)\.facebook\.com\/groups\/([a-zA-Z0-9._-]+)/i
+              const groupPattern = /\/groups\/([a-zA-Z0-9._-]+)/i
+              const reserved = new Set(['search', 'discover', 'feed', 'joins', 'create', 'category', 'notifications', 'requests', 'you'])
 
-              // 1. Tìm toàn bộ các thẻ <a>
-              const allLinks = Array.from(document.querySelectorAll('a[href]'))
+              // 1. Tìm toàn bộ các thẻ <a> (hỗ trợ cả URL tuyệt đối và đường dẫn tương đối /groups/...)
+              const allLinks = Array.from(document.querySelectorAll('a[href*="/groups/"]'))
               for (const a of allLinks) {
-                const href = a.getAttribute('href') || ''
+                const href = (a as HTMLAnchorElement).href || a.getAttribute('href') || ''
                 const match = href.match(groupPattern)
                 if (match) {
                   const slug = match[1]
-                  if (slug && !['search', 'discover', 'feed', 'joins', 'create'].includes(slug.toLowerCase())) {
+                  if (slug && !reserved.has(slug.toLowerCase())) {
                     resultUrls.push(`https://www.facebook.com/groups/${slug}`)
                   }
                 }
@@ -1382,7 +1474,7 @@ export class ScannerService {
                 const match = href.match(groupPattern)
                 if (match) {
                   const slug = match[1]
-                  if (slug && !['search', 'discover', 'feed', 'joins', 'create'].includes(slug.toLowerCase())) {
+                  if (slug && !reserved.has(slug.toLowerCase())) {
                     resultUrls.push(`https://www.facebook.com/groups/${slug}`)
                   }
                 }
@@ -1394,12 +1486,16 @@ export class ScannerService {
             for (const url of urls) {
               if (!targetGroupUrls.has(url)) {
                 targetGroupUrls.add(url)
+                foundForKeyword.push(url)
                 foundCount++
               }
             }
             if (foundCount >= 15) break // Lấy tối đa 15 nhóm tốt nhất mỗi từ khóa
             await page.evaluate(() => window.scrollBy(0, 1500))
             await sleep(2000)
+          }
+          if (foundForKeyword.length > 0) {
+            this.keywordGroupCache.set(kwKey, { urls: foundForKeyword, cachedAt: Date.now() })
           }
           this.log(`✅ Đã tìm thấy ${foundCount} nhóm cho từ khóa "${input}"`)
         } catch (err) {
@@ -1485,6 +1581,452 @@ export class ScannerService {
     }
 
     this.log(`✅ Xong lượt quét: ${groupsScanned}/${config.groups.length} nhóm, đọc ${totalPostsRead} bài, ${newLeads} khách mới`)
+  }
+
+  private async discoverCompetitorPostUrls(page: Page, keywords: string[]): Promise<string[]> {
+    const discovered = new Set<string>()
+    const reserved = new Set([
+      'search', 'discover', 'feed', 'joins', 'create', 'category', 'notifications',
+      'requests', 'you', 'groups', 'watch', 'marketplace', 'events', 'stories', 'login', 'help', 'pages', 'ads',
+    ])
+
+    for (const kw of keywords) {
+      if (!this.isRunning() || page.isClosed()) break
+      const kwKey = kw.trim().toLowerCase()
+      const cached = this.competitorTargetCache.get(kwKey)
+      if (cached && Date.now() - cached.cachedAt < 3 * 60 * 60_000 && cached.urls.length > 0) {
+        for (const u of cached.urls) discovered.add(u)
+        continue
+      }
+
+      const foundForKw = new Set<string>()
+      try {
+        // Nếu người dùng dán trực tiếp Link Fanpage hoặc Link Bài viết của Page -> quét thẳng luôn
+        if (/^https?:\/\/(?:www|m|web)\.facebook\.com\//i.test(kw.trim()) && !kw.includes('/groups/')) {
+          const directUrl = kw.trim().split('#')[0].replace(/^https?:\/\/(?:m|web)\.facebook\.com/i, 'https://www.facebook.com')
+          if (/\/posts\/[a-zA-Z0-9]+/i.test(directUrl) || /permalink\.php\?story_fbid=/i.test(directUrl) || /\/(?:videos|reel)\/[a-zA-Z0-9]+/i.test(directUrl)) {
+            foundForKw.add(directUrl)
+          } else {
+            await page.goto(directUrl, { waitUntil: 'domcontentloaded', timeout: 25000 })
+            await sleep(2500)
+            await page.evaluate(() => window.scrollBy(0, 900)).catch(() => {})
+            await sleep(1500)
+            const postsOnDirectPage = await page.evaluate(() => {
+              const out: string[] = []
+              const links = Array.from(document.querySelectorAll('a[href]')) as HTMLAnchorElement[]
+              for (const a of links) {
+                const href = a.href || ''
+                if (href.includes('/groups/')) continue
+                if (/\/posts\/[a-zA-Z0-9]+/i.test(href) || /permalink\.php\?story_fbid=/i.test(href)) {
+                  const clean = href.split('#')[0].replace(/^https?:\/\/(?:m|web)\.facebook\.com/i, 'https://www.facebook.com')
+                  out.push(clean.includes('permalink.php') ? clean : clean.split('?')[0])
+                }
+              }
+              return Array.from(new Set(out)).slice(0, 4)
+            }).catch(() => [] as string[])
+            for (const p of postsOnDirectPage) foundForKw.add(p)
+            if (postsOnDirectPage.length > 0) {
+              const pageTitle = await this.extractRealPageName(page, directUrl)
+              this.saveDiscoveredPage(directUrl, pageTitle, kw, postsOnDirectPage[0], 0)
+            }
+          }
+          const kwUrls = Array.from(foundForKw)
+          if (kwUrls.length > 0) {
+            this.competitorTargetCache.set(kwKey, { urls: kwUrls, cachedAt: Date.now() })
+            for (const u of kwUrls) discovered.add(u)
+          }
+          continue
+        }
+
+        // 1. Tìm trực tiếp các bài viết công khai (từ Page/cá nhân, loại bỏ link nhóm)
+        await page.goto(`https://www.facebook.com/search/posts/?q=${encodeURIComponent(kw)}`, {
+          waitUntil: 'domcontentloaded',
+          timeout: 30000,
+        })
+        await sleep(3000)
+
+        for (let s = 0; s < 3; s++) {
+          if (!this.isRunning() || page.isClosed()) break
+          const postLinks = await page.evaluate(() => {
+            const out: string[] = []
+            const links = Array.from(document.querySelectorAll('a[href]')) as HTMLAnchorElement[]
+            for (const a of links) {
+              const href = a.href || a.getAttribute('href') || ''
+              if (!href || href.includes('/groups/')) continue
+              if (
+                /\/posts\/[a-zA-Z0-9]+/i.test(href) ||
+                /permalink\.php\?story_fbid=/i.test(href) ||
+                /\/(?:videos|reel)\/[a-zA-Z0-9]+/i.test(href)
+              ) {
+                const clean = href.split('#')[0].replace(/^https?:\/\/(?:m|web)\.facebook\.com/i, 'https://www.facebook.com')
+                out.push(clean.includes('permalink.php') ? clean : clean.split('?')[0])
+              }
+            }
+            return Array.from(new Set(out))
+          }).catch(() => [] as string[])
+
+          for (const link of postLinks) {
+            if (foundForKw.size >= 5) break
+            foundForKw.add(link)
+          }
+          if (foundForKw.size >= 5) break
+          await page.evaluate(() => window.scrollBy(0, 1200)).catch(() => {})
+          await sleep(1500)
+        }
+
+        // 2. Cuộn lấy FULL danh sách Fanpage đối thủ theo từ khoá & kiểm tra bài viết / video trong 2 tháng gần nhất (<= 60 ngày)
+        await page.goto(`https://www.facebook.com/search/pages/?q=${encodeURIComponent(kw)}`, {
+          waitUntil: 'domcontentloaded',
+          timeout: 30000,
+        })
+        await sleep(3000)
+
+        const allPageLinks = new Set<string>()
+        let noNewPagesRounds = 0
+        for (let scrollRound = 0; scrollRound < 6; scrollRound++) {
+          if (!this.isRunning() || page.isClosed()) break
+          const batchLinks = await page.evaluate((reservedArr: string[]) => {
+            const reservedSet = new Set(reservedArr)
+            const out: string[] = []
+            // CHỈ lấy link kết quả nằm trong khu vực danh sách tìm kiếm chính (div[role="main"]), tránh quơ nhầm menu/sidebar
+            const resultScope = document.querySelector('div[role="main"]')
+            if (!resultScope) return out
+            const cards = Array.from(resultScope.querySelectorAll('div[role="article"]'))
+            const linkElements = cards.length > 0
+              ? cards.flatMap((c) => Array.from(c.querySelectorAll('a[href]')) as HTMLAnchorElement[])
+              : (Array.from(resultScope.querySelectorAll('a[href]')) as HTMLAnchorElement[])
+
+            for (const a of linkElements) {
+              const href = (a.href || '').split('?')[0].replace(/\/+$/, '')
+              const m = href.match(/^https:\/\/(?:www|m|web)\.facebook\.com\/([a-zA-Z0-9._-]+)$/i)
+              if (!m) continue
+              const slug = m[1]
+              if (!slug || reservedSet.has(slug.toLowerCase()) || slug.endsWith('.php')) continue
+              out.push(`https://www.facebook.com/${slug}`)
+            }
+            return Array.from(new Set(out))
+          }, Array.from(reserved)).catch(() => [] as string[])
+
+          const beforeSize = allPageLinks.size
+          for (const pl of batchLinks) {
+            if (allPageLinks.size >= 15) break
+            allPageLinks.add(pl)
+          }
+          if (allPageLinks.size >= 15) break
+          if (allPageLinks.size === beforeSize) {
+            noNewPagesRounds++
+            if (noNewPagesRounds >= 2) break
+          } else {
+            noNewPagesRounds = 0
+          }
+          await page.evaluate(() => window.scrollBy(0, 1400)).catch(() => {})
+          await sleep(1800)
+        }
+
+        const pageLinks = Array.from(allPageLinks)
+        this.log(`🔎 Tìm thấy ${pageLinks.length} Fanpage cho từ khoá "${kw}", đang kiểm tra bài viết & video trong 2 tháng gần nhất...`)
+
+        for (const pageUrl of pageLinks) {
+          if (!this.isRunning() || page.isClosed()) break
+          try {
+            await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: 25000 })
+            await sleep(2500)
+            await page.evaluate(() => window.scrollBy(0, 1100)).catch(() => {})
+            await sleep(1500)
+            // Hover các thẻ thời gian để Facebook nhả link bài viết thật thay vì href="#"
+            await this.revealLazyPostLinks(page)
+
+            const collectPageMediaAndAges = async () => page.evaluate(() => {
+              const mediaUrls: string[] = []
+              const mainEl = document.querySelector('div[role="main"]') || document.body
+              const links = Array.from(mainEl.querySelectorAll('a[href]')) as HTMLAnchorElement[]
+              for (const a of links) {
+                const href = a.href || ''
+                if (!href || href.includes('/groups/')) continue
+                if (
+                  /\/posts\/[a-zA-Z0-9]+/i.test(href) ||
+                  /permalink\.php\?story_fbid=/i.test(href) ||
+                  /\/(?:videos|reel)\/[a-zA-Z0-9]+/i.test(href) ||
+                  /watch\/\?v=\d+/i.test(href)
+                ) {
+                  const clean = href.split('#')[0].replace(/^https?:\/\/(?:m|web)\.facebook\.com/i, 'https://www.facebook.com')
+                  mediaUrls.push(clean.includes('permalink.php') || clean.includes('watch/?v=') ? clean : clean.split('?')[0])
+                }
+              }
+
+              const timeTexts: string[] = []
+              for (const a of links) {
+                const label = (a.getAttribute('aria-label') || a.innerText || '').trim()
+                if (/(?:vừa xong|just now|hôm qua|yesterday|phút|giờ|ngày|tuần|tháng|năm|mins?|hrs?|days?|weeks?|months?|years?)/i.test(label) && label.length < 45) {
+                  timeTexts.push(label)
+                }
+              }
+
+              return {
+                urls: Array.from(new Set(mediaUrls)).slice(0, 3),
+                timeTexts: Array.from(new Set(timeTexts)).slice(0, 8),
+              }
+            }).catch(() => ({ urls: [] as string[], timeTexts: [] as string[] }))
+
+            let pageCheck = await collectPageMediaAndAges()
+
+            // Nếu tường chính không thấy bài/video -> kiểm tra thêm tab /videos của Fanpage
+            if (pageCheck.urls.length === 0 && !page.isClosed()) {
+              await page.goto(`${pageUrl}/videos`, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {})
+              await sleep(2000)
+              pageCheck = await collectPageMediaAndAges()
+            }
+
+            const pageTitle = await this.extractRealPageName(page, pageUrl)
+            if (pageCheck.urls.length === 0) {
+              this.log(`⏭️ Bỏ qua "${pageTitle}" (không tìm thấy bài viết/video công khai)`)
+              continue
+            }
+
+            // Kiểm tra hoạt động trong 2 tháng gần nhất (<= 60 ngày)
+            const parsedAges = pageCheck.timeTexts
+              .map((t) => parsePostAgeDays(t))
+              .filter((d): d is number => d !== null)
+            const minAgeDays = parsedAges.length > 0 ? Math.min(...parsedAges) : null
+            if (minAgeDays !== null && minAgeDays > 60) {
+              this.log(`⏭️ Bỏ qua "${pageTitle}" vì bài/video mới nhất đã quá 2 tháng (${minAgeDays} ngày trước)`)
+              continue
+            }
+
+            this.log(`✅ Lưu Page "${pageTitle}" (${pageCheck.urls.length} bài/video${minAgeDays !== null ? `, mới nhất ${minAgeDays} ngày trước` : ''})`)
+            for (const p of pageCheck.urls) foundForKw.add(p)
+            this.saveDiscoveredPage(pageUrl, pageTitle, kw, pageCheck.urls[0], 0)
+          } catch {}
+        }
+      } catch (err) {
+        this.log(`⚠️ Lỗi tìm Page/Bài viết cho từ khoá "${kw}": ${(err as Error).message}`)
+      }
+
+      const kwUrls = Array.from(foundForKw)
+      if (kwUrls.length > 0) {
+        this.competitorTargetCache.set(kwKey, { urls: kwUrls, cachedAt: Date.now() })
+        for (const u of kwUrls) discovered.add(u)
+      }
+    }
+
+    return Array.from(discovered)
+  }
+
+  private async scanCompetitorPostComments(
+    page: Page,
+    postUrl: string,
+    config: ScannerConfig,
+  ): Promise<{ pageName: string; newLeads: ScrapedLead[] }> {
+    if (page.isClosed()) throw new Error('PAGE_CLOSED')
+    await page.goto(postUrl, { waitUntil: 'domcontentloaded', timeout: 35000 })
+    await sleep(3000)
+
+    const isLoginScreen = await page
+      .evaluate(() => !!document.querySelector('input[name="email"], input[name="pass"]') || /login|checkpoint/i.test(location.href))
+      .catch(() => false)
+    if (isLoginScreen) throw new Error('SESSION_EXPIRED')
+
+    // Nếu là Reel hoặc Video mà khung bình luận đang đóng -> bấm mở khung bình luận trước
+    if (/\/(?:reel|videos)\//i.test(postUrl) || /watch\/\?v=/i.test(postUrl)) {
+      try {
+        const openCmtBtn = page.locator('div[aria-label="Bình luận"][role="button"], div[aria-label="Comment"][role="button"]').first()
+        if (await openCmtBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+          await openCmtBtn.click({ force: true }).catch(() => {})
+          await sleep(1500)
+        }
+      } catch {}
+    }
+
+    // Chuyển bộ lọc bình luận từ "Phù hợp nhất" sang "Tất cả bình luận" (ưu tiên số 1 để mở khóa comment ngắn như ".", "ib")
+    await this.switchCommentsToAll(page, 1)
+    try {
+      const viewMoreBtn = page.locator('div[role="button"], span').filter({
+        hasText: /Xem thêm bình luận|View more comments|Xem bình luận trước/i,
+      }).first()
+      if (await viewMoreBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+        await viewMoreBtn.click({ force: true }).catch(() => {})
+        await sleep(2000)
+      }
+    } catch {}
+
+    const extracted = await page.evaluate(() => {
+      const invalidNames = new Set(['video', 'trang chủ', 'trang chu', 'home', 'watch', 'facebook', 'fanpage', 'thông báo', 'notifications'])
+      const isValidName = (s: string) => s && !invalidNames.has(s.toLowerCase())
+
+      const rawTitle = (document.title || '').replace(/\s*\|\s*Facebook.*$/i, '').trim()
+      const mainHeading = (document.querySelector('div[role="main"] h1, div[role="main"] h2 span a')?.textContent || '').trim()
+      const pageHeading = isValidName(mainHeading) ? mainHeading : (isValidName(rawTitle) ? rawTitle : '')
+      const comments: Array<{ authorName: string; authorUrl?: string; content: string }> = []
+
+      const nodes = Array.from(document.querySelectorAll('div[role="article"], div[aria-label*="bình luận" i], div[aria-label*="comment" i]')) as HTMLElement[]
+      for (const node of nodes) {
+        const isNested = !!node.parentElement?.closest('div[role="article"]')
+        const aria = node.getAttribute('aria-label') || ''
+        if (!isNested && !/bình luận|comment/i.test(aria)) continue
+
+        const authorLink = node.querySelector('a[href*="/user/"], a[role="link"]') as HTMLAnchorElement | null
+        const strongAuthor = node.querySelector('strong, span[dir="auto"]') as HTMLElement | null
+        const authorName = (authorLink?.innerText || strongAuthor?.innerText || '').trim()
+        if (!authorName) continue
+
+        const authorUrl = authorLink?.href ? authorLink.href.split('?')[0] : undefined
+        let content = ''
+        const dirEls = Array.from(node.querySelectorAll('div[dir="auto"], span[dir="auto"]')) as HTMLElement[]
+        for (const el of dirEls) {
+          const t = (el.innerText || el.textContent || '').trim()
+          if (!t || t === authorName) continue
+          if (/^(?:thích|phản hồi|chia sẻ|like|reply|share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần))/i.test(t)) continue
+          content = t
+          break
+        }
+        if (content && content.length <= 500) {
+          comments.push({ authorName, authorUrl, content })
+        }
+      }
+
+      return { pageName: pageHeading, comments }
+    }).catch(() => ({ pageName: 'Fanpage', comments: [] as Array<{ authorName: string; authorUrl?: string; content: string }> }))
+
+    const pageNameLower = extracted.pageName.toLowerCase()
+    const defaultCommentKws = [
+      'ib', 'inbox', 'tư vấn', 'tu van', 'chấm', '.', 'xin việc', 'xin viec',
+      'tìm việc', 'tim viec', 'còn tuyển', 'con tuyen', 'làm ở đâu', 'lam o dau',
+      'lương', 'luong', 'ứng tuyển', 'ung tuyen', 'slot', 'zalo', 'sdt', 'quan tâm',
+    ]
+    const filterKws = Array.from(new Set([
+      ...(config.commentKeywords || []),
+      ...(config.keywords || []),
+      ...defaultCommentKws,
+    ]))
+
+    const newLeads: ScrapedLead[] = []
+    for (const cmt of extracted.comments) {
+      // Bỏ qua bình luận trả lời của chính chủ Fanpage
+      if (pageNameLower && cmt.authorName.toLowerCase() === pageNameLower) continue
+
+      const evalRes = evaluateCandidateComment(cmt.content, cmt.authorName, filterKws, config.industryMode)
+      if (!evalRes.matched || evalRes.matchedKeywords.length === 0) continue
+
+      const cleanUrl = normalizePostUrl(postUrl)
+      const hash = createHash('sha1').update(`${cleanUrl}|${cmt.authorName}|${cmt.content}`).digest('hex').slice(0, 14)
+      const lead: ScrapedLead = {
+        id: `fb_page_cmt_${hash}`,
+        groupName: `Page đối thủ: ${extracted.pageName}`,
+        authorName: cmt.authorName,
+        authorUrl: cmt.authorUrl,
+        content: `[Bình luận Page/Ads] "${cmt.content}"`,
+        postUrl: cleanUrl,
+        postTimeText: 'Bình luận Page',
+        matchedKeywords: Array.from(new Set([...evalRes.matchedKeywords, 'Bình luận Page đối thủ'])),
+        timestamp: Date.now(),
+        status: 'new',
+      }
+
+      if (this.store.addLead(lead)) {
+        newLeads.push(lead)
+        this.pushEvent('scanner:new_lead', lead)
+      }
+    }
+
+    // Lưu/cập nhật Page đối thủ đang hoạt động vào kho Page tiềm năng
+    const pageUrlMatch = postUrl.match(/^(https:\/\/(?:www|m|web)\.facebook\.com\/([^/?#]+))/i)
+    const fallbackSlug = pageUrlMatch ? pageUrlMatch[2] : 'Fanpage'
+    const resolvedPageName = extracted.pageName || fallbackSlug
+    if (pageUrlMatch && !['groups', 'permalink.php', 'watch', 'reel', 'videos'].includes(pageUrlMatch[2].toLowerCase())) {
+      this.saveDiscoveredPage(
+        `https://www.facebook.com/${pageUrlMatch[2]}`,
+        resolvedPageName,
+        undefined,
+        postUrl,
+        newLeads.length,
+      )
+    }
+
+    return { pageName: resolvedPageName, newLeads }
+  }
+
+  private async extractRealPageName(page: Page, pageUrl: string): Promise<string> {
+    const fallback = pageUrl.split('/').filter(Boolean).pop() || 'Fanpage'
+    try {
+      const name = await page.evaluate(() => {
+        const invalid = new Set(['video', 'trang chủ', 'trang chu', 'home', 'watch', 'facebook', 'fanpage', 'thông báo', 'notifications'])
+        const h1 = (document.querySelector('div[role="main"] h1')?.textContent || '').trim()
+        if (h1 && !invalid.has(h1.toLowerCase())) return h1
+        const title = (document.title || '').replace(/\s*\|\s*Facebook.*$/i, '').trim()
+        if (title && !invalid.has(title.toLowerCase())) return title
+        return ''
+      })
+      return name || fallback
+    } catch {
+      return fallback
+    }
+  }
+
+  private saveDiscoveredPage(
+    pageUrl: string,
+    name: string,
+    matchedKeyword: string | undefined,
+    lastPostUrl: string | undefined,
+    addedLeads: number,
+  ): void {
+    const slugMatch = pageUrl.match(/facebook\.com\/([^/?#]+)/i)
+    const id = (slugMatch ? slugMatch[1] : pageUrl).toLowerCase()
+    this.store.upsertDiscoveredPage({
+      id,
+      name,
+      pageUrl,
+      matchedKeyword,
+      lastPostUrl,
+      hasActivePosts: true,
+      lastScannedAt: Date.now(),
+      addedLeads,
+    })
+    this.pushEvent('scanner:pages_updated', this.store.getDiscoveredPages())
+  }
+
+  /**
+   * Switches Facebook's default "Most relevant / Phù hợp nhất" comment filter
+   * to "All comments / Tất cả bình luận" (or "Newest / Mới nhất" fallback) so short
+   * comments like ".", "ib", "chấm" are not hidden by Facebook's relevance filter.
+   */
+  private async switchCommentsToAll(page: Page, maxDropdowns: number = 1): Promise<void> {
+    if (page.isClosed()) return
+    try {
+      for (let attempt = 0; attempt < maxDropdowns; attempt++) {
+        if (page.isClosed()) break
+        const sortBtn = page
+          .locator('div[role="button"], span[role="button"]')
+          .filter({ hasText: /^Phù hợp nhất$|^Most relevant$/i })
+          .first()
+        if (!(await sortBtn.isVisible({ timeout: 1000 }).catch(() => false))) break
+
+        await sortBtn.scrollIntoViewIfNeeded({ timeout: 500 }).catch(() => {})
+        await sortBtn.click({ force: true }).catch(() => {})
+        await sleep(700)
+
+        const allCommentsItem = page
+          .locator('div[role="menuitem"], div[role="menuitemradio"]')
+          .filter({ hasText: /Tất cả bình luận|All comments/i })
+          .first()
+        if (await allCommentsItem.isVisible({ timeout: 1000 }).catch(() => false)) {
+          await allCommentsItem.click({ force: true }).catch(() => {})
+          await sleep(1200)
+          continue
+        }
+
+        const newestItem = page
+          .locator('div[role="menuitem"], div[role="menuitemradio"]')
+          .filter({ hasText: /Mới nhất|Newest/i })
+          .first()
+        if (await newestItem.isVisible({ timeout: 800 }).catch(() => false)) {
+          await newestItem.click({ force: true }).catch(() => {})
+          await sleep(1200)
+        } else {
+          await page.keyboard.press('Escape').catch(() => {})
+          break
+        }
+      }
+    } catch {}
   }
 
   private async scanGroup(page: Page, groupUrl: string, config: ScannerConfig): Promise<{ postsRead: number; newLeads: ScrapedLead[] }> {
@@ -1581,6 +2123,7 @@ export class ScannerService {
       ]))
 
       if (config.scanComments || (config.commentKeywords && config.commentKeywords.length > 0)) {
+        await this.switchCommentsToAll(page, 2)
         const comments = await this.extractComments(page)
 
         for (const comment of comments) {
@@ -1604,6 +2147,7 @@ export class ScannerService {
         }
       }
 
+      await this.revealLazyPostLinks(page)
       const posts = await this.extractPosts(page)
       this.log(`[Debug] Lượt này bóc được ${posts.length} bài trên màn hình, tổng đã gom: ${collected.size + posts.length}`)
 
@@ -2198,6 +2742,35 @@ export class ScannerService {
     return `fb_${createHash('sha1').update(`${stableAuthor}_${stableSnippet}`).digest('hex').slice(0, 16)}`
   }
 
+  /**
+   * Facebook lazy-populates permalink hrefs on timestamp anchors ("1 phút", "2 giờ", ...)
+   * only after pointer hover/focus. Hover visible lazy timestamps so extractPosts gets exact post URLs.
+   */
+  private async revealLazyPostLinks(page: Page): Promise<void> {
+    if (page.isClosed()) return
+    try {
+      const lazyAnchors = page.locator('div[role="article"] a[href="#"], div[aria-posinset] a[href="#"], div[role="article"] a[role="link"][tabindex="0"]')
+      const count = Math.min(await lazyAnchors.count(), 12)
+      let hovered = 0
+      for (let i = 0; i < count && hovered < 8; i++) {
+        const el = lazyAnchors.nth(i)
+        const info = await el.evaluate((a) => {
+          const href = a.getAttribute('href') || ''
+          if (/\/(?:posts|permalink)\/[a-zA-Z0-9]+/i.test(href)) return { needsHover: false }
+          const text = ((a.textContent || '') + ' ' + (a.getAttribute('aria-label') || '')).trim()
+          const isTimestamp = /(?:vừa xong|just now|hôm qua|yesterday|\b\d+\s*(?:phút|giờ|ngày|tuần|tháng|mins?|hrs?|days?|m|h|d|w)\b)/i.test(text)
+          return { needsHover: isTimestamp }
+        }).catch(() => ({ needsHover: false }))
+
+        if (!info.needsHover) continue
+        await el.scrollIntoViewIfNeeded({ timeout: 500 }).catch(() => {})
+        await el.hover({ timeout: 500 }).catch(() => {})
+        hovered++
+      }
+      if (hovered > 0) await sleep(200)
+    } catch { }
+  }
+
   private async extractPosts(page: Page): Promise<RawPost[]> {
     return page.evaluate((): RawPost[] => {
       const results: RawPost[] = []
@@ -2215,7 +2788,7 @@ export class ScannerService {
 
         // 1. Bóc tách nội dung văn bản thực tế của bài viết
         let postText = ''
-        const cometMsg = postCard.querySelector('div[data-ad-preview="message"], div[data-ad-comet-preview="message"]') as HTMLElement | null
+        const cometMsg = postCard.querySelector('div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="story_message"]') as HTMLElement | null
         if (cometMsg) {
           postText = (cometMsg.innerText || cometMsg.textContent || '').trim()
         }

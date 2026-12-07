@@ -4,8 +4,9 @@ import { SelfHealingService } from '../self-healing.service'
 import { IPlatformExecutor } from './platform-executor.interface'
 
 import { StoreService } from '../store.service'
+import { createUniqueHashMediaCopy, resolveSpintax } from '../browser-profile.service'
 
-const GROUP_POST_COOLDOWN_HOURS = Number(process.env.GROUP_POST_COOLDOWN_HOURS) || 3
+const GROUP_POST_COOLDOWN_HOURS = Number(process.env.GROUP_POST_COOLDOWN_HOURS) || 2
 const GROUP_POST_COOLDOWN_MS = GROUP_POST_COOLDOWN_HOURS * 60 * 60_000
 
 export class FacebookExecutor implements IPlatformExecutor {
@@ -1223,14 +1224,19 @@ export class FacebookExecutor implements IPlatformExecutor {
     const validGroups = new Set<string>();
     let noNewGroupsCount = 0;
     
-    for (let s = 0; s < 50; s++) { // Cuộn tối đa 50 lần (hàng trăm nhóm)
+    for (let s = 0; s < 50; s++) { // Cuộn tối đa 50 lần
+        if (page.isClosed()) break;
         const urls = await page.evaluate(() => {
             const links = Array.from(document.querySelectorAll('a[href*="/groups/"]'));
+            const reserved = new Set(['search', 'discover', 'feed', 'joins', 'create', 'category', 'notifications', 'requests', 'you']);
             const found: string[] = [];
             for (const link of links) {
-                const href = link.getAttribute('href') || '';
-                if (!href.includes('/groups/') || href.includes('/search/') || href.includes('/discover/') || href.includes('/feed/')) continue;
-                
+                const rawHref = (link as HTMLAnchorElement).href || link.getAttribute('href') || '';
+                const groupMatch = rawHref.match(/\/groups\/([a-zA-Z0-9._-]+)/i);
+                if (!groupMatch) continue;
+                const slug = groupMatch[1];
+                if (!slug || reserved.has(slug.toLowerCase())) continue;
+
                 let parent = link.parentElement;
                 let text = '';
                 let foundParent: HTMLElement | null = null;
@@ -1246,7 +1252,7 @@ export class FacebookExecutor implements IPlatformExecutor {
                 }
                 
                 if (foundParent) {
-                    const match = text.match(/([\d,.]+)\s*(K|M|N|triệu|tr|t)?\s*(members|thành viên|người)/i);
+                    const match = text.match(/([\d,.]+)\s*(K|M|N|triệu|tr|t)?\+?\s*(members|thành viên|người)/i);
                     if (match) {
                         let numStr = match[1];
                         let num = 0;
@@ -1262,8 +1268,7 @@ export class FacebookExecutor implements IPlatformExecutor {
                         }
                         
                         if (num >= 10000) {
-                            const cleanUrl = href.split('?')[0];
-                            found.push(cleanUrl);
+                            found.push(`https://www.facebook.com/groups/${slug}`);
                         }
                     }
                 }
@@ -1274,11 +1279,11 @@ export class FacebookExecutor implements IPlatformExecutor {
         let addedNew = false;
         const blacklist = this.store?.getGroupBlacklist() || [];
         for (const url of urls) {
-            if (!blacklist.some(b => url.includes(b) || b.includes(url))) {
-                if (!validGroups.has(url)) {
-                    validGroups.add(url);
-                    addedNew = true;
-                }
+            if (blacklist.some(b => url.includes(b) || b.includes(url))) continue;
+            if (this.store?.isGroupInCooldown(url, GROUP_POST_COOLDOWN_MS)) continue;
+            if (!validGroups.has(url)) {
+                validGroups.add(url);
+                addedNew = true;
             }
         }
 
@@ -1417,8 +1422,11 @@ export class FacebookExecutor implements IPlatformExecutor {
       const taskMeta = task.metadata || {};
       console.log('[Facebook] Debug taskMeta:', JSON.stringify(taskMeta));
       
-      // Lấy danh sách nhóm từ Từng Gói (Task) do máy chủ chia, hoặc từ schedule
-      let groups = taskMeta.groupIds || taskMeta.schedule?.groupIds || campaignMeta.schedule?.groupIds || [];
+      // Lấy danh sách nhóm còn lại (nếu được bàn giao từ nick trước) hoặc danh sách ban đầu
+      let groups = [...(taskMeta.remainingGroups || taskMeta.groupIds || taskMeta.schedule?.groupIds || campaignMeta.schedule?.groupIds || [])];
+      if (taskMeta.remainingGroups) {
+          delete taskMeta.remainingGroups;
+      }
       // Fallback cho các task cũ đã được tạo ra trước khi cập nhật logic băm nhỏ
       if (!groups || groups.length === 0) {
           if (taskMeta.groupId) {
@@ -1430,18 +1438,27 @@ export class FacebookExecutor implements IPlatformExecutor {
       }
 
       const postData = campaignMeta.postData || taskMeta.postData || {};
-      let content = postData.content || '';
-      
-      // Xử lý Spintax (Random theo dấu |)
-      if (content.includes('|')) {
-          const parts = content.split('|').map((p: string) => p.trim()).filter((p: string) => p.length > 0);
-          if (parts.length > 0) {
-              content = parts[Math.floor(Math.random() * parts.length)];
-          }
-      }
+      const rawContent = postData.content || '';
       const imageUrls = (postData.imageUrls || []).filter((url: string) => url && url.trim().length > 0);
       console.log(`[Facebook] Debug campaignMeta:`, JSON.stringify(campaignMeta));
       console.log(`[Facebook] Debug postData:`, JSON.stringify(postData));
+
+      const settings = this.store?.getSettings();
+      const maxPostsPerDay = settings?.maxPostsPerAccountPerDay ?? 8;
+      const minDelaySec = Math.max(10, settings?.minPostDelaySeconds ?? 45);
+      const maxDelaySec = Math.max(minDelaySec, settings?.maxPostDelaySeconds ?? 90);
+      const shouldRandomizeHash = settings?.randomizeMediaHash !== false;
+      // Mỗi lượt chỉ đăng ngẫu nhiên 2-5 bài rồi nhường sang nick tiếp theo để tự nhiên như người thật
+      const maxPostsThisTurn = Math.floor(Math.random() * 4) + 2;
+      console.log(`[Facebook] 🎲 Lượt này đăng tối đa ${maxPostsThisTurn} bài (ngẫu nhiên 2–5 bài/lượt) trước khi xoay sang nick khác.`);
+
+      // Làm ấm phiên (Pre-Warming) trên News Feed trước khi vào nhóm đăng bài
+      if (!shouldStop?.() && !page.isClosed()) {
+          const warmSeconds = Math.floor(Math.random() * 9) + 10; // 10-18 giây
+          console.log(`[Facebook] ☕ Đang lướt News Feed làm ấm tài khoản ${warmSeconds} giây trước khi đăng bài...`);
+          await this.automationService.simulateScroll(page, warmSeconds * 1000);
+          if (shouldStop?.() || page.isClosed()) return false;
+      }
 
       let postsForCurrentPage = 0;
       const MAX_POSTS_PER_PAGE = 5;
@@ -1452,6 +1469,16 @@ export class FacebookExecutor implements IPlatformExecutor {
           if (shouldStop?.() || page.isClosed()) {
               console.log('[Facebook] Đã nhận lệnh dừng lịch trình Auto Post.');
               return false;
+          }
+          if (maxPostsPerDay > 0 && this.store) {
+              const accStats = this.store.getAccountDailyStats(accountId);
+              if (accStats.postsToday >= maxPostsPerDay) {
+                  console.log(`[Facebook] 🛡️ Tài khoản ${accountId} đã chạm giới hạn ${accStats.postsToday}/${maxPostsPerDay} bài/ngày để chống ban. Kết thúc lượt của nick này.`);
+                  if (groups.length > 0) {
+                      task.metadata = { ...(task.metadata || {}), remainingGroups: [...groups] };
+                  }
+                  break;
+              }
           }
           if (postsForCurrentPage >= MAX_POSTS_PER_PAGE) {
               console.log(`[Facebook] Đã đăng đủ ${MAX_POSTS_PER_PAGE} bài cho Page hiện tại. Tiến hành ĐỔI PAGE KHÁC ngay trong tab này...`);
@@ -1469,12 +1496,12 @@ export class FacebookExecutor implements IPlatformExecutor {
           let rawGroup = groups[currentIndex];
           
           if (!rawGroup.includes('facebook.com') && !/^\d+$/.test(rawGroup)) {
-              console.log(`[Facebook] Phát hiện Từ khoá: ${rawGroup}. Đang càn quét tìm TẤT CẢ nhóm...`);
+              console.log(`[Facebook] Phát hiện Từ khoá: ${rawGroup}. Đang càn quét tìm nhóm...`);
               const pageCount = this.accountPageState[accountId]?.pageCount || 1;
-              const scanLimit = Math.max(MAX_POSTS_PER_PAGE, pageCount * MAX_POSTS_PER_PAGE); // Quét vừa đủ số lượng cho TẤT CẢ các page
+              const scanLimit = Math.max(10, pageCount * MAX_POSTS_PER_PAGE * 2); // Lấy dư phòng trường hợp có nhóm bật duyệt bài
               let foundUrls = await this.resolveKeywordToGroupUrls(page, rawGroup, scanLimit); 
               if (foundUrls.length > 0) {
-                  console.log(`[Facebook] 🔥 SIÊU CẤP: Đã quét được tổng cộng ${foundUrls.length} nhóm cho từ khoá "${rawGroup}"! Đang nhét toàn bộ vào hàng đợi...`);
+                  console.log(`[Facebook] 🔥 Đã quét được ${foundUrls.length} nhóm cho từ khoá "${rawGroup}"! Đang nhét vào hàng đợi...`);
                   groups.splice(currentIndex, 1, ...foundUrls);
                   rawGroup = groups[currentIndex]; 
               } else {
@@ -1713,7 +1740,7 @@ export class FacebookExecutor implements IPlatformExecutor {
               await this.automationService.wait(800);
               
               console.log('[Facebook] Bắt đầu gõ nội dung bài đăng...');
-              const postText = content || ' ';
+              const postText = resolveSpintax(rawContent) || ' ';
               await editorLoc.fill(postText);
               await this.automationService.wait(1200);
 
@@ -1734,29 +1761,40 @@ export class FacebookExecutor implements IPlatformExecutor {
           if (shouldStop?.() || page.isClosed()) return false;
 
           if (imageUrls && imageUrls.length > 0) {
-              console.log(`[Facebook] Đang đính kèm ${imageUrls.length} ảnh...`);
-              const addPhotoBtn = page.locator('div[role="dialog"] div[aria-label*="Ảnh/video"], div[role="dialog"] div[aria-label*="Photo/video"], div[role="dialog"] div[aria-label*="Thêm ảnh/video"]').locator('visible=true').first();
-              
-              if (await addPhotoBtn.isVisible().catch(() => false)) {
-                  console.log('[Facebook] Đã tìm thấy nút Thêm Ảnh/Video, tiến hành click...');
-                  const [fileChooser] = await Promise.all([
-                    page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null),
-                    addPhotoBtn.click({ force: true })
-                  ]);
+              console.log(`[Facebook] Đang đính kèm ${imageUrls.length} ảnh${shouldRandomizeHash ? ' (Anti-Hash)' : ''}...`);
+              const preparedMedia = imageUrls.map((p: string) =>
+                  shouldRandomizeHash ? createUniqueHashMediaCopy(p) : { targetPath: p, cleanup: () => {} }
+              );
+              const uploadPaths = preparedMedia.map((m: { targetPath: string }) => m.targetPath);
+
+              try {
+                  const addPhotoBtn = page.locator('div[role="dialog"] div[aria-label*="Ảnh/video"], div[role="dialog"] div[aria-label*="Photo/video"], div[role="dialog"] div[aria-label*="Thêm ảnh/video"]').locator('visible=true').first();
                   
-                  if (fileChooser) {
-                      await fileChooser.setFiles(imageUrls);
-                      console.log('[Facebook] Upload ảnh thành công thông qua FileChooser.');
+                  if (await addPhotoBtn.isVisible().catch(() => false)) {
+                      console.log('[Facebook] Đã tìm thấy nút Thêm Ảnh/Video, tiến hành click...');
+                      const [fileChooser] = await Promise.all([
+                        page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null),
+                        addPhotoBtn.click({ force: true })
+                      ]);
+                      
+                      if (fileChooser) {
+                          await fileChooser.setFiles(uploadPaths);
+                          console.log('[Facebook] Upload ảnh thành công thông qua FileChooser.');
+                      }
+                  } else {
+                      console.log('[Facebook] Không tìm thấy nút Thêm Ảnh/Video trên UI, thử tìm trực tiếp thẻ input file trong hộp thoại...');
+                      const fileInput = page.locator('div[role="dialog"] input[type="file"]').last();
+                      if (await fileInput.count() > 0) {
+                          await fileInput.setInputFiles(uploadPaths);
+                          console.log('[Facebook] Upload ảnh thành công trực tiếp qua thẻ input.');
+                      }
                   }
-              } else {
-                  console.log('[Facebook] Không tìm thấy nút Thêm Ảnh/Video trên UI, thử tìm trực tiếp thẻ input file trong hộp thoại...');
-                  const fileInput = page.locator('div[role="dialog"] input[type="file"]').last();
-                  if (await fileInput.count() > 0) {
-                      await fileInput.setInputFiles(imageUrls);
-                      console.log('[Facebook] Upload ảnh thành công trực tiếp qua thẻ input.');
+                  await this.automationService.wait(3000);
+              } finally {
+                  for (const m of preparedMedia) {
+                      m.cleanup();
                   }
               }
-              await this.automationService.wait(3000); 
           }
 
           console.log('[Facebook] Đang chờ nút Đăng (Post) sẵn sàng và bấm...');
@@ -1842,7 +1880,15 @@ export class FacebookExecutor implements IPlatformExecutor {
               postsForCurrentPage++;
               publishedCount++;
               this.store?.recordGroupPost(groupUrl, GROUP_POST_COOLDOWN_MS);
+              this.store?.incrementAccountDailyPost(accountId, 1);
               groups.splice(currentIndex, 1); // Xóa khỏi danh sách sau khi đăng thành công
+
+              // Nếu đã đủ số bài random (2-5 bài) cho lượt này mà vẫn còn nhóm -> bàn giao cho nick tiếp theo
+              if (groups.length > 0 && publishedCount >= maxPostsThisTurn) {
+                  console.log(`[Facebook] 🔄 Đã đăng xong ${publishedCount}/${maxPostsThisTurn} bài cho lượt này. Bàn giao ${groups.length} nhóm còn lại sang nick tiếp theo!`);
+                  task.metadata = { ...(task.metadata || {}), remainingGroups: [...groups] };
+                  break;
+              }
               
               // CHẾ ĐỘ LUÂN PHIÊN: Cứ sau 3 bài đăng thì tranh thủ lướt quét săn khách (nếu tab Săn Khách đang bật)
               if (this.scannerService && this.scannerService.scanQuicklyWithPage && publishedCount % 3 === 0 && groups.length > 0 && !shouldStop?.()) {
@@ -1856,8 +1902,8 @@ export class FacebookExecutor implements IPlatformExecutor {
               }
 
               if (groups.length > 0) {
-                 const randomDelay = Math.floor(Math.random() * 40000) + 20000; // 20s - 60s
-                 console.log(`[Facebook] Đã đăng ${postsForCurrentPage}/${MAX_POSTS_PER_PAGE} bài của Page này. Nghỉ ngơi ${Math.round(randomDelay/1000)} giây trước khi tiếp tục...`);
+                 const randomDelay = (Math.floor(Math.random() * (maxDelaySec - minDelaySec + 1)) + minDelaySec) * 1000;
+                 console.log(`[Facebook] Đã đăng ${publishedCount}/${maxPostsThisTurn} bài lượt này (${postsForCurrentPage}/${MAX_POSTS_PER_PAGE} bài của Page). Nghỉ ngơi ${Math.round(randomDelay/1000)} giây trước khi tiếp tục...`);
                  const steps = Math.ceil(randomDelay / 1000);
                  for (let s = 0; s < steps; s++) {
                    if (shouldStop?.() || page.isClosed()) return false;

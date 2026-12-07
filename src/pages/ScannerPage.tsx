@@ -5,6 +5,17 @@ type LeadStatus = 'new' | 'read' | 'contacted'
 type StatusFilter = 'all' | LeadStatus
 type IndustryMode = 'RECRUITMENT' | 'SPA_BEAUTY'
 
+interface DiscoveredPage {
+  id: string
+  name: string
+  pageUrl: string
+  matchedKeyword?: string
+  lastPostUrl?: string
+  leadsFoundCount: number
+  hasActivePosts: boolean
+  lastScannedAt: number
+}
+
 interface ModePreset {
   keywordsText: string
   commentKeywordsText: string
@@ -200,6 +211,8 @@ export function ScannerPage() {
   const [excludeKeywordsText, setExcludeKeywordsText] = useState('')
   const [autoFilterSpam, setAutoFilterSpam] = useState(true)
   const [scanComments, setScanComments] = useState(true)
+  const [scanCompetitorPages, setScanCompetitorPages] = useState(false)
+  const [competitorPageKeywordsText, setCompetitorPageKeywordsText] = useState('')
   const [maxPostAgeDays, setMaxPostAgeDays] = useState(3)
   const [maxPostLength, setMaxPostLength] = useState(30)
   const [intervalMinutes, setIntervalMinutes] = useState(1)
@@ -211,6 +224,9 @@ export function ScannerPage() {
   const [filter, setFilter] = useState<StatusFilter>('all')
   const [message, setMessage] = useState<{ text: string; kind: 'error' | 'success' } | null>(null)
   const [generatingAiId, setGeneratingAiId] = useState<string | null>(null)
+  const [discoveredPages, setDiscoveredPages] = useState<DiscoveredPage[]>([])
+  const [showPagesModal, setShowPagesModal] = useState(false)
+  const [pageSearchQuery, setPageSearchQuery] = useState('')
 
   useEffect(() => {
     const api = window.electronAPI
@@ -223,6 +239,8 @@ export function ScannerPage() {
       setExcludeKeywordsText((config.excludeKeywords ?? []).join('\n'))
       setAutoFilterSpam(config.autoFilterSpam !== false)
       setScanComments(config.scanComments !== false)
+      setScanCompetitorPages(Boolean(config.scanCompetitorPages))
+      setCompetitorPageKeywordsText((config.competitorPageKeywords ?? []).join('\n'))
       setMaxPostAgeDays(config.maxPostAgeDays ?? 3)
       setMaxPostLength(config.maxPostLength ?? (mode === 'SPA_BEAUTY' ? 100 : 30))
       setIntervalMinutes(config.intervalMinutes)
@@ -238,6 +256,9 @@ export function ScannerPage() {
       }
       setLeads(deduped)
     })
+    api.scannerGetPages?.().then((pages) => {
+      if (Array.isArray(pages)) setDiscoveredPages(pages)
+    })
 
     const disposers = [
       api.onScannerEvent('scanner:new_lead', (lead: Lead) => {
@@ -251,6 +272,9 @@ export function ScannerPage() {
       api.onScannerEvent('scanner:log', (entry: ScannerLogEntry) =>
         setLogs((prev) => [entry, ...prev].slice(0, MAX_UI_LOGS)),
       ),
+      api.onScannerEvent('scanner:pages_updated', (pages: DiscoveredPage[]) => {
+        if (Array.isArray(pages)) setDiscoveredPages(pages)
+      }),
     ]
     return () => disposers.forEach((dispose) => dispose())
   }, [])
@@ -264,6 +288,8 @@ export function ScannerPage() {
       excludeKeywords: splitLines(excludeKeywordsText),
       autoFilterSpam,
       scanComments,
+      scanCompetitorPages,
+      competitorPageKeywords: splitLines(competitorPageKeywordsText),
       maxPostAgeDays,
       maxPostLength,
       intervalMinutes,
@@ -281,6 +307,8 @@ export function ScannerPage() {
     setExcludeKeywordsText((saved.excludeKeywords ?? []).join('\n'))
     setAutoFilterSpam(saved.autoFilterSpam !== false)
     setScanComments(saved.scanComments !== false)
+    setScanCompetitorPages(Boolean(saved.scanCompetitorPages))
+    setCompetitorPageKeywordsText((saved.competitorPageKeywords ?? []).join('\n'))
     setMaxPostAgeDays(saved.maxPostAgeDays ?? 3)
     setMaxPostLength(saved.maxPostLength ?? (saved.industryMode === 'SPA_BEAUTY' ? 100 : 30))
     setIntervalMinutes(saved.intervalMinutes)
@@ -290,7 +318,7 @@ export function ScannerPage() {
       kind: 'success',
     })
     return true
-  }, [industryMode, groupsText, keywordsText, commentKeywordsText, excludeKeywordsText, autoFilterSpam, scanComments, maxPostAgeDays, maxPostLength, intervalMinutes, recipient])
+  }, [industryMode, groupsText, keywordsText, commentKeywordsText, excludeKeywordsText, autoFilterSpam, scanComments, scanCompetitorPages, competitorPageKeywordsText, maxPostAgeDays, maxPostLength, intervalMinutes, recipient])
 
   const switchIndustryMode = (targetMode: IndustryMode) => {
     if (targetMode === industryMode) return
@@ -302,6 +330,7 @@ export function ScannerPage() {
         keywordsText,
         commentKeywordsText,
         excludeKeywordsText,
+        competitorPageKeywordsText,
         maxPostLength,
       }
       localStorage.setItem(`scanner_draft_${industryMode}`, JSON.stringify(currentDraft))
@@ -315,6 +344,7 @@ export function ScannerPage() {
         if (parsed.keywordsText !== undefined) setKeywordsText(parsed.keywordsText)
         if (parsed.commentKeywordsText !== undefined) setCommentKeywordsText(parsed.commentKeywordsText)
         if (parsed.excludeKeywordsText !== undefined) setExcludeKeywordsText(parsed.excludeKeywordsText)
+        if (parsed.competitorPageKeywordsText !== undefined) setCompetitorPageKeywordsText(parsed.competitorPageKeywordsText)
         if (parsed.maxPostLength !== undefined) setMaxPostLength(parsed.maxPostLength)
         if (parsed.groupsText !== undefined && parsed.groupsText.trim()) setGroupsText(parsed.groupsText)
       } else {
@@ -402,10 +432,59 @@ export function ScannerPage() {
   )
   const newCount = useMemo(() => dedupedLeads.filter((l) => l.status === 'new').length, [dedupedLeads])
 
+  const filteredPages = useMemo(() => {
+    const q = pageSearchQuery.trim().toLowerCase()
+    if (!q) return discoveredPages
+    return discoveredPages.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.matchedKeyword || '').toLowerCase().includes(q) ||
+        p.pageUrl.toLowerCase().includes(q),
+    )
+  }, [discoveredPages, pageSearchQuery])
+
+  const openAdLibrary = (queryText?: string, pageUrl?: string) => {
+    const idMatch = pageUrl?.match(/facebook\.com\/(\d{6,})(?:\/|$)/i)
+    if (idMatch) {
+      const url = `https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=VN&view_all_page_id=${idMatch[1]}`
+      window.electronAPI.scannerOpenExternal(url)
+      return
+    }
+    const q = (queryText || splitLines(competitorPageKeywordsText)[0] || splitLines(keywordsText)[0] || 'tuyển dụng').trim()
+    const url = `https://www.facebook.com/ads/library/?active_status=active&ad_type=all&country=VN&q=${encodeURIComponent(q)}&search_type=keyword_unordered`
+    window.electronAPI.scannerOpenExternal(url)
+  }
+
   return (
     <div className="scanner-page">
       <div className="scanner-header">
-        <h2>🎯 Săn Khách & Ứng Viên (Social Listening)</h2>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginBottom: '6px' }}>
+          <h2 style={{ margin: 0 }}>🎯 Săn Nhân Sự</h2>
+          <button
+            type="button"
+            onClick={() => setShowPagesModal(true)}
+            style={{
+              background: '#ffffff',
+              color: '#1d4ed8',
+              border: '1px solid #bfdbfe',
+              borderRadius: '10px',
+              padding: '7px 12px',
+              fontSize: '13px',
+              fontWeight: 600,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <span>📢 Page Tiềm Năng &amp; Chạy Ads</span>
+            <span style={{ background: '#eff6ff', color: '#1d4ed8', padding: '2px 8px', borderRadius: '999px', fontSize: '12px' }}>
+              {discoveredPages.length}
+            </span>
+          </button>
+        </div>
         <p>Quét bài viết và bình luận trong nhóm Facebook theo ngành nghề, hỗ trợ lọc khách hàng thật và né triệt để bài rác/đối thủ.</p>
       </div>
 
@@ -474,6 +553,30 @@ export function ScannerPage() {
                 onChange={(e) => setKeywordsText(e.target.value)}
               />
 
+              <label className="scanner-label" style={{ marginTop: '10px' }}>
+                🎯 Quét Page đối thủ (Từ khóa tìm Page hoặc Link Fanpage - mỗi dòng 1 mục)
+              </label>
+              <textarea
+                id="scanner-competitor-pages"
+                className="scanner-textarea"
+                rows={4}
+                placeholder={industryMode === 'SPA_BEAUTY'
+                  ? 'thẩm mỹ viện\nspa trị mụn\nhttps://www.facebook.com/tenpage'
+                  : 'tuyển dụng KCN\nviệc làm Bắc Ninh\nhttps://www.facebook.com/tenpage'}
+                value={competitorPageKeywordsText}
+                disabled={isRunning}
+                onChange={(e) => {
+                  const val = e.target.value
+                  setCompetitorPageKeywordsText(val)
+                  if (val.trim().length > 0 && !scanCompetitorPages) {
+                    setScanCompetitorPages(true)
+                  }
+                }}
+              />
+              <span className="scanner-hint-text">
+                * Cài từ khóa riêng để tự tìm Fanpage/bài công khai của đối thủ hoặc dán thẳng link Fanpage vào đây để cào bình luận khách hàng.
+              </span>
+
               <label className="scanner-label">Chỉ quét bài đăng trong vòng (ngày, mặc định 3 ngày đổ lại)</label>
               <input
                 id="scanner-max-age"
@@ -500,7 +603,9 @@ export function ScannerPage() {
                 onChange={(e) => setIntervalMinutes(Math.max(1, Number(e.target.value) || 1))}
               />
               <span className="scanner-hint-text">
-                * Chu kỳ quét lặp lại: {intervalMinutes} phút ({intervalMinutes >= 60 ? `${Math.floor(intervalMinutes / 60)} giờ ${intervalMinutes % 60} phút` : `${intervalMinutes} phút`}).
+                {intervalMinutes <= 3
+                  ? '* Chế độ quét liên tục: tự động nghỉ ngẫu nhiên 1 – 3 phút sau mỗi lượt để tránh checkpoint Facebook.'
+                  : `* Chu kỳ quét lặp lại: ${intervalMinutes} phút (${intervalMinutes >= 60 ? `${Math.floor(intervalMinutes / 60)} giờ ${intervalMinutes % 60} phút` : `${intervalMinutes} phút`}, tự động xê dịch ±15%).`}
               </span>
 
               <label className="scanner-label">Báo khách qua Messenger (Link Nhóm chat Messenger hoặc link cá nhân / ID)</label>
@@ -569,6 +674,19 @@ export function ScannerPage() {
                   <span>
                     <strong>Quét cả Bình Luận (Comment Listening)</strong>
                     <small>Bắt bình luận khớp với ô từ khóa bình luận bên trên để không bỏ sót khách</small>
+                  </span>
+                </label>
+
+                <label className="scanner-checkbox-label" style={{ marginTop: '8px' }}>
+                  <input
+                    type="checkbox"
+                    checked={scanCompetitorPages}
+                    disabled={isRunning}
+                    onChange={(e) => setScanCompetitorPages(e.target.checked)}
+                  />
+                  <span>
+                    <strong>🎯 Tự tìm Fanpage &amp; Bài viết đối thủ theo từ khóa</strong>
+                    <small>Tự động tìm Fanpage và bài viết công khai khớp từ khóa của bạn để cào bình luận khách hàng tiềm năng</small>
                   </span>
                 </label>
 
@@ -718,6 +836,271 @@ export function ScannerPage() {
           ))}
         </section>
       </div>
+
+      {showPagesModal && (
+        <div
+          onClick={() => setShowPagesModal(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.45)',
+            zIndex: 9999,
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            padding: '20px',
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              background: '#ffffff',
+              color: '#111827',
+              width: '100%',
+              maxWidth: '780px',
+              maxHeight: '85vh',
+              borderRadius: '14px',
+              border: '1px solid #e5e7eb',
+              boxShadow: '0 20px 50px rgba(0,0,0,0.18)',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+            }}
+          >
+            <div style={{ padding: '16px 20px', borderBottom: '1px solid #e5e7eb', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap', background: '#ffffff' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '17px', fontWeight: 700, color: '#111827' }}>
+                  📢 Kho Page Đối Thủ Hoạt Động &amp; Soi Ads ({discoveredPages.length})
+                </h3>
+                <p style={{ margin: '4px 0 0', fontSize: '12px', color: '#4b5563' }}>
+                  Các Fanpage còn hoạt động đã quét được. Bấm &quot;Soi Ads&quot; để kiểm tra ngay Page đó có đang chạy quảng cáo hay không.
+                </p>
+              </div>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  onClick={() => openAdLibrary()}
+                  style={{
+                    background: '#eff6ff',
+                    color: '#1d4ed8',
+                    border: '1px solid #bfdbfe',
+                    borderRadius: '8px',
+                    padding: '7px 12px',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  🔍 Mở Ad Library VN
+                </button>
+                {discoveredPages.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!confirm('Xóa toàn bộ danh sách Page đã lưu?')) return
+                      await window.electronAPI.scannerClearPages?.()
+                      setDiscoveredPages([])
+                    }}
+                    style={{
+                      background: '#fef2f2',
+                      color: '#dc2626',
+                      border: '1px solid #fecaca',
+                      borderRadius: '8px',
+                      padding: '7px 10px',
+                      fontSize: '12px',
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Xóa hết
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowPagesModal(false)}
+                  style={{
+                    background: '#f3f4f6',
+                    color: '#374151',
+                    border: 'none',
+                    borderRadius: '8px',
+                    padding: '7px 11px',
+                    fontSize: '13px',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            <div style={{ padding: '12px 20px', borderBottom: '1px solid #f3f4f6', background: '#ffffff' }}>
+              <input
+                type="text"
+                placeholder="Tìm nhanh theo tên Fanpage hoặc từ khóa..."
+                value={pageSearchQuery}
+                onChange={(e) => setPageSearchQuery(e.target.value)}
+                style={{
+                  width: '100%',
+                  padding: '9px 12px',
+                  borderRadius: '8px',
+                  border: '1px solid #d1d5db',
+                  fontSize: '13px',
+                  background: '#ffffff',
+                  color: '#111827',
+                  outline: 'none',
+                }}
+              />
+            </div>
+
+            <div style={{ padding: '14px 20px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '10px', background: '#ffffff' }}>
+              {filteredPages.length === 0 ? (
+                <div style={{ textAlign: 'center', padding: '40px 16px', color: '#6b7280', fontSize: '13px' }}>
+                  Chưa có Page nào được lưu. Hãy nhập từ khóa vào ô <strong>&quot;Quét Page đối thủ&quot;</strong> và bấm Bắt đầu săn khách để bot tự thu thập và lưu lại tại đây.
+                </div>
+              ) : (
+                filteredPages.map((pg) => (
+                  <div
+                    key={pg.id}
+                    style={{
+                      background: '#ffffff',
+                      border: '1px solid #e5e7eb',
+                      borderRadius: '10px',
+                      padding: '12px 14px',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '12px',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ minWidth: '220px', flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: '14px', color: '#111827' }}>{pg.name}</strong>
+                        <span style={{ fontSize: '11px', background: '#ecfdf5', color: '#047857', padding: '2px 7px', borderRadius: '999px', fontWeight: 600 }}>
+                          🟢 Còn hoạt động
+                        </span>
+                        {pg.leadsFoundCount > 0 && (
+                          <span style={{ fontSize: '11px', background: '#eff6ff', color: '#1d4ed8', padding: '2px 7px', borderRadius: '999px', fontWeight: 600 }}>
+                            🎯 {pg.leadsFoundCount} khách
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: '12px', color: '#6b7280', marginTop: '4px', wordBreak: 'break-all' }}>
+                        {pg.pageUrl}
+                      </div>
+                      {pg.lastPostUrl && (
+                        <div style={{ fontSize: '11px', color: '#2563eb', marginTop: '2px', wordBreak: 'break-all' }}>
+                          Bài đã quét: {pg.lastPostUrl}
+                        </div>
+                      )}
+                      <div style={{ fontSize: '11px', color: '#6b7280', marginTop: '4px', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                        {pg.matchedKeyword && <span>Từ khóa: <strong>{pg.matchedKeyword}</strong></span>}
+                        <span>Quét lúc: {new Date(pg.lastScannedAt).toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' })}</span>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        onClick={() => window.electronAPI.scannerOpenExternal(pg.pageUrl)}
+                        style={{
+                          background: '#f8fafc',
+                          color: '#1f2937',
+                          border: '1px solid #cbd5e1',
+                          borderRadius: '6px',
+                          padding: '6px 10px',
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        🌐 Mở Page
+                      </button>
+                      {pg.lastPostUrl && (
+                        <button
+                          type="button"
+                          onClick={() => window.electronAPI.scannerOpenExternal(pg.lastPostUrl as string)}
+                          style={{
+                            background: '#fefce8',
+                            color: '#a16207',
+                            border: '1px solid #fde047',
+                            borderRadius: '6px',
+                            padding: '6px 10px',
+                            fontSize: '12px',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          📝 Bài viết
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => openAdLibrary(pg.name, pg.pageUrl)}
+                        style={{
+                          background: '#eff6ff',
+                          color: '#1d4ed8',
+                          border: '1px solid #bfdbfe',
+                          borderRadius: '6px',
+                          padding: '6px 10px',
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        📢 Soi Ads
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const existing = splitLines(competitorPageKeywordsText)
+                          if (!existing.includes(pg.pageUrl)) {
+                            setCompetitorPageKeywordsText((prev) => (prev.trim() ? `${prev.trim()}\n${pg.pageUrl}` : pg.pageUrl))
+                            setScanCompetitorPages(true)
+                          }
+                          setMessage({ text: `Đã thêm "${pg.name}" vào danh sách quét Page đối thủ`, kind: 'success' })
+                        }}
+                        style={{
+                          background: '#f0fdf4',
+                          color: '#15803d',
+                          border: '1px solid #bbf7d0',
+                          borderRadius: '6px',
+                          padding: '6px 10px',
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        ➕ Theo dõi
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await window.electronAPI.scannerRemovePage?.(pg.id)
+                          setDiscoveredPages((prev) => prev.filter((item) => item.id !== pg.id))
+                        }}
+                        title="Xóa Page này"
+                        style={{
+                          background: '#fef2f2',
+                          color: '#dc2626',
+                          border: '1px solid #fecaca',
+                          borderRadius: '6px',
+                          padding: '6px 8px',
+                          fontSize: '12px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
