@@ -1,4 +1,6 @@
 import Store from 'electron-store'
+import fs from 'fs'
+import path from 'path'
 import { AccountFingerprint } from './browser-profile.service'
 
 interface Session {
@@ -26,6 +28,7 @@ export interface AccountDailyStats {
   dayKey: string
   postsToday: number
   scansToday: number
+  outreachToday?: number
   lastActiveAt?: number
 }
 
@@ -53,11 +56,13 @@ export interface SocialAccount {
   assignedIp?: string   // IPv6 cố định được gán 1 lần duy nhất khi lần đầu nhận từ server
   restrictedAt?: number // Lưu thời điểm bị cấm đăng để có thể thử lại sau cooldown
   restrictCount?: number // Số lần bị hạn chế liên tiếp, dùng để tăng dần thời gian chờ
+  dmLimitedUntil?: number // Thời điểm hết hạn tạm nghỉ do đạt giới hạn tin nhắn chờ 24h trên Facebook
 }
 
 interface AppData {
   session: Session | null
   accounts: SocialAccount[]
+  aiAccounts: SocialAccount[]
   workerStats: {
     tasksCompleted: number
     totalPointsEarned: number
@@ -111,15 +116,25 @@ export interface JobItem {
   title: string
   location?: string
   salary?: string
+  bonus?: string
+  paydayPolicy?: string
   workingHours?: string
+  meals?: string
+  housing?: string
+  shuttle?: string
+  ageGender?: string
+  requirements?: string
+  interviewSchedule?: string
   description?: string
   contactInfo?: string
+  status?: 'active' | 'paused'
 }
 
 export interface AiConfig {
   provider: 'gemini' | 'openai' | 'custom'
   apiKey: string
   modelName: string
+  customBaseUrl?: string
   systemPrompt?: string
   maxTokens: number
   jobList?: string[]
@@ -128,6 +143,98 @@ export interface AiConfig {
   autoComment: boolean
   commentDelaySeconds: number
   commentAccountSelection: 'random' | 'first_active'
+  replyAccountId?: string
+  outreachAccountId?: string
+  autoReplyMessages?: boolean
+  autoOutreachLeads?: boolean
+  maxOutreachPerDay?: number
+  outreachDelayMinutes?: number
+  ownerNotifyUrl?: string
+  pauseReplyMessage?: string
+  outreachIntroOnly?: boolean
+  outreachGreetingTemplate?: string
+  outreachMaleGreetings?: string[]
+  outreachFemaleGreetings?: string[]
+  outreachMode?: 'dm_and_friend' | 'friend_and_comment' | 'dm_friends_only'
+  autoAddFriendBeforeMessage?: boolean
+  driveBackupDir?: string
+  lastBackupAt?: number
+}
+
+export interface AiFaqItem {
+  id: string
+  question: string
+  answer: string
+  createdAt: number
+  source: 'manual' | 'learned'
+}
+
+export interface AiPendingQuestion {
+  id: string
+  accountId: string
+  threadKey: string
+  threadUrl: string
+  candidateName: string
+  question: string
+  reason: string
+  createdAt: number
+  status: 'pending' | 'answered' | 'dismissed'
+}
+
+export interface AiPausedThread {
+  threadKey: string
+  threadUrl: string
+  candidateName: string
+  reason: 'owner_takeover' | 'hard_question'
+  pausedAt: number
+}
+
+export type CareStage = 'scheduled_interview' | 'considering' | 'working' | 'paused'
+export type CareChannel = 'zalo' | 'messenger'
+
+export interface CandidateCareItem {
+  id: string
+  name: string
+  phone?: string
+  facebookUrl?: string
+  channel: CareChannel
+  stage: CareStage
+  targetDate?: string
+  nextFollowUpAt: number
+  followUpCount: number
+  lastMessageSent?: string
+  lastCareAt?: number
+  lastError?: string
+  notes?: string
+  createdAt: number
+}
+
+export type AiVerdictOutcome = 'rejected' | 'pending' | 'sent_dm' | 'sent_comment' | 'failed'
+
+export interface AiVerdictRecord {
+  id: string
+  createdAt: number
+  leadId: string
+  authorName: string
+  authorUrl?: string
+  postUrl?: string
+  contentSnippet: string
+  isJobSeeker: boolean
+  pronoun?: 'anh' | 'ch\u1ecb' | 'anh/ch\u1ecb'
+  reason?: string
+  message?: string
+  accountUsername?: string
+  outcome: AiVerdictOutcome
+  note?: string
+}
+
+export interface AiBackupPayload {
+  version: 1
+  exportedAt: number
+  aiConfig: AiConfig
+  aiFaqItems: AiFaqItem[]
+  aiPausedThreads: Record<string, AiPausedThread>
+  aiCareCandidates?: CandidateCareItem[]
 }
 
 export interface DiscoveredPage {
@@ -168,6 +275,7 @@ interface StoredPostStats {
 const schema = {
   session: { type: 'object', nullable: true },
   accounts: { type: 'array', default: [] },
+  aiAccounts: { type: 'array', default: [] },
   workerStats: {
     type: 'object',
     default: {
@@ -512,7 +620,9 @@ export class StoreService {
         delete accounts[index].restrictCount
       }
       this.saveAccounts(accounts)
+      return
     }
+    this.updateAiAccountStatus(id, status)
   }
 
   updateAccountCookie(id: string, cookieData: string): void {
@@ -521,21 +631,25 @@ export class StoreService {
     if (index !== -1) {
       accounts[index].cookieData = cookieData
       this.saveAccounts(accounts)
+      return
     }
+    this.updateAiAccountCookie(id, cookieData)
   }
 
   updateAccountProxy(id: string, proxy: string): SocialAccount | null {
     const accounts = this.getAccounts()
     const index = accounts.findIndex(a => a.id === id)
-    if (index === -1) return null
-    const clean = proxy.trim()
-    if (clean) {
-      accounts[index].proxy = clean
-    } else {
-      delete accounts[index].proxy
+    if (index !== -1) {
+      const clean = proxy.trim()
+      if (clean) {
+        accounts[index].proxy = clean
+      } else {
+        delete accounts[index].proxy
+      }
+      this.saveAccounts(accounts)
+      return accounts[index]
     }
-    this.saveAccounts(accounts)
-    return accounts[index]
+    return this.updateAiAccountProxy(id, proxy)
   }
 
   updateAccountFingerprint(id: string, fingerprint: AccountFingerprint): void {
@@ -545,7 +659,103 @@ export class StoreService {
       accounts[index].fingerprint = fingerprint
       accounts[index].userAgent = fingerprint.userAgent
       this.saveAccounts(accounts)
+      return
     }
+    this.updateAiAccountFingerprint(id, fingerprint)
+  }
+
+  /**
+   * Isolated store for main Facebook accounts used exclusively by the AI Assistant
+   * (Messenger auto-reply & job-seeker outreach). Never mixed with clone worker accounts.
+   */
+  getAiAccounts(): SocialAccount[] {
+    return ((this.store as any).get('aiAccounts') as SocialAccount[]) ?? []
+  }
+
+  saveAiAccounts(accounts: SocialAccount[]): void {
+    (this.store as any).set('aiAccounts', accounts)
+  }
+
+  addAiAccount(account: SocialAccount): void {
+    const accounts = this.getAiAccounts()
+    const existingIdx = accounts.findIndex((a) => a.id === account.id)
+    if (existingIdx !== -1) {
+      accounts[existingIdx] = account
+    } else {
+      accounts.push(account)
+    }
+    this.saveAiAccounts(accounts)
+  }
+
+  removeAiAccount(id: string): void {
+    const accounts = this.getAiAccounts().filter((a) => a.id !== id)
+    this.saveAiAccounts(accounts)
+    const cfg = this.getAiConfig()
+    const patch: Partial<AiConfig> = {}
+    if (cfg.replyAccountId === id) patch.replyAccountId = ''
+    if (cfg.outreachAccountId === id) patch.outreachAccountId = 'rotate'
+    if (Object.keys(patch).length > 0) {
+      this.updateAiConfig(patch)
+    }
+  }
+
+  updateAiAccountStatus(id: string, status: string): void {
+    const accounts = this.getAiAccounts()
+    const index = accounts.findIndex((a) => a.id === id)
+    if (index !== -1) {
+      accounts[index].status = status
+      this.saveAiAccounts(accounts)
+    }
+  }
+
+  markAiAccountDmLimited(id: string, hours = 24): void {
+    const accounts = this.getAiAccounts()
+    const index = accounts.findIndex((a) => a.id === id)
+    if (index !== -1) {
+      if (hours <= 0) {
+        delete accounts[index].dmLimitedUntil
+      } else {
+        accounts[index].dmLimitedUntil = Date.now() + hours * 60 * 60 * 1000
+      }
+      this.saveAiAccounts(accounts)
+    }
+  }
+
+  updateAiAccountCookie(id: string, cookieData: string): void {
+    const accounts = this.getAiAccounts()
+    const index = accounts.findIndex((a) => a.id === id)
+    if (index !== -1) {
+      accounts[index].cookieData = cookieData
+      this.saveAiAccounts(accounts)
+    }
+  }
+
+  updateAiAccountProxy(id: string, proxy: string): SocialAccount | null {
+    const accounts = this.getAiAccounts()
+    const index = accounts.findIndex((a) => a.id === id)
+    if (index === -1) return null
+    const clean = proxy.trim()
+    if (clean) {
+      accounts[index].proxy = clean
+    } else {
+      delete accounts[index].proxy
+    }
+    this.saveAiAccounts(accounts)
+    return accounts[index]
+  }
+
+  updateAiAccountFingerprint(id: string, fingerprint: AccountFingerprint): void {
+    const accounts = this.getAiAccounts()
+    const index = accounts.findIndex((a) => a.id === id)
+    if (index !== -1) {
+      accounts[index].fingerprint = fingerprint
+      accounts[index].userAgent = fingerprint.userAgent
+      this.saveAiAccounts(accounts)
+    }
+  }
+
+  findAccountById(id: string): SocialAccount | undefined {
+    return this.getAccounts().find((a) => a.id === id) || this.getAiAccounts().find((a) => a.id === id)
   }
 
   getAccountDailyStats(accountId: string): AccountDailyStats {
@@ -553,9 +763,9 @@ export class StoreService {
     const all = ((this.store as any).get('accountDailyStats') as Record<string, AccountDailyStats>) ?? {}
     const entry = all[accountId]
     if (!entry || entry.dayKey !== dayKey) {
-      return { dayKey, postsToday: 0, scansToday: 0, lastActiveAt: entry?.lastActiveAt }
+      return { dayKey, postsToday: 0, scansToday: 0, outreachToday: 0, lastActiveAt: entry?.lastActiveAt }
     }
-    return entry
+    return { ...entry, outreachToday: entry.outreachToday ?? 0 }
   }
 
   getAllAccountDailyStats(): Record<string, AccountDailyStats> {
@@ -565,8 +775,8 @@ export class StoreService {
     for (const [accId, entry] of Object.entries(all)) {
       if (!entry) continue
       out[accId] = entry.dayKey === dayKey
-        ? entry
-        : { dayKey, postsToday: 0, scansToday: 0, lastActiveAt: entry.lastActiveAt }
+        ? { ...entry, outreachToday: entry.outreachToday ?? 0 }
+        : { dayKey, postsToday: 0, scansToday: 0, outreachToday: 0, lastActiveAt: entry.lastActiveAt }
     }
     return out
   }
@@ -579,6 +789,7 @@ export class StoreService {
       dayKey,
       postsToday: prev.postsToday + count,
       scansToday: prev.scansToday,
+      outreachToday: prev.outreachToday ?? 0,
       lastActiveAt: Date.now(),
     }
     ;(this.store as any).set('accountDailyStats', all)
@@ -592,6 +803,21 @@ export class StoreService {
       dayKey,
       postsToday: prev.postsToday,
       scansToday: prev.scansToday + 1,
+      outreachToday: prev.outreachToday ?? 0,
+      lastActiveAt: Date.now(),
+    }
+    ;(this.store as any).set('accountDailyStats', all)
+  }
+
+  incrementAccountDailyOutreach(accountId: string): void {
+    const dayKey = StoreService.currentDayKey()
+    const all = ((this.store as any).get('accountDailyStats') as Record<string, AccountDailyStats>) ?? {}
+    const prev = this.getAccountDailyStats(accountId)
+    all[accountId] = {
+      dayKey,
+      postsToday: prev.postsToday,
+      scansToday: prev.scansToday,
+      outreachToday: (prev.outreachToday ?? 0) + 1,
       lastActiveAt: Date.now(),
     }
     ;(this.store as any).set('accountDailyStats', all)
@@ -785,7 +1011,8 @@ export class StoreService {
     const defaults: AiConfig = {
       provider: 'gemini',
       apiKey: '',
-      modelName: 'gemini-1.5-flash',
+      modelName: 'gemini-3.5-flash-lite',
+      customBaseUrl: '',
       systemPrompt: '',
       maxTokens: 200,
       jobList: [],
@@ -794,13 +1021,351 @@ export class StoreService {
       autoComment: false,
       commentDelaySeconds: 60,
       commentAccountSelection: 'first_active',
+      replyAccountId: '',
+      outreachAccountId: 'rotate',
+      autoReplyMessages: false,
+      autoOutreachLeads: false,
+      maxOutreachPerDay: 10,
+      outreachDelayMinutes: 3,
+      outreachIntroOnly: true,
+      outreachMode: 'dm_and_friend',
+      outreachGreetingTemplate: 'Em chào {xung_ho} ạ, {xung_ho} đang tìm việc làm có phải không ạ?',
+      outreachMaleGreetings: [
+        'Em chào anh ạ, anh đang tìm việc làm có phải không ạ?',
+        'Dạ chào anh, em thấy anh đang cần tìm việc làm phải không anh?',
+        'Anh ơi, mình đang tìm việc làm ở khu vực nào thế ạ?',
+        'Chào anh ạ, anh đang tìm công việc đi làm ngay đúng không ạ?',
+        'Em chào anh, không biết anh đã tìm được công việc phù hợp chưa ạ?',
+      ],
+      outreachFemaleGreetings: [
+        'Em chào chị ạ, chị đang tìm việc làm có phải không ạ?',
+        'Dạ chào chị, em thấy chị đang cần tìm việc làm phải không chị?',
+        'Chị ơi, mình đang tìm việc làm ở khu vực nào thế ạ?',
+        'Chào chị ạ, chị đang tìm công việc đi làm ngay đúng không ạ?',
+        'Em chào chị, không biết chị đã tìm được công việc phù hợp chưa ạ?',
+      ],
+      autoAddFriendBeforeMessage: true,
     }
     return { ...defaults, ...((this.store as any).get('aiConfig') ?? {}) }
   }
 
   updateAiConfig(config: Partial<AiConfig>): void {
-    const current = this.getAiConfig();
-    (this.store as any).set('aiConfig', { ...current, ...config });
+    const current = this.getAiConfig()
+    ;(this.store as any).set('aiConfig', { ...current, ...config })
+    this.scheduleDriveBackup()
+  }
+
+  // --- AI Self-Learning FAQ Store ---
+  getAiFaqItems(): AiFaqItem[] {
+    return ((this.store as any).get('aiFaqItems') as AiFaqItem[]) ?? []
+  }
+
+  addAiFaqItem(item: Omit<AiFaqItem, 'id' | 'createdAt'>): AiFaqItem {
+    const list = this.getAiFaqItems()
+    const created: AiFaqItem = {
+      id: `faq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      question: item.question.trim(),
+      answer: item.answer.trim(),
+      source: item.source,
+      createdAt: Date.now(),
+    }
+    list.unshift(created)
+    ;(this.store as any).set('aiFaqItems', list)
+    this.scheduleDriveBackup()
+    return created
+  }
+
+  updateAiFaqItem(id: string, patch: { question?: string; answer?: string }): void {
+    const list = this.getAiFaqItems()
+    const idx = list.findIndex((i) => i.id === id)
+    if (idx !== -1) {
+      if (patch.question !== undefined) list[idx].question = patch.question.trim()
+      if (patch.answer !== undefined) list[idx].answer = patch.answer.trim()
+      ;(this.store as any).set('aiFaqItems', list)
+      this.scheduleDriveBackup()
+    }
+  }
+
+  removeAiFaqItem(id: string): void {
+    const list = this.getAiFaqItems().filter((i) => i.id !== id)
+    ;(this.store as any).set('aiFaqItems', list)
+    this.scheduleDriveBackup()
+  }
+
+  // --- AI Verdict History (let the owner audit every AI decision on screen) ---
+  getAiVerdicts(): AiVerdictRecord[] {
+    return ((this.store as any).get('aiVerdicts') as AiVerdictRecord[]) ?? []
+  }
+
+  addAiVerdict(record: Omit<AiVerdictRecord, 'id' | 'createdAt'>): AiVerdictRecord {
+    const list = this.getAiVerdicts()
+    const created: AiVerdictRecord = {
+      ...record,
+      id: `vd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: Date.now(),
+    }
+    list.unshift(created)
+    if (list.length > 200) list.splice(200)
+    ;(this.store as any).set('aiVerdicts', list)
+    return created
+  }
+
+  updateAiVerdict(id: string, patch: Partial<AiVerdictRecord>): AiVerdictRecord | null {
+    const list = this.getAiVerdicts()
+    const idx = list.findIndex((v) => v.id === id)
+    if (idx === -1) return null
+    list[idx] = { ...list[idx], ...patch }
+    ;(this.store as any).set('aiVerdicts', list)
+    return list[idx]
+  }
+
+  clearAiVerdicts(): void {
+    ;(this.store as any).set('aiVerdicts', [])
+  }
+
+  // --- AI Pending Questions (Escalated to Owner) ---
+  getAiPendingQuestions(): AiPendingQuestion[] {
+    return ((this.store as any).get('aiPendingQuestions') as AiPendingQuestion[]) ?? []
+  }
+
+  addAiPendingQuestion(item: Omit<AiPendingQuestion, 'id' | 'createdAt' | 'status'>): AiPendingQuestion {
+    const list = this.getAiPendingQuestions()
+    const existing = list.find(
+      (q) => q.status === 'pending' && q.threadKey === item.threadKey && q.question === item.question,
+    )
+    if (existing) return existing
+    const created: AiPendingQuestion = {
+      ...item,
+      id: `pq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: Date.now(),
+      status: 'pending',
+    }
+    list.unshift(created)
+    if (list.length > 200) list.splice(200)
+    ;(this.store as any).set('aiPendingQuestions', list)
+    return created
+  }
+
+  resolveAiPendingQuestion(id: string, status: 'answered' | 'dismissed'): void {
+    const list = this.getAiPendingQuestions()
+    const idx = list.findIndex((q) => q.id === id)
+    if (idx !== -1) {
+      list[idx].status = status
+      ;(this.store as any).set('aiPendingQuestions', list)
+    }
+  }
+
+  // --- AI Sent Message Ledger (for Owner Takeover Detection) ---
+  private normalizeLedgerText(text: string): string {
+    return (text || '').replace(/\s+/g, ' ').trim().toLowerCase()
+  }
+
+  getAiSentTexts(threadKey: string): string[] {
+    const all = ((this.store as any).get('aiSentLedger') as Record<string, string[]>) ?? {}
+    return all[threadKey] ?? []
+  }
+
+  recordAiSentText(threadKey: string, text: string): void {
+    const norm = this.normalizeLedgerText(text)
+    if (!threadKey || !norm) return
+    const all = ((this.store as any).get('aiSentLedger') as Record<string, string[]>) ?? {}
+    const list = all[threadKey] ?? []
+    if (!list.includes(norm)) {
+      list.push(norm)
+      if (list.length > 40) list.splice(0, list.length - 40)
+    }
+    all[threadKey] = list
+    const keys = Object.keys(all)
+    if (keys.length > 500) {
+      delete all[keys[0]]
+    }
+    ;(this.store as any).set('aiSentLedger', all)
+  }
+
+  // --- Paused Threads (Owner Takeover / Escalation) ---
+  getAiPausedThreads(): Record<string, AiPausedThread> {
+    return ((this.store as any).get('aiPausedThreads') as Record<string, AiPausedThread>) ?? {}
+  }
+
+  isAiThreadPaused(threadKey: string): boolean {
+    const all = this.getAiPausedThreads()
+    return Boolean(all[threadKey])
+  }
+
+  pauseAiThread(entry: Omit<AiPausedThread, 'pausedAt'>): void {
+    const all = this.getAiPausedThreads()
+    all[entry.threadKey] = { ...entry, pausedAt: Date.now() }
+    ;(this.store as any).set('aiPausedThreads', all)
+    this.scheduleDriveBackup()
+  }
+
+  resumeAiThread(threadKey: string): void {
+    const all = this.getAiPausedThreads()
+    if (all[threadKey]) {
+      delete all[threadKey]
+      ;(this.store as any).set('aiPausedThreads', all)
+      this.scheduleDriveBackup()
+    }
+  }
+
+  // --- Google Drive Folder Auto-Backup & JSON Export/Import ---
+  private driveBackupTimer: NodeJS.Timeout | null = null
+
+  private scheduleDriveBackup(): void {
+    const dir = this.getAiConfig().driveBackupDir?.trim()
+    if (!dir) return
+    if (this.driveBackupTimer) clearTimeout(this.driveBackupTimer)
+    this.driveBackupTimer = setTimeout(() => {
+      void this.writeDriveBackupNow()
+    }, 1500)
+  }
+
+  exportAiBackupPayload(): AiBackupPayload {
+    return {
+      version: 1,
+      exportedAt: Date.now(),
+      aiConfig: this.getAiConfig(),
+      aiFaqItems: this.getAiFaqItems(),
+      aiPausedThreads: this.getAiPausedThreads(),
+      aiCareCandidates: this.getAiCareCandidates(),
+    }
+  }
+
+  importAiBackupPayload(payload: Partial<AiBackupPayload>): { success: boolean; error?: string } {
+    if (!payload || typeof payload !== 'object') {
+      return { success: false, error: 'File backup không hợp lệ.' }
+    }
+    if (payload.aiConfig && typeof payload.aiConfig === 'object') {
+      const current = this.getAiConfig()
+      ;(this.store as any).set('aiConfig', {
+        ...current,
+        ...payload.aiConfig,
+        driveBackupDir: current.driveBackupDir || payload.aiConfig.driveBackupDir,
+      })
+    }
+    if (Array.isArray(payload.aiFaqItems)) {
+      ;(this.store as any).set('aiFaqItems', payload.aiFaqItems)
+    }
+    if (payload.aiPausedThreads && typeof payload.aiPausedThreads === 'object') {
+      ;(this.store as any).set('aiPausedThreads', payload.aiPausedThreads)
+    }
+    if (Array.isArray(payload.aiCareCandidates)) {
+      ;(this.store as any).set('aiCareCandidates', payload.aiCareCandidates)
+    }
+    return { success: true }
+  }
+
+  // --- Candidate Care CRM (Zalo Web & Messenger Follow-ups) ---
+  static computeNextFollowUpAt(stage: CareStage, targetDate?: string, followUpCount = 0): number {
+    const DAY_MS = 24 * 60 * 60 * 1000
+    const now = Date.now()
+    if (stage === 'paused') return now + 365 * DAY_MS
+
+    if (stage === 'scheduled_interview' && targetDate) {
+      const targetMs = new Date(`${targetDate}T08:00:00`).getTime()
+      if (!Number.isNaN(targetMs)) {
+        const diffDays = (targetMs - now) / DAY_MS
+        if (diffDays > 7) return now + 7 * DAY_MS
+        if (diffDays > 2) return targetMs - 2 * DAY_MS
+        if (diffDays > 0) return targetMs
+        return now + 2 * DAY_MS
+      }
+    }
+
+    if (stage === 'working') {
+      if (followUpCount === 0) return now + DAY_MS
+      if (followUpCount === 1) return now + 4 * DAY_MS
+      if (followUpCount === 2) return now + 10 * DAY_MS
+      return now + 15 * DAY_MS
+    }
+
+    // considering
+    if (followUpCount >= 3) return now + 14 * DAY_MS
+    return now + 4 * DAY_MS
+  }
+
+  getAiCareCandidates(): CandidateCareItem[] {
+    return ((this.store as any).get('aiCareCandidates') as CandidateCareItem[]) ?? []
+  }
+
+  addAiCareCandidate(input: {
+    name: string
+    phone?: string
+    facebookUrl?: string
+    channel: CareChannel
+    stage: CareStage
+    targetDate?: string
+    nextFollowUpAt?: number
+    notes?: string
+  }): CandidateCareItem {
+    const list = this.getAiCareCandidates()
+    const created: CandidateCareItem = {
+      id: `care_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: input.name.trim(),
+      phone: input.phone?.trim() || undefined,
+      facebookUrl: input.facebookUrl?.trim() || undefined,
+      channel: input.channel,
+      stage: input.stage,
+      targetDate: input.targetDate?.trim() || undefined,
+      nextFollowUpAt: input.nextFollowUpAt ?? StoreService.computeNextFollowUpAt(input.stage, input.targetDate, 0),
+      followUpCount: 0,
+      notes: input.notes?.trim() || undefined,
+      createdAt: Date.now(),
+    }
+    list.unshift(created)
+    ;(this.store as any).set('aiCareCandidates', list)
+    this.scheduleDriveBackup()
+    return created
+  }
+
+  updateAiCareCandidate(id: string, patch: Partial<CandidateCareItem>): CandidateCareItem | null {
+    const list = this.getAiCareCandidates()
+    const idx = list.findIndex((c) => c.id === id)
+    if (idx === -1) return null
+    list[idx] = { ...list[idx], ...patch }
+    ;(this.store as any).set('aiCareCandidates', list)
+    this.scheduleDriveBackup()
+    return list[idx]
+  }
+
+  removeAiCareCandidate(id: string): void {
+    const list = this.getAiCareCandidates().filter((c) => c.id !== id)
+    ;(this.store as any).set('aiCareCandidates', list)
+    this.scheduleDriveBackup()
+  }
+
+  writeDriveBackupNow(): { success: boolean; filePath?: string; error?: string } {
+    const cfg = this.getAiConfig()
+    const dir = cfg.driveBackupDir?.trim()
+    if (!dir) {
+      return { success: false, error: 'Chưa chọn thư mục Google Drive để sao lưu.' }
+    }
+    try {
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true })
+      }
+      const targetFile = path.join(dir, 'followfree-ai-backup.json')
+      const payload = this.exportAiBackupPayload()
+      fs.writeFileSync(targetFile, JSON.stringify(payload, null, 2), 'utf-8')
+      ;(this.store as any).set('aiConfig', { ...cfg, lastBackupAt: Date.now() })
+      return { success: true, filePath: targetFile }
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Không ghi được file backup' }
+    }
+  }
+
+  getAiRepliedSignatures(): string[] {
+    return (this.store as any).get('aiRepliedSignatures') ?? []
+  }
+
+  addAiRepliedSignature(sig: string): void {
+    if (!sig) return
+    const list = this.getAiRepliedSignatures()
+    if (!list.includes(sig)) {
+      list.push(sig)
+      if (list.length > 2000) list.splice(0, list.length - 2000)
+      ;(this.store as any).set('aiRepliedSignatures', list)
+    }
   }
 
   // Quản lý danh sách các bài viết Threads đã từng phản hồi (Chống trùng lặp vĩnh viễn)

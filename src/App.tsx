@@ -33,6 +33,7 @@ declare global {
       removeAccount: (id: string) => Promise<any>
       updateAccountProxy?: (id: string, proxy: string) => Promise<{ success: boolean; error?: string; account?: any }>
       autoLoginPlatform: (platform: string) => Promise<any>
+      importViaAccounts?: (rawInput: string) => Promise<{ success: boolean; added: number; error?: string }>
       loginGmailOAuth: () => Promise<any>
       addGmailByCookie: (cookieStr: string) => Promise<any>
       openBrowser: (id: string, platform: string, cookieStr: string) => Promise<any>
@@ -111,6 +112,52 @@ declare global {
       aiGetConfig: () => Promise<any>
       aiSaveConfig: (config: any) => Promise<{ success: boolean; error?: string }>
       aiGenerateLeadComment: (data: { postContent: string; authorName: string }) => Promise<{ success: boolean; comment?: string; error?: string }>
+      aiListModels?: (config: any) => Promise<{ success: boolean; models: Array<{ id: string; label: string }>; error?: string }>
+      aiTestConnection?: (config: any) => Promise<{ success: boolean; usedModel?: string; reply?: string; error?: string }>
+      aiGetVerdicts?: () => Promise<any[]>
+      aiClearVerdicts?: () => Promise<{ success: boolean }>
+      aiStartAutomation?: () => Promise<{ success: boolean; error?: string }>
+      aiStopAutomation?: () => Promise<{ success: boolean }>
+      aiStartReply?: () => Promise<{ success: boolean; error?: string }>
+      aiStopReply?: () => Promise<{ success: boolean }>
+      aiStartOutreach?: () => Promise<{ success: boolean; error?: string }>
+      aiStopOutreach?: () => Promise<{ success: boolean }>
+      aiGetAutomationStatus?: () => Promise<{
+        running: boolean
+        busy: boolean
+        replyRunning?: boolean
+        replyBusy?: boolean
+        outreachRunning?: boolean
+        outreachBusy?: boolean
+        logs?: Array<{ time: string; message: string }>
+      }>
+      aiGetAccounts?: () => Promise<any[]>
+      aiLoginAccount?: () => Promise<{ success: boolean; account?: any; error?: string }>
+      aiImportAccount?: (rawInput: string) => Promise<{ success: boolean; added: number; accounts?: any[]; error?: string }>
+      aiOpenAccountBrowser?: (id: string) => Promise<{ success: boolean; error?: string }>
+      aiUpdateAccountProxy?: (id: string, proxy: string) => Promise<{ success: boolean; account?: any }>
+      aiRemoveAccount?: (id: string) => Promise<{ success: boolean }>
+      aiClearDmLimit?: (id: string) => Promise<{ success: boolean }>
+      aiGetPendingQuestions?: () => Promise<any[]>
+      aiReplyPendingQuestion?: (data: { id: string; answer: string; saveAsFaq: boolean }) => Promise<{ success: boolean; error?: string }>
+      aiDismissPendingQuestion?: (id: string) => Promise<{ success: boolean }>
+      aiGetPausedThreads?: () => Promise<any[]>
+      aiResumeThread?: (threadKey: string) => Promise<{ success: boolean }>
+      aiGetFaqItems?: () => Promise<any[]>
+      aiAddFaqItem?: (data: { question: string; answer: string }) => Promise<{ success: boolean; item?: any }>
+      aiUpdateFaqItem?: (data: { id: string; question: string; answer: string }) => Promise<{ success: boolean }>
+      aiRemoveFaqItem?: (id: string) => Promise<{ success: boolean }>
+      aiSelectBackupFolder?: () => Promise<{ canceled: boolean; dir?: string; backupRes?: { success: boolean; error?: string } }>
+      aiRunDriveBackupNow?: () => Promise<{ success: boolean; filePath?: string; error?: string }>
+      aiExportBackupFile?: () => Promise<{ canceled: boolean; success?: boolean; filePath?: string; error?: string }>
+      aiImportBackupFile?: () => Promise<{ canceled: boolean; success?: boolean; error?: string }>
+      aiGetCareCandidates?: () => Promise<any[]>
+      aiAddCareCandidate?: (input: any) => Promise<{ success: boolean; item?: any }>
+      aiUpdateCareCandidate?: (id: string, patch: any) => Promise<{ success: boolean; item?: any }>
+      aiRemoveCareCandidate?: (id: string) => Promise<{ success: boolean }>
+      aiOpenZaloQr?: () => Promise<{ success: boolean; error?: string }>
+      aiRunCareNow?: () => Promise<{ success: boolean; sentCount: number; failedCount: number; error?: string }>
+      aiSendCareOne?: (id: string) => Promise<{ success: boolean; sentCount: number; failedCount: number; error?: string }>
 
       minimizeWindow: () => void
       maximizeWindow: () => void

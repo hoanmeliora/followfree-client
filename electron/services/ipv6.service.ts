@@ -1,6 +1,7 @@
 import { exec } from 'child_process'
 import { promisify } from 'util'
 import * as os from 'os'
+import * as net from 'net'
 
 const execAsync = promisify(exec)
 
@@ -215,6 +216,42 @@ export class Ipv6Service {
     return fixedIp
   }
 
+  /**
+   * Verifies that this alias IPv6 can BOTH bind locally AND establish a real outbound TCP
+   * connection to Facebook over IPv6 (routers/ISPs often reject unannounced alias IPs).
+   */
+  private canReachInternetViaIp(ip: string, timeoutMs = 2500): Promise<boolean> {
+    return new Promise((resolve) => {
+      const socket = net.connect({
+        host: 'www.facebook.com',
+        port: 443,
+        localAddress: ip,
+        family: 6,
+      })
+      let settled = false
+      const done = (ok: boolean) => {
+        if (settled) return
+        settled = true
+        try { socket.destroy() } catch {}
+        resolve(ok)
+      }
+      socket.setTimeout(timeoutMs)
+      socket.once('connect', () => done(true))
+      socket.once('timeout', () => done(false))
+      socket.once('error', () => done(false))
+    })
+  }
+
+  private async waitUntilAddressUsable(ip: string, attempts = 3, intervalMs = 800): Promise<boolean> {
+    for (let i = 0; i < attempts; i++) {
+      if (await this.canReachInternetViaIp(ip)) return true
+      if (i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, intervalMs))
+      }
+    }
+    return false
+  }
+
   async bindIpToSystem(ip: string): Promise<boolean> {
     if (!this.networkInterfaceName) return false
     try {
@@ -224,6 +261,13 @@ export class Ipv6Service {
         await execAsync(`sudo -n ifconfig ${this.networkInterfaceName} inet6 ${ip}/64 alias`)
       } else {
         await execAsync(`netsh interface ipv6 add address "${this.networkInterfaceName}" ${ip}`)
+      }
+      // Địa chỉ mới có thể còn ở trạng thái tentative (DAD) vài trăm ms -> chờ tới khi bind được thật
+      const usable = await this.waitUntilAddressUsable(ip)
+      if (!usable) {
+        console.warn(`[IPv6] ⚠️ ${ip} đã gán vào ${this.networkInterfaceName} nhưng chưa dùng được (EADDRNOTAVAIL) -> bỏ qua, dùng mạng trực tiếp`)
+        await this.unbindCurrentIp().catch(() => {})
+        return false
       }
       return true
     } catch (e: any) {

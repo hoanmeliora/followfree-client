@@ -62,6 +62,7 @@ export class WorkerService {
   private taskQueue: TaskPayload[] = []
   private roundRobinIndex: Record<string, number> = {}
   private ipv6Available = false
+  private ipv6BindBlocked = false
   private localTimers: Record<string, NodeJS.Timeout> = {}
   private cancelledCampaignIds: Set<string> = new Set()
   private activeTaskContext: BrowserContext | null = null
@@ -648,11 +649,47 @@ export class WorkerService {
   }
 
   /**
+   * Creates an isolated Playwright session for a specific Facebook account using its
+   * OmniLogin fingerprint, proxy, and cookies. Returns null if the profile is currently busy.
+   */
+  async createManagedSession(accountId: string): Promise<{ context: BrowserContext; page: Page } | null> {
+    if (this.activeProfileIds.has(accountId)) return null
+    const account = this.store.findAccountById(accountId)
+    if (!account) return null
+
+    let fallbackProxyUrl: string | undefined
+    if (!parseProxyConfig(account.proxy) && !this.ipv6BindBlocked) {
+      if (!this.ipv6Available) {
+        const prefix = await this.ipv6Service.getBasePrefix().catch(() => null)
+        if (prefix) {
+          this.ipv6Available = true
+          console.log(`[Worker] ✅ IPv6 khả dụng cho AI session, prefix: ${prefix}`)
+        }
+      }
+      if (this.ipv6Available) {
+        const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
+        if (fixedIp && (await this.ipv6Service.bindIpToSystem(fixedIp))) {
+          this.localProxyService.start(8888)
+          this.localProxyService.setBindIp(fixedIp)
+          fallbackProxyUrl = 'http://127.0.0.1:8888'
+        } else {
+          this.ipv6BindBlocked = true
+          this.localProxyService.setBindIp(null)
+        }
+      }
+    }
+
+    const created = await this.createBrowserContext(accountId, fallbackProxyUrl)
+    await this.injectSessionCookies(created.context, account, '.facebook.com').catch(() => {})
+    return created
+  }
+
+  /**
    * Opens an isolated Playwright browser profile using the exact same fingerprint,
    * proxy, and persistent profile directory as automated tasks (OmniLogin behavior).
    */
   async openAccountBrowser(accountId: string): Promise<{ success: boolean; error?: string }> {
-    const account = this.store.getAccounts().find(a => a.id === accountId)
+    const account = this.store.findAccountById(accountId)
     if (!account) return { success: false, error: 'Không tìm thấy tài khoản' }
     if (this.activeProfileIds.has(accountId)) {
       return {
@@ -674,12 +711,24 @@ export class WorkerService {
     const target = domainMap[platform] || domainMap.FACEBOOK
 
     let fallbackProxyUrl: string | undefined
-    if (!parseProxyConfig(account.proxy) && this.ipv6Available) {
-      const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
-      if (fixedIp && (await this.ipv6Service.bindIpToSystem(fixedIp))) {
-        this.localProxyService.start(8888)
-        this.localProxyService.setBindIp(fixedIp)
-        fallbackProxyUrl = 'http://127.0.0.1:8888'
+    if (!parseProxyConfig(account.proxy) && !this.ipv6BindBlocked) {
+      if (!this.ipv6Available) {
+        const prefix = await this.ipv6Service.getBasePrefix().catch(() => null)
+        if (prefix) {
+          this.ipv6Available = true
+          console.log(`[Worker] ✅ IPv6 khả dụng cho AI session, prefix: ${prefix}`)
+        }
+      }
+      if (this.ipv6Available) {
+        const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
+        if (fixedIp && (await this.ipv6Service.bindIpToSystem(fixedIp))) {
+          this.localProxyService.start(8888)
+          this.localProxyService.setBindIp(fixedIp)
+          fallbackProxyUrl = 'http://127.0.0.1:8888'
+        } else {
+          this.ipv6BindBlocked = true
+          this.localProxyService.setBindIp(null)
+        }
       }
     }
 
@@ -750,7 +799,7 @@ export class WorkerService {
       }
     }
 
-    const account = accountId ? this.store.getAccounts().find(a => a.id === accountId) : undefined
+    const account = accountId ? this.store.findAccountById(accountId) : undefined
     const { fingerprint, changed } = ensureAccountFingerprint(
       accountId || 'default',
       account?.userAgent,
@@ -799,7 +848,7 @@ export class WorkerService {
 
     const contextOptions: any = {
       headless: isHeadless,
-      colorScheme: 'dark',
+      colorScheme: 'light',
       viewport: fingerprint.viewport,
       deviceScaleFactor: fingerprint.deviceScaleFactor,
       locale: 'vi-VN',

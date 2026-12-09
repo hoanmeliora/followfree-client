@@ -1,5 +1,6 @@
 import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, shell, dialog } from 'electron'
 import path from 'path'
+import fs from 'fs'
 import http from 'http'
 import url from 'url'
 import { autoUpdater } from 'electron-updater'
@@ -32,6 +33,8 @@ import { EmailService } from './services/email.service'
 import { AutoRegService } from './services/auto-reg.service'
 import { PageFarmService } from './services/page-farm.service'
 import { AiService } from './services/ai.service'
+import { AiMessengerService } from './services/ai-messenger.service'
+import { AiCareService } from './services/ai-care.service'
 import { createDeterministicFingerprint, parseProxyConfig } from './services/browser-profile.service'
 import axios from 'axios'
 
@@ -907,6 +910,27 @@ function setupIpcHandlers(
 
   // AI Automation IPCs
   const aiService = new AiService()
+  const aiMessengerService = new AiMessengerService(
+    storeService,
+    aiService,
+    (accountId) => workerService!.createManagedSession(accountId),
+    (accountId) => workerService!.isProfileBusy(accountId),
+    (channel, data) => mainWindow?.webContents.send(channel, data),
+  )
+  const aiCareService = new AiCareService(
+    storeService,
+    aiService,
+    (accountId) => workerService!.createManagedSession(accountId),
+    (channel, data) => mainWindow?.webContents.send(channel, data),
+  )
+
+  // Check due candidate follow-ups every 30 minutes while AI automation is running
+  setInterval(() => {
+    if (aiMessengerService.isRunning() && !aiCareService.isRunning()) {
+      void aiCareService.runCareBatch()
+    }
+  }, 30 * 60_000)
+
   ipcMain.handle('ai:getConfig', async () => storeService.getAiConfig())
   ipcMain.handle('ai:saveConfig', async (_e, config) => {
     storeService.updateAiConfig(config)
@@ -915,6 +939,330 @@ function setupIpcHandlers(
   ipcMain.handle('ai:generateLeadComment', async (_e, { postContent, authorName }) => {
     const aiConfig = storeService.getAiConfig()
     return await aiService.generateLeadComment(postContent, authorName, aiConfig)
+  })
+  ipcMain.handle('ai:listModels', async (_e, config) => await aiService.listModels(config))
+  ipcMain.handle('ai:testConnection', async (_e, config) => await aiService.testConnection(config))
+  ipcMain.handle('ai:startAutomation', async () => aiMessengerService.start())
+  ipcMain.handle('ai:stopAutomation', async () => {
+    aiMessengerService.stop()
+    return { success: true }
+  })
+  ipcMain.handle('ai:startReply', async () => aiMessengerService.startReply())
+  ipcMain.handle('ai:stopReply', async () => {
+    aiMessengerService.stopReply()
+    return { success: true }
+  })
+  ipcMain.handle('ai:startOutreach', async () => aiMessengerService.startOutreach())
+  ipcMain.handle('ai:stopOutreach', async () => {
+    aiMessengerService.stopOutreach()
+    return { success: true }
+  })
+  ipcMain.handle('ai:getAutomationStatus', async () => aiMessengerService.getStatus())
+  ipcMain.handle('ai:getVerdicts', async () => storeService.getAiVerdicts())
+  ipcMain.handle('ai:clearVerdicts', async () => {
+    storeService.clearAiVerdicts()
+    return { success: true }
+  })
+
+  // Isolated AI Main Accounts (never mixed with worker clone accounts)
+  ipcMain.handle('ai:getAccounts', async () => {
+    const now = Date.now()
+    const accounts = storeService.getAiAccounts()
+    return accounts.map((acc) => ({
+      ...acc,
+      isDmLimited: Boolean(acc.dmLimitedUntil && acc.dmLimitedUntil > now),
+      dailyStats: storeService.getAccountDailyStats(acc.id),
+    }))
+  })
+
+  ipcMain.handle('ai:removeAccount', async (_e, id: string) => {
+    storeService.removeAiAccount(id)
+    return { success: true }
+  })
+  ipcMain.handle('ai:clearDmLimit', async (_e, id: string) => {
+    storeService.markAiAccountDmLimited(id, 0)
+    return { success: true }
+  })
+
+  // AI Pending Questions, Human Takeover, Self-Learning FAQ & Drive Backup
+  ipcMain.handle('ai:getPendingQuestions', async () => storeService.getAiPendingQuestions())
+  ipcMain.handle('ai:replyPendingQuestion', async (_e, { id, answer, saveAsFaq }: { id: string; answer: string; saveAsFaq: boolean }) => {
+    return await aiMessengerService.sendOwnerReply(id, answer, saveAsFaq)
+  })
+  ipcMain.handle('ai:dismissPendingQuestion', async (_e, id: string) => {
+    storeService.resolveAiPendingQuestion(id, 'dismissed')
+    return { success: true }
+  })
+
+  ipcMain.handle('ai:getPausedThreads', async () => Object.values(storeService.getAiPausedThreads()))
+  ipcMain.handle('ai:resumeThread', async (_e, threadKey: string) => {
+    storeService.resumeAiThread(threadKey)
+    return { success: true }
+  })
+
+  ipcMain.handle('ai:getFaqItems', async () => storeService.getAiFaqItems())
+  ipcMain.handle('ai:addFaqItem', async (_e, { question, answer }: { question: string; answer: string }) => {
+    const item = storeService.addAiFaqItem({ question, answer, source: 'manual' })
+    return { success: true, item }
+  })
+  ipcMain.handle('ai:updateFaqItem', async (_e, { id, question, answer }: { id: string; question: string; answer: string }) => {
+    storeService.updateAiFaqItem(id, { question, answer })
+    return { success: true }
+  })
+  ipcMain.handle('ai:removeFaqItem', async (_e, id: string) => {
+    storeService.removeAiFaqItem(id)
+    return { success: true }
+  })
+
+  ipcMain.handle('ai:selectBackupFolder', async () => {
+    if (!mainWindow) return { canceled: true }
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Chọn thư mục Google Drive / Cloud để tự động sao lưu',
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    if (result.canceled || result.filePaths.length === 0) return { canceled: true }
+    const dir = result.filePaths[0]
+    storeService.updateAiConfig({ driveBackupDir: dir })
+    const backupRes = storeService.writeDriveBackupNow()
+    return { canceled: false, dir, backupRes }
+  })
+
+  ipcMain.handle('ai:runDriveBackupNow', async () => storeService.writeDriveBackupNow())
+
+  ipcMain.handle('ai:exportBackupFile', async () => {
+    if (!mainWindow) return { canceled: true }
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: 'Xuất file Backup Trợ Lý AI',
+      defaultPath: `followfree-ai-backup-${new Date().toISOString().slice(0, 10)}.json`,
+      filters: [{ name: 'JSON Backup', extensions: ['json'] }],
+    })
+    if (result.canceled || !result.filePath) return { canceled: true }
+    try {
+      const payload = storeService.exportAiBackupPayload()
+      fs.writeFileSync(result.filePath, JSON.stringify(payload, null, 2), 'utf-8')
+      return { canceled: false, success: true, filePath: result.filePath }
+    } catch (err: any) {
+      return { canceled: false, success: false, error: err?.message || 'Lỗi ghi file' }
+    }
+  })
+
+  ipcMain.handle('ai:importBackupFile', async () => {
+    if (!mainWindow) return { canceled: true }
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Chọn file Backup Trợ Lý AI (.json) để khôi phục',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON Backup', extensions: ['json'] }],
+    })
+    if (result.canceled || result.filePaths.length === 0) return { canceled: true }
+    try {
+      const raw = fs.readFileSync(result.filePaths[0], 'utf-8')
+      const parsed = JSON.parse(raw)
+      const res = storeService.importAiBackupPayload(parsed)
+      return { canceled: false, ...res }
+    } catch (err: any) {
+      return { canceled: false, success: false, error: err?.message || 'File backup không đúng định dạng JSON' }
+    }
+  })
+
+  // Candidate Care CRM & Zalo Web 1-message Follow-up
+  ipcMain.handle('ai:getCareCandidates', async () => storeService.getAiCareCandidates())
+  ipcMain.handle('ai:addCareCandidate', async (_e, input) => {
+    const item = storeService.addAiCareCandidate(input)
+    return { success: true, item }
+  })
+  ipcMain.handle('ai:updateCareCandidate', async (_e, { id, patch }) => {
+    const item = storeService.updateAiCareCandidate(id, patch)
+    return { success: Boolean(item), item }
+  })
+  ipcMain.handle('ai:removeCareCandidate', async (_e, id: string) => {
+    storeService.removeAiCareCandidate(id)
+    return { success: true }
+  })
+  ipcMain.handle('ai:openZaloQr', async () => await aiCareService.openZaloQrBrowser())
+  ipcMain.handle('ai:runCareNow', async () => await aiCareService.runCareBatch())
+  ipcMain.handle('ai:sendCareOne', async (_e, id: string) => await aiCareService.runCareBatch([id]))
+
+  ipcMain.handle('ai:updateAccountProxy', async (_e, { id, proxy }: { id: string; proxy: string }) => {
+    const updated = storeService.updateAiAccountProxy(id, proxy)
+    return { success: Boolean(updated), account: updated }
+  })
+
+  ipcMain.handle('ai:openAccountBrowser', async (_e, id: string) => {
+    if (!workerService) return { success: false, error: 'WorkerService chưa sẵn sàng' }
+    return await workerService.openAccountBrowser(id)
+  })
+
+  const parseFacebookViaOrCookieAccounts = (
+    rawInput: string,
+    idPrefix: string,
+  ): { success: boolean; added: number; accounts: any[]; error?: string } => {
+    const raw = (rawInput || '').trim()
+    if (!raw) return { success: false, added: 0, accounts: [], error: 'Vui lòng dán chuỗi Via hoặc Cookie vào ô nhập!' }
+
+    const addedAccounts: any[] = []
+    if (raw.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(raw)
+        if (!Array.isArray(parsed)) return { success: false, added: 0, accounts: [], error: 'JSON cookie không hợp lệ' }
+        const cUser = parsed.find((c: any) => c?.name === 'c_user')?.value
+        if (!cUser) return { success: false, added: 0, accounts: [], error: 'Cookie thiếu trường c_user của Facebook!' }
+        const accountId = `${idPrefix}${Date.now()}`
+        const fingerprint = createDeterministicFingerprint(accountId)
+        const acc = {
+          id: accountId,
+          platform: 'FACEBOOK',
+          username: `FB_${cUser}`,
+          cookieData: JSON.stringify(parsed),
+          status: 'ACTIVE',
+          isManual: true,
+          userAgent: fingerprint.userAgent,
+          fingerprint,
+        }
+        return { success: true, added: 1, accounts: [acc] }
+      } catch (err: any) {
+        return { success: false, added: 0, accounts: [], error: `Lỗi đọc JSON cookie: ${err?.message || err}` }
+      }
+    }
+
+    const rawLines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    const cUserCount = (raw.match(/\bc_user=\d+/g) || []).length
+    const lines = cUserCount <= 1 && rawLines.length > 1 ? [rawLines.join('')] : rawLines
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      const parts = line.includes('|') ? line.split('|') : [line]
+
+      const cookiePart =
+        parts.find((p) => p.includes('c_user=') && (p.includes('xs=') || p.includes(';'))) ||
+        parts.find((p) => p.includes('c_user=')) ||
+        ''
+      if (!cookiePart) continue
+
+      const cUserMatch = cookiePart.match(/c_user=(\d+)/)
+      const uid = cUserMatch?.[1] || (parts[0]?.match(/^\d{6,}$/) ? parts[0].trim() : '')
+      if (!uid) continue
+
+      const tokenPart = parts.find((p) => /^EAAA[A-Za-z0-9]+/.test(p.trim()))?.trim()
+      const uaPart = parts.find((p) => p.includes('Mozilla/5.0'))?.trim()
+
+      const accountId = `${idPrefix}${Date.now()}_${i}`
+      const fingerprint = createDeterministicFingerprint(accountId, uaPart)
+      addedAccounts.push({
+        id: accountId,
+        platform: 'FACEBOOK',
+        username: `FB_${uid}`,
+        cookieData: cookiePart.trim(),
+        ...(tokenPart ? { tokenData: tokenPart } : {}),
+        status: 'ACTIVE',
+        isManual: true,
+        userAgent: fingerprint.userAgent,
+        fingerprint,
+      })
+    }
+
+    if (addedAccounts.length === 0) {
+      return {
+        success: false,
+        added: 0,
+        accounts: [],
+        error: 'Không tìm thấy cookie Facebook hợp lệ (cần có c_user=... và xs=... trong chuỗi)!',
+      }
+    }
+    return { success: true, added: addedAccounts.length, accounts: addedAccounts }
+  }
+
+  ipcMain.handle('account:importVia', async (_e, rawInput: string) => {
+    const res = parseFacebookViaOrCookieAccounts(rawInput, 'via_')
+    if (res.success && res.accounts.length > 0) {
+      storeService.addAccounts(res.accounts)
+      workerService?.reportCapacityUpdate()
+    }
+    return res
+  })
+
+  ipcMain.handle('ai:importAccount', async (_e, rawInput: string) => {
+    const res = parseFacebookViaOrCookieAccounts(rawInput, 'ai_')
+    if (res.success && res.accounts.length > 0) {
+      res.accounts.forEach((acc) => storeService.addAiAccount(acc))
+    }
+    return res
+  })
+
+  ipcMain.handle('ai:loginAccount', async () => {
+    return new Promise((resolve) => {
+      const accountId = 'ai_' + Date.now()
+      const fingerprint = createDeterministicFingerprint(accountId)
+      const userAgent = fingerprint.userAgent || getRandomUserAgent(accountId)
+
+      const loginWin = new BrowserWindow({
+        width: 480,
+        height: 720,
+        title: 'Đăng nhập Facebook Chính (Trợ Lý AI)',
+        autoHideMenuBar: true,
+        webPreferences: {
+          partition: `ai_login_${Date.now()}`,
+          nodeIntegration: false,
+          contextIsolation: true,
+        },
+      })
+
+      loginWin.webContents.userAgent = userAgent
+      loginWin.loadURL('https://www.facebook.com/login')
+
+      loginWin.webContents.on('dom-ready', () => {
+        loginWin.webContents.executeJavaScript(`
+          document.addEventListener('input', (e) => {
+            if (e.target && (e.target.name === 'email' || e.target.id === 'email' || e.target.id === 'm_login_email')) {
+              window.localStorage.setItem('followfree_captured_email', e.target.value);
+            }
+          });
+        `).catch(() => {})
+      })
+
+      let isResolved = false
+      const checkInterval = setInterval(async () => {
+        if (loginWin.isDestroyed()) {
+          clearInterval(checkInterval)
+          return
+        }
+        try {
+          const cookies = await loginWin.webContents.session.cookies.get({})
+          const hasUser = cookies.some((c) => c.name === 'c_user')
+          if (hasUser && !isResolved) {
+            isResolved = true
+            clearInterval(checkInterval)
+            const userId = cookies.find((c) => c.name === 'c_user')?.value
+            const capturedEmail = await loginWin.webContents
+              .executeJavaScript(`window.localStorage.getItem('followfree_captured_email')`)
+              .catch(() => null)
+            const username = capturedEmail || (userId ? `FB_${userId}` : 'Nick Chính AI')
+
+            const newAcc = {
+              id: accountId,
+              platform: 'FACEBOOK',
+              username,
+              cookieData: JSON.stringify(cookies),
+              status: 'ACTIVE',
+              isManual: true,
+              userAgent,
+              fingerprint,
+            }
+            storeService.addAiAccount(newAcc)
+            loginWin.close()
+            resolve({ success: true, account: newAcc })
+          }
+        } catch (err) {
+          console.error('[ai:loginAccount] cookie polling error:', err)
+        }
+      }, 1000)
+
+      loginWin.on('closed', () => {
+        clearInterval(checkInterval)
+        if (!isResolved) {
+          resolve({ success: false, error: 'Đã đóng cửa sổ trước khi hoàn tất đăng nhập' })
+        }
+      })
+    })
   })
 
   // Window controls

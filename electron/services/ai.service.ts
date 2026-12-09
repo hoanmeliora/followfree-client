@@ -1,13 +1,18 @@
 import axios from 'axios'
 
 export interface AiConfig {
+  provider?: 'gemini' | 'openai' | 'custom'
+  apiKey?: string
+  modelName?: string
+  customBaseUrl?: string
   jobList?: string[]
   jobsText?: string
   systemPrompt?: string
+  outreachIntroOnly?: boolean
+  outreachGreetingTemplate?: string
+  outreachMaleGreetings?: string[]
+  outreachFemaleGreetings?: string[]
 }
-
-const VNVM_POOL_URL = 'https://vnvm-api-pool.hoanglazio17.workers.dev'
-const VNVM_CLIENT_TOKEN = 'VNVM_PREMIUM_a2b09889f1eb48ec'
 
 export const DEFAULT_AI_SYSTEM_PROMPT = `Bạn là trợ lý tư vấn tuyển dụng việc làm chuyên nghiệp, thân thiện và nhiệt tình trên mạng xã hội Facebook.
 Nhiệm vụ của bạn là:
@@ -22,19 +27,269 @@ Nhiệm vụ của bạn là:
 export class AiService {
   constructor() {}
 
+  /** Cache: "apiKey|requestedModel" -> model that actually worked (auto-fallback result). */
+  private readonly resolvedGeminiModels = new Map<string, string>()
+
+  private static readonly NON_CHAT_MODEL_PATTERN =
+    /(live|tts|embedding|transcribe|translate|computer-use|image|imagen|veo|lyria|robotics|aqa|native-audio|audio|vision-only|learnlm|gemma-.*-it-qat)/i
+
+  private static isChatCapableModelId(id: string): boolean {
+    return !AiService.NON_CHAT_MODEL_PATTERN.test(id)
+  }
+
+  private static rankGeminiModel(id: string): number {
+    if (/3\.5-flash-lite/.test(id)) return 0
+    if (/3\.5-flash/.test(id)) return 1
+    if (/flash-lite/.test(id)) return 2
+    if (/flash/.test(id)) return 3
+    if (/pro/.test(id)) return 4
+    return 5
+  }
+
+  private static isModelUnavailableError(status: number | undefined, message: string): boolean {
+    if (status === 404) return true
+    return /no longer available|not found|is not supported|not supported for generateContent|deprecated|does not exist|unavailable to new users/i.test(message)
+  }
+
+  private async fetchGeminiChatModels(apiKey: string): Promise<string[]> {
+    const res = await axios.get(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+      { timeout: 15000 }
+    )
+    const raw: any[] = Array.isArray(res.data?.models) ? res.data.models : []
+    return raw
+      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => String(m.name || '').replace(/^models\//, ''))
+      .filter((id) => id.length > 0 && AiService.isChatCapableModelId(id))
+      .sort((a, b) => AiService.rankGeminiModel(a) - AiService.rankGeminiModel(b))
+  }
+
+  private async callGeminiOnce(
+    apiKey: string,
+    model: string,
+    systemInstruction: string,
+    userPrompt: string,
+    maxTokens: number
+  ): Promise<{ ok: boolean; text?: string; status?: number; error?: string }> {
+    const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
+    // Thinking models consume output budget on reasoning, so keep a generous ceiling.
+    const outputBudget = Math.max(maxTokens * 4, 1024)
+
+    let lastError = 'Lỗi kết nối Gemini API'
+    let lastStatus: number | undefined
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await axios.post(
+          endpoint,
+          {
+            systemInstruction: { parts: [{ text: systemInstruction }] },
+            contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+            generationConfig: { temperature: 0.7, maxOutputTokens: outputBudget },
+          },
+          { timeout: 30000 }
+        )
+        const parts: any[] = res.data?.candidates?.[0]?.content?.parts ?? []
+        const text = parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('').trim()
+        if (text) return { ok: true, text }
+        const blockReason = res.data?.promptFeedback?.blockReason
+        const finishReason = res.data?.candidates?.[0]?.finishReason
+        return { ok: false, status: 200, error: `Gemini không trả về nội dung (${blockReason || finishReason || 'EMPTY'}).` }
+      } catch (err: any) {
+        lastStatus = err.response?.status
+        lastError = err.response?.data?.error?.message || err.message || lastError
+        const retryable = lastStatus === 429 || lastStatus === 500 || lastStatus === 503 || !err.response
+        if (!retryable || attempt === 2) break
+        await sleepMs(1500 * (attempt + 1))
+      }
+    }
+    return { ok: false, status: lastStatus, error: lastError }
+  }
+
+  private async callGeminiWithFallback(
+    apiKey: string,
+    requestedModel: string,
+    systemInstruction: string,
+    userPrompt: string,
+    maxTokens: number
+  ): Promise<{ success: boolean; text?: string; usedModel?: string; error?: string }> {
+    const cacheKey = `${apiKey}|${requestedModel}`
+    const primary = this.resolvedGeminiModels.get(cacheKey) || requestedModel
+
+    const first = await this.callGeminiOnce(apiKey, primary, systemInstruction, userPrompt, maxTokens)
+    if (first.ok && first.text) return { success: true, text: first.text, usedModel: primary }
+
+    if (!AiService.isModelUnavailableError(first.status, first.error || '')) {
+      return { success: false, error: `Model ${primary}: ${first.error}` }
+    }
+
+    // Model was retired / not available for this key -> auto pick the next working chat model.
+    this.resolvedGeminiModels.delete(cacheKey)
+    let candidates: string[] = []
+    try {
+      candidates = (await this.fetchGeminiChatModels(apiKey)).filter((id) => id !== primary).slice(0, 4)
+    } catch (listErr: any) {
+      return { success: false, error: `Model ${primary} không khả dụng và không lấy được danh sách model thay thế: ${listErr?.message || listErr}` }
+    }
+
+    for (const candidate of candidates) {
+      const attempt = await this.callGeminiOnce(apiKey, candidate, systemInstruction, userPrompt, maxTokens)
+      if (attempt.ok && attempt.text) {
+        this.resolvedGeminiModels.set(cacheKey, candidate)
+        console.warn(`[AI] Model "${primary}" không khả dụng, tự chuyển sang "${candidate}"`)
+        return { success: true, text: attempt.text, usedModel: candidate }
+      }
+    }
+    return { success: false, error: `Model ${primary} không khả dụng và các model thay thế đều lỗi. Hãy bấm "Lấy danh sách Model" để chọn model khác.` }
+  }
+
+  /** Sends a tiny real request using the selected model so the user can verify the full setup. */
+  async testConnection(config: AiConfig): Promise<{ success: boolean; usedModel?: string; reply?: string; error?: string }> {
+    const res = await this.callLlm(config, 'Bạn là trợ lý. Chỉ trả lời đúng một từ.', 'Trả lời: OK', 20)
+    if (!res.success) return { success: false, error: res.error }
+    return { success: true, usedModel: res.usedModel, reply: res.text }
+  }
+
+  async listModels(config: AiConfig): Promise<{ success: boolean; models: Array<{ id: string; label: string }>; error?: string }> {
+    const provider = config.provider || 'gemini'
+    const apiKey = (config.apiKey || '').trim()
+
+    if (provider === 'gemini') {
+      if (!apiKey) return { success: false, models: [], error: 'Vui lòng nhập Gemini API Key trước.' }
+      try {
+        const res = await axios.get(
+          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+          { timeout: 15000 }
+        )
+        const raw: any[] = Array.isArray(res.data?.models) ? res.data.models : []
+        const models = raw
+          .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+          .map((m) => {
+            const id = String(m.name || '').replace(/^models\//, '')
+            const label = m.displayName ? `${m.displayName} (${id})` : id
+            return { id, label }
+          })
+          .filter((m) => m.id.length > 0 && AiService.isChatCapableModelId(m.id))
+          .sort((a, b) => AiService.rankGeminiModel(a.id) - AiService.rankGeminiModel(b.id))
+        return { success: true, models }
+      } catch (err: any) {
+        const msg = err.response?.data?.error?.message || err.message || 'Không lấy được danh sách model Gemini'
+        return { success: false, models: [], error: msg }
+      }
+    }
+
+    const baseUrl =
+      provider === 'openai'
+        ? 'https://api.openai.com/v1'
+        : (config.customBaseUrl || '').trim().replace(/\/+$/, '')
+
+    if (!baseUrl) return { success: false, models: [], error: 'Vui lòng nhập URL Server AI tự host trước.' }
+    if (provider === 'openai' && !apiKey) return { success: false, models: [], error: 'Vui lòng nhập OpenAI API Key trước.' }
+
+    try {
+      const headers: Record<string, string> = {}
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+      const res = await axios.get(`${baseUrl}/models`, { headers, timeout: 15000 })
+      const raw: any[] = Array.isArray(res.data?.data) ? res.data.data : []
+      let models = raw
+        .map((m) => ({ id: String(m.id || ''), label: String(m.id || '') }))
+        .filter((m) => m.id.length > 0)
+      if (provider === 'openai') {
+        models = models.filter((m) => /^(gpt-|o1|o3|o4|chatgpt-)/i.test(m.id))
+      }
+      models.sort((a, b) => a.id.localeCompare(b.id))
+      return { success: true, models }
+    } catch (err: any) {
+      const msg = err.response?.data?.error?.message || err.message || 'Không lấy được danh sách model'
+      return { success: false, models: [], error: msg }
+    }
+  }
+
+  private buildJobDatabaseText(config: AiConfig): string {
+    if (config.jobList && config.jobList.length > 0) {
+      const validJobs = config.jobList.map(j => j.trim()).filter(j => j.length > 0)
+      return validJobs.map((j, i) => `[Công việc ${i + 1}]:\n${j}`).join('\n\n')
+    }
+    if (config.jobsText && config.jobsText.trim()) {
+      return config.jobsText.trim()
+    }
+    return ''
+  }
+
+  private async callLlm(
+    config: AiConfig,
+    systemInstruction: string,
+    userPrompt: string,
+    maxTokens = 250
+  ): Promise<{ success: boolean; text?: string; usedModel?: string; error?: string }> {
+    const provider = config.provider || 'gemini'
+    const apiKey = (config.apiKey || '').trim()
+    const model = (config.modelName || '').trim()
+
+    if (provider === 'gemini') {
+      if (!apiKey) {
+        return { success: false, error: 'Chưa nhập Gemini API Key trong tab "Tài khoản & Tự động"!' }
+      }
+      const geminiModel = model || 'gemini-3.5-flash-lite'
+      const result = await this.callGeminiWithFallback(apiKey, geminiModel, systemInstruction, userPrompt, maxTokens)
+      if (result.success && result.text) {
+        return {
+          success: true,
+          text: result.text.replace(/^["'\s]+|["'\s]+$/g, '').trim(),
+          usedModel: result.usedModel,
+        }
+      }
+      return { success: false, error: result.error }
+    }
+
+    // OpenAI or Custom Self-Hosted (Ollama / vLLM / LM Studio / OpenAI-compatible server)
+    const baseUrl =
+      provider === 'openai'
+        ? 'https://api.openai.com/v1'
+        : (config.customBaseUrl || '').trim().replace(/\/+$/, '')
+
+    if (!baseUrl) {
+      return { success: false, error: 'Chưa nhập URL Server AI tự host (vd: http://127.0.0.1:11434/v1)!' }
+    }
+    if (provider === 'openai' && !apiKey) {
+      return { success: false, error: 'Chưa nhập OpenAI API Key!' }
+    }
+
+    const chatModel = model || (provider === 'openai' ? 'gpt-4o-mini' : 'qwen2.5:7b')
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+
+      const res = await axios.post(
+        `${baseUrl}/chat/completions`,
+        {
+          model: chatModel,
+          messages: [
+            { role: 'system', content: systemInstruction },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.7,
+          max_tokens: maxTokens,
+        },
+        { headers, timeout: 45000 }
+      )
+      const answer = res.data?.choices?.[0]?.message?.content
+      if (answer && typeof answer === 'string') {
+        return { success: true, text: answer.replace(/^["'\s]+|["'\s]+$/g, '').trim() }
+      }
+      return { success: false, error: 'Server AI không trả về nội dung.' }
+    } catch (err: any) {
+      const msg = err.response?.data?.error?.message || err.response?.data?.detail || err.message || 'Lỗi kết nối Server AI'
+      return { success: false, error: `Lỗi AI (${provider}): ${msg}` }
+    }
+  }
+
   async generateLeadComment(
     postContent: string,
     authorName: string,
     config: AiConfig
   ): Promise<{ success: boolean; comment?: string; error?: string }> {
-    let jobDatabaseText = ''
-    if (config.jobList && config.jobList.length > 0) {
-      const validJobs = config.jobList.map(j => j.trim()).filter(j => j.length > 0)
-      jobDatabaseText = validJobs.map((j, i) => `[Công việc ${i + 1}]:\n${j}`).join('\n\n')
-    } else if (config.jobsText && config.jobsText.trim()) {
-      jobDatabaseText = config.jobsText.trim()
-    }
-
+    const jobDatabaseText = this.buildJobDatabaseText(config)
     if (!jobDatabaseText) {
       return { success: false, error: 'Chưa có thông tin công việc nào được nạp vào AI. Hãy thêm ít nhất 1 ô công việc.' }
     }
@@ -54,81 +309,225 @@ Hãy chọn 1 công việc phù hợp nhất và tạo 1 câu bình luận ngắ
       ? config.systemPrompt.trim()
       : DEFAULT_AI_SYSTEM_PROMPT
 
-    // Ưu tiên 1: Gọi thẳng qua Gateway /v1/chat/completions của Pool
-    try {
-      const gatewayRes = await axios.post(
-        `${VNVM_POOL_URL}/v1/chat/completions`,
-        {
-          messages: [
-            { role: 'system', content: systemInstruction },
-            { role: 'user', content: userPrompt },
-          ],
-          temperature: 0.7,
-          max_tokens: 200,
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${VNVM_CLIENT_TOKEN}`,
-            'Content-Type': 'application/json',
-          },
-          timeout: 25000,
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 200)
+    return { success: res.success, comment: res.text, error: res.error }
+  }
+
+  private cleanAuthorName(name: string): string {
+    return (name || '')
+      .replace(/^[💬📌]\s*/gu, '')
+      .replace(/\s*\(\d+\s*cmt xin việc\)/i, '')
+      .trim() || 'bạn'
+  }
+
+  private pickGreetingByPronoun(
+    pronoun: 'anh' | 'chị' | 'anh/chị',
+    cleanName: string,
+    config: AiConfig
+  ): string {
+    const fallbackTemplate =
+      config.outreachGreetingTemplate?.trim() || 'Em chào {xung_ho} ạ, {xung_ho} đang tìm việc làm có phải không ạ?'
+    const pool =
+      pronoun === 'anh'
+        ? (config.outreachMaleGreetings || []).map((s) => s.trim()).filter(Boolean)
+        : pronoun === 'chị'
+          ? (config.outreachFemaleGreetings || []).map((s) => s.trim()).filter(Boolean)
+          : []
+
+    const chosen = pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : fallbackTemplate
+    return chosen.replace(/\{xung_ho\}/g, pronoun).replace(/\{ten\}/g, cleanName)
+  }
+
+  /**
+   * Verifies whether a scraped post/comment author is a genuine job seeker
+   * and crafts a personalized outreach message based on the job database.
+   */
+  async verifyAndCraftOutreach(
+    postContent: string,
+    authorName: string,
+    config: AiConfig
+  ): Promise<{ success: boolean; isJobSeeker: boolean; message?: string; reason?: string; pronoun?: 'anh' | 'chị' | 'anh/chị'; error?: string }> {
+    const cleanName = this.cleanAuthorName(authorName)
+    const jobDatabaseText = this.buildJobDatabaseText(config)
+    const introOnly = Boolean(config.outreachIntroOnly) || !jobDatabaseText
+
+    if (introOnly) {
+      const systemInstruction = `Bạn là trợ lý tuyển dụng nhân sự thông minh.
+Nhiệm vụ của bạn gồm 2 bước:
+1. Kiểm tra xem tác giả "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG CÓ NHU CẦU TÌM VIỆC LÀM thật sự hay không (loại trừ HR tuyển dụng, cò việc làm, shop bán hàng, quảng cáo, tin rác).
+2. Xác định cách xưng hô phù hợp nhất cho "${cleanName}" dựa vào tên và nội dung bài đăng: trả về "anh" (nếu là nam), "chị" (nếu là nữ), hoặc "anh/chị" (nếu không rõ giới tính).
+
+CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown \`\`\`json):
+{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn"}`
+
+      const userPrompt = `ỨNG VIÊN CẦN THẨM ĐỊNH:
+- Tên: ${cleanName}
+- Nội dung bài viết/bình luận: "${postContent}"`
+
+      const res = await this.callLlm(config, systemInstruction, userPrompt, 200)
+      if (!res.success || !res.text) {
+        return { success: false, isJobSeeker: false, error: res.error }
+      }
+
+      try {
+        const jsonMatch = res.text.match(/\{[\s\S]*\}/)
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0])
+          const isJobSeeker = Boolean(parsed.isJobSeeker)
+          const rawPronoun = typeof parsed.pronoun === 'string' ? parsed.pronoun.trim().toLowerCase() : 'anh/chị'
+          const pronoun: 'anh' | 'chị' | 'anh/chị' =
+            rawPronoun === 'anh' || rawPronoun === 'chị' ? rawPronoun : 'anh/chị'
+          const message = isJobSeeker ? this.pickGreetingByPronoun(pronoun, cleanName, config) : undefined
+          return {
+            success: true,
+            isJobSeeker,
+            reason: parsed.reason,
+            pronoun,
+            message,
+          }
         }
-      )
+      } catch {}
 
-      const answer = gatewayRes.data?.choices?.[0]?.message?.content
-      if (answer && typeof answer === 'string') {
-        const clean = answer.replace(/^["'\s]+|["'\s]+$/g, '').trim()
-        return { success: true, comment: clean }
+      return {
+        success: true,
+        isJobSeeker: true,
+        pronoun: 'anh/chị',
+        message: this.pickGreetingByPronoun('anh/chị', cleanName, config),
       }
-    } catch (gatewayErr: any) {
-      console.warn('[VNVM Pool] Gateway /v1/chat/completions warning:', gatewayErr.message)
     }
 
-    // Phương án dự phòng (Fallback): Lấy trực tiếp Active Key từ Pool (/v1/key) để gọi Gemini trực tiếp
+    const systemInstruction = `Bạn là trợ lý tuyển dụng nhân sự thông minh.
+Nhiệm vụ của bạn gồm 2 bước:
+1. Kiểm tra xem tác giả "${authorName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM thật sự hay không (loại trừ HR tuyển dụng, cò việc làm, shop bán hàng, tin rác).
+2. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc phù hợp nhất trong danh sách và viết 1 tin nhắn mở lời tự nhiên, ngắn gọn (25-45 từ), xưng hô thân thiện theo tên "${authorName}", giới thiệu việc phù hợp và hỏi xem họ có muốn đi làm ngay không.
+
+CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown \`\`\`json):
+{"isJobSeeker": true/false, "reason": "lý do ngắn", "message": "nội dung tin nhắn nếu isJobSeeker=true, rỗng nếu false"}`
+
+    const userPrompt = `DANH SÁCH CÔNG VIỆC HIỆN CÓ:
+${jobDatabaseText}
+
+ỨNG VIÊN CẦN THẨM ĐỊNH:
+- Tên: ${authorName}
+- Nội dung: "${postContent}"`
+
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 300)
+    if (!res.success || !res.text) {
+      return { success: false, isJobSeeker: false, error: res.error }
+    }
+
     try {
-      const keyRes = await axios.get(`${VNVM_POOL_URL}/v1/key`, {
-        headers: {
-          Authorization: `Bearer ${VNVM_CLIENT_TOKEN}`,
-        },
-        timeout: 10000,
-      })
-
-      const apiKey = keyRes.data?.key
-      if (!apiKey) {
-        return { success: false, error: 'Không lấy được API key từ VNVM Pool Gateway' }
+      const jsonMatch = res.text.match(/\{[\s\S]*\}/)
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0])
+        return {
+          success: true,
+          isJobSeeker: Boolean(parsed.isJobSeeker),
+          reason: parsed.reason,
+          message: typeof parsed.message === 'string' ? parsed.message.trim() : undefined,
+        }
       }
+    } catch {}
 
-      // Gọi Google AI Studio với Key được dispense từ Pool
-      const geminiEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey.trim()}`
-      const geminiRes = await axios.post(
-        geminiEndpoint,
-        {
-          systemInstruction: {
-            parts: [{ text: systemInstruction }],
-          },
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: userPrompt }],
-            },
-          ],
-          generationConfig: {
-            temperature: 0.7,
-            maxOutputTokens: 200,
-          },
-        },
-        { timeout: 20000 }
-      )
+    return { success: true, isJobSeeker: true, message: res.text }
+  }
 
-      const candidate = geminiRes.data?.candidates?.[0]?.content?.parts?.[0]?.text
-      if (candidate) {
-        const clean = candidate.replace(/^["'\s]+|["'\s]+$/g, '').trim()
-        return { success: true, comment: clean }
-      }
-      return { success: false, error: 'AI không trả về nội dung' }
-    } catch (fallbackErr: any) {
-      const errMsg = fallbackErr.response?.data?.detail || fallbackErr.response?.data?.error?.message || fallbackErr.message || 'Lỗi kết nối VNVM Pool'
-      return { success: false, error: `Lỗi VNVM Pool: ${errMsg}` }
+  /**
+   * Generates a natural HR reply to an incoming Messenger conversation based on recent messages,
+   * job list, and learned FAQ items. If the question cannot be answered confidently from known data,
+   * sets canAnswer=false so the owner can take over.
+   */
+  async generateMessengerReply(
+    candidateName: string,
+    recentMessages: Array<{ sender: 'them' | 'me'; text: string }>,
+    config: AiConfig,
+    faqItems: Array<{ question: string; answer: string }> = []
+  ): Promise<{ success: boolean; canAnswer: boolean; reply?: string; reason?: string; error?: string }> {
+    const jobDatabaseText = this.buildJobDatabaseText(config)
+    if (!jobDatabaseText && faqItems.length === 0) {
+      return { success: false, canAnswer: false, error: 'Chưa nạp danh sách công việc vào Trợ Lý AI.' }
     }
+
+    const faqText = faqItems.length > 0
+      ? faqItems.slice(0, 60).map((f, i) => `${i + 1}. Hỏi: ${f.question}\n   Đáp: ${f.answer}`).join('\n')
+      : '(Chưa có FAQ bổ sung)'
+
+    const transcript = recentMessages
+      .map((m) => `${m.sender === 'me' ? 'HR (Mình)' : candidateName}: ${m.text}`)
+      .join('\n')
+
+    const systemInstruction = `Bạn là nhân viên tư vấn tuyển dụng (HR) đang chat trực tiếp trên Messenger với ứng viên "${candidateName}".
+Nguyên tắc trả lời:
+1. Chỉ dựa vào DANH SÁCH CÔNG VIỆC và KHO KIẾN THỨC FAQ được cung cấp. TUYỆT ĐỐI KHÔNG tự bịa mức lương, tiền thưởng, lịch phỏng vấn, tuyến xe hay chế độ không có trong dữ liệu.
+2. Nếu ứng viên hỏi những câu khó, ngoài dữ liệu (vd: tuyến xe đưa đón cụ thể chưa ghi, xin ứng lương, chế độ riêng, khiếu nại, đàm phán ngoại lệ) -> đặt "canAnswer": false và nêu rõ "reason" để chuyển cho Chủ xử lý.
+3. Nếu đủ thông tin trả lời chắc chắn -> đặt "canAnswer": true, viết câu trả lời tự nhiên như người Việt nhắn tin thật (1-3 câu, dưới 55 từ). Nếu ứng viên quan tâm và chưa để lại SĐT thì khéo léo xin SĐT/Zalo để hẹn lịch.
+4. CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown \`\`\`json):
+{"canAnswer": true/false, "reply": "nội dung tin nhắn nếu canAnswer=true, rỗng nếu false", "reason": "lý do ngắn nếu canAnswer=false"}`
+
+    const userPrompt = `DANH SÁCH CÔNG VIỆC ĐANG TUYỂN:
+${jobDatabaseText || '(Trống)'}
+
+KHO KIẾN THỨC ĐÃ HỌC TỪ CHỦ (FAQ):
+${faqText}
+
+LỊCH SỬ CHAT GẦN NHẤT:
+${transcript}
+
+Hãy phân tích và trả về JSON:`
+
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 320)
+    if (!res.success || !res.text) {
+      return { success: false, canAnswer: false, error: res.error }
+    }
+
+    try {
+      const jsonMatch = res.text.match(/\{[\s\S]*\}/)
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0])
+        const canAnswer = Boolean(parsed.canAnswer)
+        const reply = typeof parsed.reply === 'string' ? parsed.reply.trim() : undefined
+        const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : undefined
+        return {
+          success: true,
+          canAnswer: canAnswer && Boolean(reply),
+          reply,
+          reason,
+        }
+      }
+    } catch {}
+
+    return { success: true, canAnswer: true, reply: res.text }
+  }
+
+  /**
+   * Crafts a single warm, personalized follow-up message (20-45 words) for Zalo Web or Messenger.
+   */
+  async craftCareMessage(
+    candidate: { name: string; stage: string; targetDate?: string; followUpCount: number; notes?: string },
+    config: AiConfig
+  ): Promise<{ success: boolean; message?: string; error?: string }> {
+    const jobDatabaseText = this.buildJobDatabaseText(config)
+    const stageDesc =
+      candidate.stage === 'scheduled_interview'
+        ? `Ứng viên đã hẹn lịch phỏng vấn${candidate.targetDate ? ` ngày ${candidate.targetDate}` : ''}. Hãy nhắc lịch nhẹ nhàng, hỏi thăm chuẩn bị ổn chưa hoặc giữ ấm nếu ngày hẹn còn xa.`
+        : candidate.stage === 'working'
+          ? `Ứng viên đã đi làm${candidate.targetDate ? ` từ ${candidate.targetDate}` : ''}. Hãy hỏi thăm xem đi làm sao rồi, có gặp khó khăn gì về công việc, quản lý, ca làm hay đi lại không để mình hỗ trợ.`
+          : `Ứng viên tiềm năng đang cân nhắc tìm việc. Hãy hỏi thăm khéo léo xem dạo này tìm được việc chưa và gợi ý nhẹ cơ hội việc làm phù hợp nếu cần.`
+
+    const systemInstruction = `Bạn là người quản lý tuyển dụng thân thiện đang nhắn tin hỏi thăm ứng viên "${candidate.name}".
+Nguyên tắc:
+1. Chỉ viết DUY NHẤT 1 tin nhắn ngắn gọn (20-45 từ), tự nhiên như người Việt nhắn Zalo/Messenger.
+2. ${stageDesc}
+3. Đây là lần hỏi thăm thứ ${candidate.followUpCount + 1}, tránh lặp văn mẫu cứng nhắc.
+4. CHỈ trả về DUY NHẤT nội dung tin nhắn, không thêm dấu ngoặc kép hay giải thích.`
+
+    const userPrompt = `Thông tin ứng viên:
+- Tên: ${candidate.name}
+- Ghi chú: ${candidate.notes || '(Không có)'}
+- Danh sách việc hiện tại (tham khảo nếu cần gợi ý):
+${jobDatabaseText || '(Không có)'}`
+
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 180)
+    return { success: res.success, message: res.text?.replace(/^["']|["']$/g, '').trim(), error: res.error }
   }
 }

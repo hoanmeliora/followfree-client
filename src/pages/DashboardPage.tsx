@@ -47,7 +47,7 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
   const [showPasswordModal, setShowPasswordModal] = useState(false)
   const [passwordForm, setPasswordForm] = useState({ oldPassword: '', newPassword: '' })
   const [passwordError, setPasswordError] = useState('')
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'accounts' | 'campaigns' | 'deposits' | 'emails' | 'autoreg' | 'autopost' | 'threads' | 'tiktok' | 'scanner' | 'ai' | 'settings'>('dashboard')
+  const [activeTab, setActiveTab] = useState<'accounts' | 'campaigns' | 'deposits' | 'emails' | 'autoreg' | 'autopost' | 'threads' | 'tiktok' | 'scanner' | 'ai' | 'settings'>('ai')
   const [appSettings, setAppSettings] = useState({
     runHeadless: false,
     autoJoinKeywords: '',
@@ -286,12 +286,6 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
           {/* Navigation */}
           <nav className="sidebar-nav">
             <button
-              className={`nav-item ${activeTab === 'dashboard' ? 'active' : ''}`}
-              onClick={() => setActiveTab('dashboard')}
-            >
-              <span className="nav-icon">📊</span> Dashboard
-            </button>
-            <button
               className={`nav-item ${activeTab === 'accounts' ? 'active' : ''}`}
               onClick={() => setActiveTab('accounts')}
             >
@@ -323,14 +317,14 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
               onClick={() => setActiveTab('scanner')}
               style={{ background: activeTab === 'scanner' ? '' : 'rgba(33, 150, 243, 0.1)', color: activeTab === 'scanner' ? '' : '#2196F3' }}
             >
-              <span className="nav-icon">🎯</span> Săn Khách
+              <span className="nav-icon">🎯</span> Săn UV Facebook
             </button>
             <button
               className={`nav-item ${activeTab === 'ai' ? 'active' : ''}`}
               onClick={() => setActiveTab('ai')}
               style={{ background: activeTab === 'ai' ? '' : 'rgba(147, 51, 234, 0.1)', color: activeTab === 'ai' ? '' : '#9333ea' }}
             >
-              <span className="nav-icon">🧠</span> Trợ Lý AI
+              <span className="nav-icon">🧠</span> Trợ Lý AI FB &amp; Zalo
             </button>
             <button
               className={`nav-item ${activeTab === 'autoreg' ? 'active' : ''}`}
@@ -356,127 +350,6 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
 
         {/* Main Content */}
         <main className="main-content">
-          {activeTab === 'dashboard' && (
-            <>
-              {/* Status Banner */}
-              <div className={`status-banner ${status.running ? 'running' : 'stopped'}`}>
-                <div className="status-dot" />
-                <span>{status.running
-                  ? status.connected ? 'Đang chạy - Đã kết nối server' : 'Đang chạy - Đang kết nối...'
-                  : 'Đã dừng'
-                }</span>
-                {status.currentTask && (
-                  <span className="current-task">
-                    Đang xử lý: {status.currentTask.slice(0, 8)}... {status.currentAccountName ? `(Bởi: ${status.currentAccountName})` : ''}
-                  </span>
-                )}
-              </div>
-
-              {/* Stats Grid */}
-              <div className="stats-grid">
-                <div className="stat-card" style={{ borderColor: 'var(--border-accent)', background: 'rgba(255, 215, 0, 0.03)' }}>
-                  <div className="stat-icon">💰</div>
-                  <div className="stat-value" style={{ color: 'var(--accent)' }}>
-                    {(session.user.points + status.totalPointsEarned).toLocaleString()}
-                    <span style={{ fontSize: '12px', marginLeft: '4px', color: 'var(--text-muted)' }}>Xu</span>
-                  </div>
-                  <div className="stat-label">Số Xu tích lũy</div>
-                </div>
-                <div className="stat-card">
-                  <div className="stat-icon">✅</div>
-                  <div className="stat-value">{status.tasksCompleted.toLocaleString()}</div>
-                  <div className="stat-label">Task hoàn thành</div>
-                </div>
-                <div className="stat-card">
-                  <div className="stat-icon">⭐</div>
-                  <div className="stat-value">{status.totalPointsEarned.toLocaleString()}</div>
-                  <div className="stat-label">Số Xu kiếm được</div>
-                </div>
-                <div className="stat-card">
-                  <div className="stat-icon">👤</div>
-                  <div className="stat-value">{status.accountCount.toLocaleString()}</div>
-                  <div className="stat-label">Tài khoản clone</div>
-                </div>
-                <div className="stat-card">
-                  <div className="stat-icon">📝</div>
-                  <div className="stat-value">{status.groupPostsTotal.toLocaleString()}</div>
-                  <div className="stat-label">Bài đã đăng (hôm nay: {status.groupPostsToday.toLocaleString()})</div>
-                </div>
-              </div>
-
-              {/* Control Button */}
-              <button
-                className={`control-btn ${status.running ? 'stop' : 'start'}`}
-                onClick={toggleWorker}
-              >
-                {status.running ? '⏹ Dừng Worker' : '▶ Bắt đầu cày'}
-              </button>
-
-              {/* Activity Log */}
-              <div className="log-section">
-                <h3 className="log-title">Nhật ký hoạt động</h3>
-                <div className="log-container">
-                  {logs.length === 0 ? (
-                    <p className="log-empty">Chưa có hoạt động nào. Nhấn "Bắt đầu cày" để bắt đầu!</p>
-                  ) : (
-                    logs.map((log, i) => (
-                      <div key={i} className={`log-entry ${log.type}`}>
-                        <span className="log-time">{log.time}</span>
-                        <span className="log-msg">{log.message}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-
-              {/* Live Console */}
-              <div className="live-console-section">
-                <div className="live-console-header" onClick={() => setShowConsole(v => !v)}>
-                  <span className="live-console-title">
-                    🖥️ Live Console
-                    {consoleLogs.length > 0 && (
-                      <span className="console-badge">{consoleLogs.length}</span>
-                    )}
-                  </span>
-                  <div className="console-controls" onClick={e => e.stopPropagation()}>
-                    {(['all', 'info', 'warning', 'error'] as const).map(f => (
-                      <button
-                        key={f}
-                        className={`console-filter-btn ${consoleFilter === f ? 'active' : ''} ${f}`}
-                        onClick={() => setConsoleFilter(f)}
-                      >
-                        {f === 'all' ? 'Tất cả' : f === 'info' ? 'Info' : f === 'warning' ? 'Warn' : 'Error'}
-                      </button>
-                    ))}
-                    <button className="console-clear-btn" onClick={() => setConsoleLogs([])}>Xoá</button>
-                  </div>
-                  <span className="console-toggle">{showConsole ? '▲' : '▼'}</span>
-                </div>
-                {showConsole && (
-                  <div className="live-console-body">
-                    {consoleLogs.length === 0 ? (
-                      <div className="console-empty">Chưa có log nào. Bắt đầu chạy campaign để xem log tại đây...</div>
-                    ) : (
-                      consoleLogs
-                        .filter(l => consoleFilter === 'all' || l.level === consoleFilter)
-                        .slice().reverse()
-                        .map((l, i) => (
-                          <div key={i} className={`console-line ${l.level}`}>
-                            <span className="console-time">{l.time}</span>
-                            <span className={`console-level-badge ${l.level}`}>
-                              {l.level === 'info' ? 'INFO' : l.level === 'warning' ? 'WARN' : 'ERR'}
-                            </span>
-                            <span className="console-msg">{l.message}</span>
-                          </div>
-                        ))
-                    )}
-                    <div ref={consoleEndRef} />
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-
           {activeTab === 'accounts' && (
             <AccountsTab accountCount={status.accountCount} />
           )}
@@ -744,6 +617,9 @@ const PLATFORM_COLORS: Record<string, string> = {
 function AccountsTab({ accountCount }: { accountCount: number }) {
   const [accounts, setAccounts] = useState<any[]>([])
   const [showAddForm, setShowAddForm] = useState(false)
+  const [showViaImportForm, setShowViaImportForm] = useState(false)
+  const [viaImportStr, setViaImportStr] = useState('')
+  const [importingVia, setImportingVia] = useState(false)
   const [showGmailCookieForm, setShowGmailCookieForm] = useState(false)
   const [gmailCookieStr, setGmailCookieStr] = useState('')
   const [filterPlatform, setFilterPlatform] = useState('ALL')
@@ -818,6 +694,25 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
     loadAccounts()
   }
 
+  const handleImportViaAccounts = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (importingVia) return
+    setImportingVia(true)
+    try {
+      const res = await window.electronAPI?.importViaAccounts?.(viaImportStr)
+      if (res?.success) {
+        setShowViaImportForm(false)
+        setViaImportStr('')
+        loadAccounts()
+        alert(`Đã nhập thành công ${res.added} tài khoản Via/Cookie!`)
+      } else {
+        alert(res?.error || 'Không nhập được tài khoản từ chuỗi này!')
+      }
+    } finally {
+      setImportingVia(false)
+    }
+  }
+
   const handleSaveProxy = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!proxyModalAcc || isSavingProxy) return
@@ -859,6 +754,13 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
             >
               🚀 Thêm Gmail (Auto API)
             </button>
+            <button
+              className="add-btn"
+              style={{ background: '#0284c7', display: 'flex', alignItems: 'center', gap: '5px' }}
+              onClick={() => setShowViaImportForm(!showViaImportForm)}
+            >
+              {showViaImportForm ? '✕ Đóng nhập Via' : '📥 Nhập Via / Cookie FB'}
+            </button>
             <button className="add-btn" onClick={() => setShowAddForm(!showAddForm)}>
               {showAddForm ? '✕ Hủy' : '+ Thêm tài khoản MXH'}
             </button>
@@ -866,6 +768,38 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
         </div>
         <p className="section-desc">Danh sách tài khoản bạn tự thêm vào hệ thống. Các tài khoản nhận từ server sẽ chạy ngầm và không hiển thị ở đây.</p>
       </div>
+
+      {showViaImportForm && (
+        <form className="add-account-form" onSubmit={handleImportViaAccounts} style={{ padding: '20px', marginBottom: '16px' }}>
+          <h3 style={{ marginBottom: '8px' }}>📥 Nhập nhanh Via / Cookie Facebook (1 hoặc nhiều nick)</h3>
+          <p style={{ color: '#94a3b8', marginBottom: '12px', fontSize: '12px' }}>
+            Dán nguyên chuỗi shop bán đưa (<code>UID|Pass|...|Cookie|Token|...</code>) hoặc chỉ chuỗi Cookie (<code>c_user=...;xs=...</code>). Mỗi nick 1 dòng.
+          </p>
+          <textarea
+            rows={4}
+            placeholder="Dán chuỗi 61597376962914|Shanto04||datr=...;c_user=...;xs=... vào đây..."
+            value={viaImportStr}
+            onChange={(e) => setViaImportStr(e.target.value)}
+            style={{ width: '100%', padding: '10px', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)', fontSize: '12px', fontFamily: 'monospace', marginBottom: '12px', boxSizing: 'border-box' }}
+          />
+          <div style={{ display: 'flex', gap: '10px' }}>
+            <button type="submit" className="add-btn" disabled={importingVia}>
+              {importingVia ? '⏳ Đang nhập...' : '✅ Thêm nick vào tab Tài khoản'}
+            </button>
+            <button
+              type="button"
+              className="add-btn"
+              style={{ background: '#475569' }}
+              onClick={() => {
+                setShowViaImportForm(false)
+                setViaImportStr('')
+              }}
+            >
+              Huỷ
+            </button>
+          </div>
+        </form>
+      )}
 
       {showAddForm && (
         <form className="add-account-form" onSubmit={handleAutoLogin} style={{ textAlign: 'center', padding: '30px' }}>
