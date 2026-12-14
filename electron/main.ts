@@ -1535,4 +1535,8 @@ app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow()
 })
 
+app.on('before-quit', () => {
+  void workerService?.cleanupOnShutdown()
+})
+
 // removed app.isQuitting declaration

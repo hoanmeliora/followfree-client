@@ -74,7 +74,7 @@ export class WorkerService {
   private taskQueue: TaskPayload[] = []
   private roundRobinIndex: Record<string, number> = {}
   private ipv6Available = false
-  private ipv6BindBlocked = false
+  private readonly ipv6FailedAccounts = new Set<string>()
   private localTimers: Record<string, NodeJS.Timeout> = {}
   private cancelledCampaignIds: Set<string> = new Set()
   private activeTaskContext: BrowserContext | null = null
@@ -505,11 +505,14 @@ export class WorkerService {
   private pickParallelAccount(): { account: any; slot: number } | null {
     const baseRoster = this.facebookRoster()
     if (baseRoster.length === 0) return null
-    // Ưu tiên nick ít bài đăng hôm nay nhất & nghỉ lâu nhất (tính cả thời điểm quét bài) để 10-30 nick xoay đều
+    // Ưu tiên nick ít bài hôm nay -> điểm sức khỏe cao -> nghỉ lâu nhất để 20-50 nick xoay vòng bền bỉ
     const roster = [...baseRoster].sort((a, b) => {
       const sA = this.store.getAccountDailyStats(a.id)
       const sB = this.store.getAccountDailyStats(b.id)
       if (sA.postsToday !== sB.postsToday) return sA.postsToday - sB.postsToday
+      const hA = this.store.getAccountHealth(a.id).score
+      const hB = this.store.getAccountHealth(b.id).score
+      if (hA !== hB) return hB - hA
       return (sA.lastActiveAt ?? 0) - (sB.lastActiveAt ?? 0)
     })
     const dailyLimit = this.store.getSettings().maxPostsPerAccountPerDay ?? 8
@@ -517,7 +520,8 @@ export class WorkerService {
     for (let index = 0; index < roster.length; index++) {
       const account = roster[index]
       if (this.runningGroupAccountIds.has(account.id) || this.activeProfileIds.has(account.id)) continue
-      if ((this.accountRestUntil.get(account.id) || 0) > now) continue
+      const restUntil = Math.max(this.accountRestUntil.get(account.id) || 0, this.store.getAccountRestUntil(account.id))
+      if (restUntil > now) continue
       if (dailyLimit > 0 && this.store.getAccountDailyStats(account.id).postsToday >= dailyLimit) continue
       if (!this.ipv6Available && !parseProxyConfig(account.proxy)) {
         if (!this.store.activeIpv4Accounts.has(account.id) && this.store.activeIpv4Accounts.size >= 5) continue
@@ -582,7 +586,7 @@ export class WorkerService {
         const dailyLimit = this.store.getSettings().maxPostsPerAccountPerDay ?? 8
         const anyoneCanPostLater = this.facebookRoster().some((account) => {
           if (this.runningGroupAccountIds.has(account.id) || this.activeProfileIds.has(account.id)) return true
-          if ((this.accountRestUntil.get(account.id) || 0) > Date.now()) return true
+          if ((this.accountRestUntil.get(account.id) || 0) > Date.now() || this.store.getAccountRestUntil(account.id) > Date.now()) return true
           const postsToday = this.store.getAccountDailyStats(account.id).postsToday
           return dailyLimit <= 0 || postsToday < dailyLimit
         })
@@ -606,7 +610,9 @@ export class WorkerService {
         this.runningGroupAccountIds.delete(picked.account.id)
         this.runningGroupNames = this.runningGroupNames.filter((name) => name !== picked.account.username)
         this.currentAccountName = this.runningGroupNames.join(', ') || undefined
-        this.accountRestUntil.set(picked.account.id, Date.now() + restMs)
+        const restUntil = Date.now() + restMs
+        this.accountRestUntil.set(picked.account.id, Math.max(restUntil, this.store.getAccountRestUntil(picked.account.id)))
+        this.store.setAccountRestUntil(picked.account.id, Math.max(restUntil, this.store.getAccountRestUntil(picked.account.id)))
         const mins = Math.floor(restMs / 60_000)
         const secs = Math.round((restMs % 60_000) / 1000)
         console.log(`[Worker] ⏳ ${picked.account.username} nghỉ ${mins} phút ${secs} giây. Slot này chờ hết giờ nghỉ rồi mới gọi nick kế tiếp.`)
@@ -646,6 +652,7 @@ export class WorkerService {
         console.warn(`[Worker] Dừng toàn bộ lượt Auto Post ${campaignId} sau khi phát hiện hạn chế.`)
         this.stopLocalCampaign(campaignId)
       } else if (result === true) {
+        this.store.recordAccountSuccess(account.id)
         const stats = this.store.getWorkerStats()
         this.store.updateWorkerStats({
           tasksCompleted: stats.tasksCompleted + 1,
@@ -655,9 +662,22 @@ export class WorkerService {
         this.reportTaskResult(turnTask.id, account.id, true)
         this.pushEvent('worker:task_completed', { taskId: turnTask.id, accountName: account.username })
       } else {
+        const health = this.store.recordAccountFailure(account.id)
+        if (health.consecutiveErrors >= 3) {
+          const penaltyUntil = Date.now() + 2 * 60 * 60 * 1000
+          this.accountRestUntil.set(account.id, penaltyUntil)
+          this.store.setAccountRestUntil(account.id, penaltyUntil)
+          console.warn(`[Worker] 🛡️ Nick ${account.username} lỗi ${health.consecutiveErrors} lần liên tiếp -> tự cho nghỉ 2 giờ để bảo vệ nick.`)
+        }
         this.reportTaskResult(turnTask.id, account.id, false, result === 'ALREADY_DONE' ? 'ALREADY_DONE' : undefined)
       }
     } catch (err: any) {
+      const health = this.store.recordAccountFailure(account.id)
+      if (health.consecutiveErrors >= 3) {
+        const penaltyUntil = Date.now() + 2 * 60 * 60 * 1000
+        this.accountRestUntil.set(account.id, penaltyUntil)
+        this.store.setAccountRestUntil(account.id, penaltyUntil)
+      }
       console.error('Task execution error:', err)
       if (account.status === 'CHECKPOINT' || /checkpoint|xác minh danh tính/i.test(String(err?.message || ''))) {
         const campaignId = this.groupCampaignId || seed.campaignId || seed.campaign?.id || 'local_autopost'
@@ -960,7 +980,7 @@ export class WorkerService {
     if (!account) return null
 
     let fallbackProxyUrl: string | undefined
-    if (!parseProxyConfig(account.proxy) && !this.ipv6BindBlocked) {
+    if (!parseProxyConfig(account.proxy) && !this.ipv6FailedAccounts.has(account.id)) {
       if (!this.ipv6Available) {
         const prefix = await this.ipv6Service.getBasePrefix().catch(() => null)
         if (prefix) {
@@ -973,8 +993,8 @@ export class WorkerService {
         if (fixedIp && (await this.ipv6Service.bindIpToSystem(fixedIp))) {
           fallbackProxyUrl = await this.localProxyService.ensureProxyForBindIp(fixedIp)
         } else {
-          this.ipv6BindBlocked = true
-          this.localProxyService.setBindIp(null)
+          this.ipv6FailedAccounts.add(account.id)
+          console.warn(`[Worker] ⚠️ Không gắn được IPv6 riêng cho ${account.username}, chỉ nick này dùng mạng trực tiếp (các nick khác giữ nguyên IPv6).`)
         }
       }
     }
@@ -1019,7 +1039,7 @@ export class WorkerService {
     const target = domainMap[platform] || domainMap.FACEBOOK
 
     let fallbackProxyUrl: string | undefined
-    if (!parseProxyConfig(account.proxy) && !this.ipv6BindBlocked) {
+    if (!parseProxyConfig(account.proxy) && !this.ipv6FailedAccounts.has(account.id)) {
       if (!this.ipv6Available) {
         const prefix = await this.ipv6Service.getBasePrefix().catch(() => null)
         if (prefix) {
@@ -1032,8 +1052,8 @@ export class WorkerService {
         if (fixedIp && (await this.ipv6Service.bindIpToSystem(fixedIp))) {
           fallbackProxyUrl = await this.localProxyService.ensureProxyForBindIp(fixedIp)
         } else {
-          this.ipv6BindBlocked = true
-          this.localProxyService.setBindIp(null)
+          this.ipv6FailedAccounts.add(account.id)
+          console.warn(`[Worker] ⚠️ Không gắn được IPv6 riêng cho ${account.username}, chỉ nick này dùng mạng trực tiếp (các nick khác giữ nguyên IPv6).`)
         }
       }
     }
@@ -1494,5 +1514,11 @@ export class WorkerService {
     const crypto = require('crypto')
     const raw = `${os.hostname()}-${os.platform()}-${os.arch()}`
     return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16)
+  }
+
+  async cleanupOnShutdown(): Promise<void> {
+    this.stop()
+    this.localProxyService.stop()
+    await this.ipv6Service.cleanupAllBoundIps().catch(() => {})
   }
 }

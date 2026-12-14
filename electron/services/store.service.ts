@@ -48,6 +48,12 @@ export interface AccountDailyStats {
   lastActiveAt?: number
 }
 
+export interface AccountHealthRecord {
+  score: number
+  consecutiveErrors: number
+  lastErrorAt?: number
+}
+
 export interface AppSettings {
   runHeadless: boolean
   autoJoinKeywords?: string
@@ -1507,5 +1513,54 @@ export class StoreService {
     if (list.length > 10000) list.splice(0, list.length - 10000)
     ;(this.store as any).set('contactedFacebookUsers', list)
     this.scheduleDriveBackup()
+  }
+
+  // --- Persistent account cooldown & health tracking (survives restarts for 50-account pools) ---
+  getAccountRestUntil(accountId: string): number {
+    const map = ((this.store as any).get('accountRestUntil') as Record<string, number>) ?? {}
+    return map[accountId] ?? 0
+  }
+
+  setAccountRestUntil(accountId: string, untilMs: number): void {
+    const now = Date.now()
+    const raw = ((this.store as any).get('accountRestUntil') as Record<string, number>) ?? {}
+    const cleaned: Record<string, number> = {}
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'number' && v > now) cleaned[k] = v
+    }
+    if (untilMs > now) {
+      cleaned[accountId] = untilMs
+    }
+    ;(this.store as any).set('accountRestUntil', cleaned)
+  }
+
+  getAccountHealth(accountId: string): AccountHealthRecord {
+    const map = ((this.store as any).get('accountHealth') as Record<string, AccountHealthRecord>) ?? {}
+    return map[accountId] ?? { score: 100, consecutiveErrors: 0 }
+  }
+
+  recordAccountSuccess(accountId: string): AccountHealthRecord {
+    const map = ((this.store as any).get('accountHealth') as Record<string, AccountHealthRecord>) ?? {}
+    const prev = map[accountId] ?? { score: 100, consecutiveErrors: 0 }
+    const next: AccountHealthRecord = {
+      score: Math.min(100, prev.score + 5),
+      consecutiveErrors: 0,
+    }
+    map[accountId] = next
+    ;(this.store as any).set('accountHealth', map)
+    return next
+  }
+
+  recordAccountFailure(accountId: string): AccountHealthRecord {
+    const map = ((this.store as any).get('accountHealth') as Record<string, AccountHealthRecord>) ?? {}
+    const prev = map[accountId] ?? { score: 100, consecutiveErrors: 0 }
+    const next: AccountHealthRecord = {
+      score: Math.max(0, prev.score - 15),
+      consecutiveErrors: prev.consecutiveErrors + 1,
+      lastErrorAt: Date.now(),
+    }
+    map[accountId] = next
+    ;(this.store as any).set('accountHealth', map)
+    return next
   }
 }

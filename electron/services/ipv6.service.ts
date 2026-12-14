@@ -9,6 +9,7 @@ export class Ipv6Service {
   private basePrefix: string = ''
   private currentVirtualIp: string | null = null
   private networkInterfaceName: string = ''
+  private readonly boundIps = new Set<string>()
 
   public get isAvailable(): boolean {
     return !!this.basePrefix
@@ -266,9 +267,10 @@ export class Ipv6Service {
       const usable = await this.waitUntilAddressUsable(ip)
       if (!usable) {
         console.warn(`[IPv6] ⚠️ ${ip} đã gán vào ${this.networkInterfaceName} nhưng chưa dùng được (EADDRNOTAVAIL) -> bỏ qua, dùng mạng trực tiếp`)
-        await this.unbindCurrentIp().catch(() => {})
+        await this.unbindIp(ip).catch(() => {})
         return false
       }
+      this.boundIps.add(ip)
       return true
     } catch (e: any) {
       console.error('Error binding IPv6 (Run as Admin/Root required):', e.message)
@@ -276,18 +278,31 @@ export class Ipv6Service {
     }
   }
 
-  async unbindCurrentIp(): Promise<void> {
-    if (!this.currentVirtualIp || !this.networkInterfaceName) return
+  async unbindIp(ip: string): Promise<void> {
+    if (!ip || !this.networkInterfaceName) return
     try {
-      console.log(`Unbinding IPv6 ${this.currentVirtualIp}...`)
+      console.log(`Unbinding IPv6 ${ip}...`)
       if (process.platform === 'darwin') {
-        await execAsync(`sudo -n ifconfig ${this.networkInterfaceName} inet6 ${this.currentVirtualIp}/64 -alias`)
+        await execAsync(`sudo -n ifconfig ${this.networkInterfaceName} inet6 ${ip}/64 -alias`)
       } else {
-        await execAsync(`netsh interface ipv6 delete address "${this.networkInterfaceName}" ${this.currentVirtualIp}`)
+        await execAsync(`netsh interface ipv6 delete address "${this.networkInterfaceName}" ${ip}`)
       }
-      this.currentVirtualIp = null
+      this.boundIps.delete(ip)
+      if (this.currentVirtualIp === ip) this.currentVirtualIp = null
     } catch (e: any) {
       console.error('Error unbinding IPv6:', e.message)
+    }
+  }
+
+  async unbindCurrentIp(): Promise<void> {
+    if (!this.currentVirtualIp) return
+    await this.unbindIp(this.currentVirtualIp)
+  }
+
+  async cleanupAllBoundIps(): Promise<void> {
+    const ips = Array.from(this.boundIps)
+    for (const ip of ips) {
+      await this.unbindIp(ip).catch(() => {})
     }
   }
 }
