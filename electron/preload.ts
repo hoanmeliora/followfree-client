@@ -164,6 +164,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Settings
   getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: (settings: any) => ipcRenderer.invoke('settings:update', settings),
+  cleanProfilesCacheNow: () => ipcRenderer.invoke('settings:cleanCacheNow'),
 
   // Listen to events from main process
   on: (channel: string, callback: (...args: any[]) => void) => {

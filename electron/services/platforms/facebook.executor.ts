@@ -165,7 +165,8 @@ export class FacebookExecutor implements IPlatformExecutor {
       }
 
       if (uniqueProfiles.length > 1) {
-          let state = this.accountPageState[accountId];
+          let state = this.accountPageState[accountId] || this.store?.getAccountPageState(accountId) || undefined;
+          if (state) this.accountPageState[accountId] = state;
           
           if (!state) {
               console.log('[Facebook] Lần đầu khởi tạo Account: Đang xác minh danh tính Nick chính...');
@@ -236,13 +237,15 @@ export class FacebookExecutor implements IPlatformExecutor {
                   await page.keyboard.press('Escape');
               }
 
+              const randomTasksForPage = () => Math.floor(Math.random() * 3) + 2; // Random 2–4 bài/Page
               state = { 
                   mainAccountName: mainName, 
                   pageIndex: 0, 
                   tasksDone: 0, 
-                  maxTasks: 5
+                  maxTasks: randomTasksForPage()
               };
               this.accountPageState[accountId] = state;
+              this.store?.setAccountPageState(accountId, state);
               console.log(`[Facebook] ✅ Đã lưu bộ nhớ Nick chính là: "${mainName}"`);
               
               // Return để chạy lại hàm này với thân phận đã reset
@@ -272,16 +275,24 @@ export class FacebookExecutor implements IPlatformExecutor {
           }
 
           if (pagesOnly.length > 0) {
+              const randomTasksForPage = () => Math.floor(Math.random() * 3) + 2; // Random 2–4 bài/Page
+              if (state.maxTasks < 2 || state.maxTasks > 4) {
+                  state.maxTasks = randomTasksForPage();
+              }
               state.pageCount = pagesOnly.length; // Lưu lại số lượng page để tính toán sau này
               if (state.tasksDone >= state.maxTasks || state.pageIndex >= pagesOnly.length) {
                   // Hết Quota hoặc Index vượt quá mảng -> Chuyển sang Page tiếp theo theo vòng lặp (Round Robin)
                   state.pageIndex++;
                   if (state.pageIndex >= pagesOnly.length) {
                       state.pageIndex = 0; // Xoay vòng lại từ Page đầu tiên
+                      // Hết cả vòng Page của nick -> cho nick nghỉ 1 giờ rồi mới chạy lại từ Page #1
+                      this.store?.setAccountRestUntil(accountId, Date.now() + 60 * 60 * 1000);
+                      console.log(`[Facebook] ⏳ Đã xoay hết ${pagesOnly.length} Page của nick ${accountId} -> nghỉ 1 giờ rồi chạy lại từ Page #1.`);
                   }
                   state.tasksDone = 0;
-                  state.maxTasks = 5;
+                  state.maxTasks = randomTasksForPage();
               }
+              this.store?.setAccountPageState(accountId, state);
               
               const targetProfile = pagesOnly[state.pageIndex];
               const profileName = await targetProfile.textContent();
@@ -320,6 +331,7 @@ export class FacebookExecutor implements IPlatformExecutor {
               }
               
               state.tasksDone++;
+              this.store?.setAccountPageState(accountId, state);
               
               await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 5000 }).catch(() => {});
               await this.automationService.wait(8000); // Tăng thời gian chờ lên 8 giây để chắc chắn FB đã load xong UI mới
@@ -1503,7 +1515,7 @@ export class FacebookExecutor implements IPlatformExecutor {
       }
 
       let postsForCurrentPage = 0;
-      const MAX_POSTS_PER_PAGE = 5;
+      const MAX_POSTS_PER_PAGE = Math.floor(Math.random() * 3) + 2; // Random 2–4 bài/Page
       let publishedCount = 0;
       let skippedByCooldownCount = 0;
 
@@ -1532,6 +1544,7 @@ export class FacebookExecutor implements IPlatformExecutor {
               console.log(`[Facebook] Đã đăng đủ ${MAX_POSTS_PER_PAGE} bài cho Page hiện tại. Tiến hành ĐỔI PAGE KHÁC ngay trong tab này...`);
               if (this.accountPageState[accountId]) {
                   this.accountPageState[accountId].tasksDone = 999; // Ép buộc đổi Page
+                  this.store?.setAccountPageState(accountId, this.accountPageState[accountId]);
               }
               // Khôi phục về trang chủ trước khi chuyển Page cho an toàn
               await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded' });

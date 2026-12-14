@@ -505,7 +505,31 @@ export class WorkerService {
   private pickParallelAccount(): { account: any; slot: number } | null {
     const baseRoster = this.facebookRoster()
     if (baseRoster.length === 0) return null
-    // Ưu tiên nick ít bài hôm nay -> điểm sức khỏe cao -> nghỉ lâu nhất để 20-50 nick xoay vòng bền bỉ
+    const dailyLimit = this.store.getSettings().maxPostsPerAccountPerDay ?? 8
+    const now = Date.now()
+    const canPickForPost = (account: any): boolean => {
+      if (this.runningGroupAccountIds.has(account.id) || this.activeProfileIds.has(account.id)) return false
+      const restUntil = Math.max(this.accountRestUntil.get(account.id) || 0, this.store.getAccountRestUntil(account.id))
+      if (restUntil > now) return false
+      if (dailyLimit > 0 && this.store.getAccountDailyStats(account.id).postsToday >= dailyLimit) return false
+      if (!this.ipv6Available && !parseProxyConfig(account.proxy)) {
+        if (!this.store.activeIpv4Accounts.has(account.id) && this.store.activeIpv4Accounts.size >= 5) return false
+        this.store.activeIpv4Accounts.add(account.id)
+      }
+      return true
+    }
+
+    // Ưu tiên #1: nick vừa quét xong đang xếp hàng chờ đăng bài (FIFO)
+    const pendingPostQueue = this.store.getPendingPostQueue()
+    for (const queuedId of pendingPostQueue) {
+      const queuedIdx = baseRoster.findIndex((a) => a.id === queuedId)
+      if (queuedIdx !== -1 && canPickForPost(baseRoster[queuedIdx])) {
+        this.store.dequeueAccountForPost(queuedId)
+        return { account: baseRoster[queuedIdx], slot: queuedIdx + 1 }
+      }
+    }
+
+    // Ưu tiên #2: nick ít bài hôm nay -> điểm sức khỏe cao -> nghỉ lâu nhất để 20-50 nick xoay vòng bền bỉ
     const roster = [...baseRoster].sort((a, b) => {
       const sA = this.store.getAccountDailyStats(a.id)
       const sB = this.store.getAccountDailyStats(b.id)
@@ -515,18 +539,9 @@ export class WorkerService {
       if (hA !== hB) return hB - hA
       return (sA.lastActiveAt ?? 0) - (sB.lastActiveAt ?? 0)
     })
-    const dailyLimit = this.store.getSettings().maxPostsPerAccountPerDay ?? 8
-    const now = Date.now()
     for (let index = 0; index < roster.length; index++) {
       const account = roster[index]
-      if (this.runningGroupAccountIds.has(account.id) || this.activeProfileIds.has(account.id)) continue
-      const restUntil = Math.max(this.accountRestUntil.get(account.id) || 0, this.store.getAccountRestUntil(account.id))
-      if (restUntil > now) continue
-      if (dailyLimit > 0 && this.store.getAccountDailyStats(account.id).postsToday >= dailyLimit) continue
-      if (!this.ipv6Available && !parseProxyConfig(account.proxy)) {
-        if (!this.store.activeIpv4Accounts.has(account.id) && this.store.activeIpv4Accounts.size >= 5) continue
-        this.store.activeIpv4Accounts.add(account.id)
-      }
+      if (!canPickForPost(account)) continue
       this.groupRosterCursor = (index + 1) % roster.length
       return { account, slot: index + 1 }
     }
@@ -653,6 +668,7 @@ export class WorkerService {
         this.stopLocalCampaign(campaignId)
       } else if (result === true) {
         this.store.recordAccountSuccess(account.id)
+        this.store.enqueueAccountForScan(account.id)
         const stats = this.store.getWorkerStats()
         this.store.updateWorkerStats({
           tasksCompleted: stats.tasksCompleted + 1,
@@ -1568,6 +1584,83 @@ export class WorkerService {
     } finally {
       await context.close().catch(() => {})
     }
+  }
+
+  async cleanProfilesCache(): Promise<{ success: boolean; cleanedProfiles: number; freedMB: number }> {
+    const { app } = require('electron')
+    const fs = require('fs')
+    const path = require('path')
+
+    const profilesRoot = path.join(app.getPath('userData'), 'profiles')
+    if (!fs.existsSync(profilesRoot)) {
+      this.store.updateSettings({ lastCacheCleanAt: Date.now() })
+      return { success: true, cleanedProfiles: 0, freedMB: 0 }
+    }
+
+    const cacheRelativeDirs = [
+      path.join('Default', 'Cache'),
+      path.join('Default', 'Code Cache'),
+      path.join('Default', 'GPUCache'),
+      path.join('Default', 'Media Cache'),
+      path.join('Default', 'Service Worker', 'CacheStorage'),
+      path.join('Default', 'Service Worker', 'ScriptCache'),
+      'GrShaderCache',
+      'ShaderCache',
+    ]
+    const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket']
+
+    const getDirSizeBytes = (dirPath: string): number => {
+      let total = 0
+      try {
+        for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+          const full = path.join(dirPath, entry.name)
+          if (entry.isDirectory()) total += getDirSizeBytes(full)
+          else if (entry.isFile()) total += fs.statSync(full).size
+        }
+      } catch {
+        // Ignore unreadable transient files
+      }
+      return total
+    }
+
+    let cleanedProfiles = 0
+    let freedBytes = 0
+
+    for (const entry of fs.readdirSync(profilesRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      if (this.activeProfileIds.has(entry.name)) continue
+      const profileDir = path.join(profilesRoot, entry.name)
+      let touched = false
+
+      for (const rel of cacheRelativeDirs) {
+        const target = path.join(profileDir, rel)
+        if (!fs.existsSync(target)) continue
+        try {
+          freedBytes += getDirSizeBytes(target)
+          fs.rmSync(target, { recursive: true, force: true })
+          touched = true
+        } catch {
+          // Skip locked files
+        }
+      }
+
+      for (const lf of lockFiles) {
+        const lfPath = path.join(profileDir, lf)
+        if (fs.existsSync(lfPath)) {
+          try {
+            fs.unlinkSync(lfPath)
+            touched = true
+          } catch {}
+        }
+      }
+
+      if (touched) cleanedProfiles++
+    }
+
+    this.store.updateSettings({ lastCacheCleanAt: Date.now() })
+    const freedMB = Math.round((freedBytes / (1024 * 1024)) * 10) / 10
+    console.log(`[CacheClean] 🧹 Đã dọn rác ${cleanedProfiles} profile, giải phóng ${freedMB} MB (giữ nguyên toàn bộ cookie & đăng nhập).`)
+    return { success: true, cleanedProfiles, freedMB }
   }
 
   async cleanupOnShutdown(): Promise<void> {

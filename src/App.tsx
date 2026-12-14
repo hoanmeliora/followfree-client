@@ -179,6 +179,7 @@ declare global {
       maximizeWindow: () => void
       hideWindow: () => void
       closeWindow: () => void
+      cleanProfilesCacheNow?: () => Promise<{ success: boolean; cleanedProfiles: number; freedMB: number }>
       getRecentLogs: () => Promise<any[]>
       on: (channel: string, cb: (...args: any[]) => void) => void
       off: (channel: string, cb: (...args: any[]) => void) => void

@@ -52,10 +52,15 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
     runHeadless: false,
     autoJoinKeywords: '',
     maxPostsPerAccountPerDay: 8,
+    maxPostsPerPage: 2,
     minPostDelaySeconds: 45,
     maxPostDelaySeconds: 90,
     randomizeMediaHash: true,
+    autoCleanCacheEnabled: true,
+    lastCacheCleanAt: 0,
   })
+  const [cleaningCache, setCleaningCache] = useState(false)
+  const [cacheCleanMsg, setCacheCleanMsg] = useState('')
   const [appVersion, setAppVersion] = useState<string>('0.3.1')
   const [updateProgress, setUpdateProgress] = useState<{ percent: number; bytesPerSecond: number; total: number; transferred: number } | null>(null)
   const [updateStatus, setUpdateStatus] = useState<string>('')
@@ -458,6 +463,21 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
 
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', padding: '12px', background: 'rgba(0,0,0,0.2)', borderRadius: '8px', border: '1px solid var(--border)' }}>
                     <div>
+                      <div style={{ fontSize: '14px', color: 'var(--text-primary)', fontWeight: 400 }}>Số bài mỗi Fanpage trước khi đổi Page khác</div>
+                      <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', fontWeight: 300 }}>Vị trí Page hiện tại được lưu xuống ổ đĩa (tắt app không bị reset). Khuyên dùng 1–2 bài/Page khi nick cầm 5–10 Page.</div>
+                    </div>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={appSettings.maxPostsPerPage ?? 2}
+                      onChange={(e) => saveSettingsField('maxPostsPerPage', Math.max(1, Math.min(10, parseInt(e.target.value, 10) || 2)))}
+                      style={{ width: '80px', padding: '8px 10px', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)', textAlign: 'center', fontWeight: 600 }}
+                    />
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', padding: '12px', background: 'rgba(0,0,0,0.2)', borderRadius: '8px', border: '1px solid var(--border)' }}>
+                    <div>
                       <div style={{ fontSize: '14px', color: 'var(--text-primary)', fontWeight: 400 }}>Giãn cách nghỉ giữa 2 bài đăng nhóm (giây)</div>
                       <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', fontWeight: 300 }}>Bot sẽ nghỉ ngẫu nhiên trong khoảng này trước khi chuyển sang nhóm tiếp theo (khuyên dùng 45 – 90 giây).</div>
                     </div>
@@ -494,6 +514,46 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
                       <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', fontWeight: 300 }}>Tạo mã tệp duy nhất cho ảnh PNG/JPG trước mỗi lần upload để Facebook không đánh dấu spam ảnh lặp lại.</div>
                     </div>
                   </label>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '16px', padding: '12px', background: 'rgba(0,0,0,0.2)', borderRadius: '8px', border: '1px solid var(--border)', flexWrap: 'wrap' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '12px', cursor: 'pointer', flex: 1 }}>
+                      <input
+                        type="checkbox"
+                        checked={appSettings.autoCleanCacheEnabled ?? true}
+                        onChange={(e) => saveSettingsField('autoCleanCacheEnabled', e.target.checked)}
+                        style={{ width: '18px', height: '18px', accentColor: 'var(--accent)' }}
+                      />
+                      <div>
+                        <div style={{ fontSize: '14px', color: 'var(--text-primary)', fontWeight: 400 }}>Tự động dọn Cache Chrome rác định kỳ (7 ngày/lần)</div>
+                        <div style={{ fontSize: '12px', color: 'var(--text-secondary)', marginTop: '4px', fontWeight: 300 }}>
+                          Chỉ xoá Cache/Code Cache/GPUCache để nhẹ ổ đĩa khi nuôi 30–50 nick — giữ nguyên 100% cookie & đăng nhập.
+                          {cacheCleanMsg ? ` (${cacheCleanMsg})` : ''}
+                        </div>
+                      </div>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={cleaningCache}
+                      onClick={async () => {
+                        setCleaningCache(true)
+                        setCacheCleanMsg('')
+                        try {
+                          const res = await window.electronAPI?.cleanProfilesCacheNow?.()
+                          if (res?.success) {
+                            setCacheCleanMsg(`Vừa dọn ${res.cleanedProfiles} profile, giải phóng ${res.freedMB} MB`)
+                          }
+                        } finally {
+                          setCleaningCache(false)
+                        }
+                      }}
+                      style={{
+                        padding: '8px 14px', borderRadius: '6px', border: '1px solid var(--border)',
+                        background: '#2563eb', color: '#ffffff', cursor: cleaningCache ? 'wait' : 'pointer', fontSize: '12px', fontWeight: 600
+                      }}
+                    >
+                      {cleaningCache ? '⏳ Đang dọn...' : '🧹 Dọn Cache rác ngay'}
+                    </button>
+                  </div>
                 </div>
               </div>
 

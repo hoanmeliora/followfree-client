@@ -1352,7 +1352,17 @@ export class ScannerService {
       .filter((a) => (a.platform || '').toUpperCase() === 'FACEBOOK' && a.status === 'ACTIVE' && !this.isAccountBusy(a.id))
     if (accounts.length === 0) return null
 
-    // Xoay vòng công bằng giữa 3-4 nick: ưu tiên nick quét ít nhất hôm nay và nghỉ lâu nhất
+    // Ưu tiên #1: nick vừa đăng bài xong đang xếp hàng chờ quét bài (FIFO)
+    const pendingQueue = this.store.getPendingScanQueue()
+    for (const queuedId of pendingQueue) {
+      const match = accounts.find((a) => a.id === queuedId)
+      if (match) {
+        this.store.dequeueAccountForScan(match.id)
+        return match
+      }
+    }
+
+    // Ưu tiên #2: xoay vòng công bằng theo nick ít quét nhất & nghỉ lâu nhất
     const sorted = [...accounts].sort((a, b) => {
       const statA = this.store.getAccountDailyStats(a.id)
       const statB = this.store.getAccountDailyStats(b.id)
@@ -1621,6 +1631,9 @@ export class ScannerService {
     }
 
     this.log(`✅ Xong lượt quét: ${groupsScanned}/${finalGroupList.length} nhóm đã xử lý, đọc ${totalPostsRead} bài, ${newLeads} khách mới`)
+    if (!browserClosedExternally && this.store.getAccounts().some((a) => a.id === account.id && a.status === 'ACTIVE')) {
+      this.store.enqueueAccountForPost(account.id)
+    }
   }
 
   private async discoverCompetitorPostUrls(page: Page, keywords: string[]): Promise<string[]> {

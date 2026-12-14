@@ -58,9 +58,20 @@ export interface AppSettings {
   runHeadless: boolean
   autoJoinKeywords?: string
   maxPostsPerAccountPerDay?: number
+  maxPostsPerPage?: number
   minPostDelaySeconds?: number
   maxPostDelaySeconds?: number
   randomizeMediaHash?: boolean
+  autoCleanCacheEnabled?: boolean
+  lastCacheCleanAt?: number
+}
+
+export interface AccountPageState {
+  mainAccountName: string | null
+  pageIndex: number
+  tasksDone: number
+  maxTasks: number
+  pageCount?: number
 }
 
 export interface SocialAccount {
@@ -543,9 +554,11 @@ export class StoreService {
     const defaults: AppSettings = {
       runHeadless: false,
       maxPostsPerAccountPerDay: 8,
+      maxPostsPerPage: 2,
       minPostDelaySeconds: 45,
       maxPostDelaySeconds: 90,
       randomizeMediaHash: true,
+      autoCleanCacheEnabled: true,
     }
     return { ...defaults, ...(((this.store as any).get('appSettings') as Partial<AppSettings>) ?? {}) }
   }
@@ -1570,5 +1583,52 @@ export class StoreService {
     map[accountId] = next
     ;(this.store as any).set('accountHealth', map)
     return next
+  }
+
+  getAccountPageState(accountId: string): AccountPageState | null {
+    const map = ((this.store as any).get('accountPageState') as Record<string, AccountPageState>) ?? {}
+    return map[accountId] ?? null
+  }
+
+  setAccountPageState(accountId: string, state: AccountPageState): void {
+    const map = ((this.store as any).get('accountPageState') as Record<string, AccountPageState>) ?? {}
+    map[accountId] = state
+    ;(this.store as any).set('accountPageState', map)
+  }
+
+  // --- Post -> Scan handoff queue: accounts that finish posting queue up for scanning ---
+  getPendingScanQueue(): string[] {
+    const raw = (this.store as any).get('pendingScanQueue')
+    return Array.isArray(raw) ? raw : []
+  }
+
+  enqueueAccountForScan(accountId: string): void {
+    if (!accountId) return
+    const queue = this.getPendingScanQueue().filter((id) => id !== accountId)
+    queue.push(accountId)
+    ;(this.store as any).set('pendingScanQueue', queue.slice(-100))
+  }
+
+  dequeueAccountForScan(accountId: string): void {
+    const queue = this.getPendingScanQueue().filter((id) => id !== accountId)
+    ;(this.store as any).set('pendingScanQueue', queue)
+  }
+
+  // --- Scan -> Post handoff queue: accounts that finish scanning queue up for posting ---
+  getPendingPostQueue(): string[] {
+    const raw = (this.store as any).get('pendingPostQueue')
+    return Array.isArray(raw) ? raw : []
+  }
+
+  enqueueAccountForPost(accountId: string): void {
+    if (!accountId) return
+    const queue = this.getPendingPostQueue().filter((id) => id !== accountId)
+    queue.push(accountId)
+    ;(this.store as any).set('pendingPostQueue', queue.slice(-100))
+  }
+
+  dequeueAccountForPost(accountId: string): void {
+    const queue = this.getPendingPostQueue().filter((id) => id !== accountId)
+    ;(this.store as any).set('pendingPostQueue', queue)
   }
 }

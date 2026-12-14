@@ -932,6 +932,23 @@ function setupIpcHandlers(
     return { success: true }
   })
 
+  ipcMain.handle('settings:cleanCacheNow', async () => {
+    if (!workerService) return { success: false, cleanedProfiles: 0, freedMB: 0 }
+    return await workerService.cleanProfilesCache()
+  })
+
+  // Tự động dọn Cache Chrome rác mỗi 7 ngày (giữ nguyên cookie & đăng nhập)
+  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
+  const maybeRunScheduledCacheClean = () => {
+    const cfg = storeService.getSettings()
+    if (cfg.autoCleanCacheEnabled === false) return
+    if (Date.now() - (cfg.lastCacheCleanAt ?? 0) >= SEVEN_DAYS_MS) {
+      void workerService?.cleanProfilesCache().catch(() => {})
+    }
+  }
+  setTimeout(maybeRunScheduledCacheClean, 20_000)
+  setInterval(maybeRunScheduledCacheClean, 24 * 60 * 60 * 1000)
+
   // Dialog
   ipcMain.handle('dialog:openFiles', async () => {
     if (!mainWindow) return { canceled: true, filePaths: [] };
