@@ -1,13 +1,31 @@
 import { createHash } from 'crypto'
 import { BrowserContext, Page } from 'playwright'
 import { AiService } from './ai.service'
-import { StoreService, SocialAccount, AiVerdictOutcome, AiConfig } from './store.service'
+import { StoreService, SocialAccount, AiVerdictOutcome, AiConfig, normalizeFacebookProfileLink } from './store.service'
 
 type PushEvent = (channel: string, data: unknown) => void
 type CreateManagedSession = (accountId: string) => Promise<{ context: BrowserContext; page: Page } | null>
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 const randomInt = (min: number, max: number): number => Math.floor(Math.random() * (max - min + 1)) + min
+const pageMousePositions = new WeakMap<Page, { x: number; y: number }>()
+const OUTREACH_MESSAGES_PER_ACCOUNT_TURN = 2
+
+async function humanMoveTo(page: Page, targetX: number, targetY: number): Promise<void> {
+  const start = pageMousePositions.get(page) ?? { x: randomInt(180, 420), y: randomInt(160, 360) }
+  const steps = randomInt(8, 16)
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps
+    const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2
+    const jitterX = i < steps ? randomInt(-4, 4) : 0
+    const jitterY = i < steps ? randomInt(-4, 4) : 0
+    const x = Math.round(start.x + (targetX - start.x) * ease + jitterX)
+    const y = Math.round(start.y + (targetY - start.y) * ease + jitterY)
+    await page.mouse.move(x, y).catch(() => {})
+    await sleep(randomInt(12, 32))
+  }
+  pageMousePositions.set(page, { x: targetX, y: targetY })
+}
 
 const getVietnamTimeParts = (): { hour: number; minute: number } => {
   const parts = new Intl.DateTimeFormat('en-GB', {
@@ -33,10 +51,10 @@ const isWithinConfiguredHours = (config: AiConfig): boolean => {
 async function humanType(page: Page, text: string): Promise<void> {
   let count = 0
   for (const ch of text) {
-    await page.keyboard.type(ch, { delay: randomInt(32, 92) })
+    await page.keyboard.type(ch, { delay: randomInt(45, 130) })
     count++
-    if (count % randomInt(12, 22) === 0) {
-      await sleep(randomInt(120, 260))
+    if (count % randomInt(9, 18) === 0) {
+      await sleep(randomInt(180, 450))
     }
   }
 }
@@ -44,9 +62,21 @@ async function humanType(page: Page, text: string): Promise<void> {
 async function humanClick(locator: ReturnType<Page['locator']>): Promise<boolean> {
   if (!(await locator.isVisible({ timeout: 3000 }).catch(() => false))) return false
   await locator.scrollIntoViewIfNeeded().catch(() => {})
-  await sleep(randomInt(250, 600))
+  await sleep(randomInt(350, 800))
+  const page = locator.page()
+  const box = await locator.boundingBox().catch(() => null)
+  if (box && box.width > 4 && box.height > 4) {
+    const targetX = Math.round(box.x + box.width * (0.35 + Math.random() * 0.3))
+    const targetY = Math.round(box.y + box.height * (0.35 + Math.random() * 0.3))
+    await humanMoveTo(page, targetX, targetY)
+    await sleep(randomInt(220, 520))
+    await page.mouse.down().catch(() => {})
+    await sleep(randomInt(55, 135))
+    await page.mouse.up().catch(() => {})
+    return true
+  }
   await locator.hover().catch(() => {})
-  await sleep(randomInt(180, 420))
+  await sleep(randomInt(220, 480))
   await locator.click().catch(async () => {
     await locator.click({ force: true }).catch(() => {})
   })
@@ -66,7 +96,9 @@ export class AiMessengerService {
   private outreachOffHoursLogged = false
   private readonly inFlightOutreachAccounts = new Set<string>()
   private readonly claimedLeadIds = new Set<string>()
+  private readonly claimedUserKeys = new Set<string>()
   private readonly accountLastOutreachAt = new Map<string, number>()
+  private readonly accountLastSessionEndedAt = new Map<string, number>()
   private readonly leadFailureCounts = new Map<string, number>()
   private recentLogs: Array<{ time: string; message: string }> = []
 
@@ -375,11 +407,124 @@ export class AiMessengerService {
     }
 
     const sorted = [...ready].sort((a, b) => {
+      const endA = this.accountLastSessionEndedAt.get(a.id) ?? 0
+      const endB = this.accountLastSessionEndedAt.get(b.id) ?? 0
+      if (endA !== endB) return endA - endB
       const sA = this.store.getAccountDailyStats(a.id)
       const sB = this.store.getAccountDailyStats(b.id)
       return (sA.outreachToday ?? 0) - (sB.outreachToday ?? 0)
     })
     return sorted.slice(0, Math.max(1, maxConcurrent))
+  }
+
+  private async checkSecurityWarningPopup(page: Page, account: SocialAccount): Promise<boolean> {
+    const hasWarning = await page
+      .evaluate(() => {
+        const text = (document.body?.innerText || '').toLowerCase()
+        return (
+          text.includes('meta đã thực hiện các bước để bảo vệ tài khoản') ||
+          (text.includes('hủy') && text.includes('lời mời kết bạn đáng ngờ')) ||
+          text.includes('took steps to protect your account') ||
+          text.includes('suspicious friend requests')
+        )
+      })
+      .catch(() => false)
+
+    if (!hasWarning) return false
+
+    const dismissBtn = page
+      .locator('div[role="button"], button, a[role="button"]')
+      .filter({ hasText: /^Quay lại Facebook$|^Back to Facebook$|^OK$/i })
+      .first()
+    if (await dismissBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await humanClick(dismissBtn).catch(() => {})
+      await sleep(1500)
+    }
+
+    this.store.markAiAccountFriendLimited(account.id, 24)
+    this.pushEvent('ai:data_updated', {})
+    this.log(
+      `🛡️ [${account.username}] Meta vừa cảnh báo "bảo vệ tài khoản / lời mời kết bạn đáng ngờ" -> Tạm tắt nút Kết bạn 24h (vẫn nhắn tin & trực Messenger bình thường)!`,
+    )
+    return true
+  }
+
+  private async warmUpFacebookHome(page: Page, account: SocialAccount): Promise<'ok' | 'checkpoint'> {
+    await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 30000 })
+    await sleep(randomInt(2400, 4200))
+
+    if (await this.checkLoginScreen(page)) return 'checkpoint'
+    await this.checkSecurityWarningPopup(page, account)
+
+    for (let i = 0; i < randomInt(1, 2); i++) {
+      await page.mouse.wheel(0, randomInt(280, 560)).catch(() => {})
+      await sleep(randomInt(1800, 3200))
+    }
+    return 'ok'
+  }
+
+  private async visitPostAndOpenAuthorProfile(
+    page: Page,
+    account: SocialAccount,
+    postUrl: string | undefined,
+    authorUrl: string,
+    authorName: string,
+  ): Promise<'ok' | 'checkpoint' | 'warning'> {
+    let clickedIntoAuthor = false
+    if (postUrl && postUrl.includes('facebook.com')) {
+      await page.goto(postUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
+      await sleep(randomInt(2400, 4000))
+      if (await this.checkLoginScreen(page)) return 'checkpoint'
+      await this.checkSecurityWarningPopup(page, account)
+      await page.mouse.wheel(0, randomInt(220, 450)).catch(() => {})
+      await sleep(randomInt(1800, 3200))
+
+      // Thử click trực tiếp vào link tên tác giả trên bài viết để tạo click + Referer tự nhiên
+      const uidMatch = authorUrl.match(/(?:\/user\/|[?&]id=)(\d+)/i)
+      const slugMatch = !uidMatch ? authorUrl.match(/facebook\.com\/([^/?#]+)/i) : null
+      const matchToken = uidMatch?.[1] || (slugMatch?.[1] && slugMatch[1] !== 'groups' ? slugMatch[1] : '')
+      const cleanName = authorName.replace(/^[💬📌]\s*/gu, '').trim()
+
+      let authorLink = matchToken
+        ? page.locator(`a[href*="${matchToken}"]`).first()
+        : page.locator('a[role="link"]').filter({ hasText: cleanName }).first()
+
+      if (!(await authorLink.isVisible({ timeout: 1500 }).catch(() => false)) && cleanName) {
+        authorLink = page.locator('a[role="link"]').filter({ hasText: cleanName }).first()
+      }
+
+      if (await humanClick(authorLink)) {
+        await sleep(randomInt(2600, 4200))
+        const currentUrl = page.url()
+        if (
+          (matchToken && currentUrl.includes(matchToken)) ||
+          currentUrl.includes('/user/') ||
+          currentUrl.includes('profile.php')
+        ) {
+          clickedIntoAuthor = true
+        }
+      }
+    }
+
+    if (!clickedIntoAuthor) {
+      await page.goto(authorUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
+      await sleep(randomInt(2600, 4400))
+    }
+
+    if (await this.checkLoginScreen(page)) return 'checkpoint'
+    await this.checkSecurityWarningPopup(page, account)
+    return 'ok'
+  }
+
+  private async readProfileNaturally(page: Page): Promise<void> {
+    const scrolls = randomInt(2, 4)
+    for (let i = 0; i < scrolls; i++) {
+      await page.mouse.wheel(0, randomInt(240, 480)).catch(() => {})
+      await sleep(randomInt(2200, 4200))
+    }
+    // Kéo ngược lên đầu trang cá nhân nơi chứa nút Nhắn tin / Kết bạn
+    await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'smooth' })).catch(() => {})
+    await sleep(randomInt(1500, 2600))
   }
 
   private async checkLoginScreen(page: Page): Promise<boolean> {
@@ -536,7 +681,7 @@ export class AiMessengerService {
 
       // Tìm các hội thoại chưa đọc ở danh sách bên trái
       const unreadThreads = await page.evaluate(() => {
-        const results: Array<{ href: string; label: string }> = []
+        const results: Array<{ href: string; label: string; preview: string }> = []
         const links = Array.from(document.querySelectorAll('a[href*="/messages/t/"]')) as HTMLAnchorElement[]
         for (const a of links) {
           const href = (a.href || '').split('?')[0]
@@ -545,24 +690,49 @@ export class AiMessengerService {
           const hasUnreadBadge = Boolean(a.closest('[role="row"]')?.querySelector('[aria-label*="chưa đọc" i], [aria-label*="unread" i]'))
           const isUnread = aria.includes('chưa đọc') || aria.includes('unread') || hasUnreadBadge
           if (isUnread) {
-            results.push({ href, label: (a.innerText || '').split('\n')[0]?.trim() || 'Ứng viên' })
+            const lines = (a.innerText || '')
+              .split('\n')
+              .map((line) => line.trim())
+              .filter(Boolean)
+            results.push({
+              href,
+              label: lines[0] || 'Ứng viên',
+              preview: lines.slice(1, 3).join(' • ') || 'Có tin nhắn chưa đọc mới',
+            })
           }
         }
-        const unique = new Map<string, { href: string; label: string }>()
+        const unique = new Map<string, { href: string; label: string; preview: string }>()
         for (const r of results) if (!unique.has(r.href)) unique.set(r.href, r)
-        return Array.from(unique.values()).slice(0, 4)
-      }).catch(() => [] as Array<{ href: string; label: string }>)
+        return Array.from(unique.values())
+      }).catch(() => [] as Array<{ href: string; label: string; preview: string }>)
 
       if (unreadThreads.length === 0) {
         this.log(`✅ [${account.username}] Đã kiểm tra Messenger, hiện chưa có tin nhắn chưa đọc mới.`)
         return
       }
 
+      // Đẩy ngay toàn bộ tin chưa đọc lên Bảng Gom Tin Nhắn Tập Trung
+      const now = Date.now()
+      for (const t of unreadThreads) {
+        this.store.upsertAiInboxItem({
+          threadKey: this.normalizeThreadKey(t.href),
+          threadUrl: t.href,
+          accountId: account.id,
+          accountUsername: account.username,
+          candidateName: t.label,
+          lastMessage: t.preview,
+          status: 'unread',
+          updatedAt: now,
+        })
+      }
+      this.pushEvent('ai:data_updated', {})
+
+      const threadsToProcess = unreadThreads.slice(0, 4)
       this.log(`📩 Phát hiện ${unreadThreads.length} tin nhắn chưa đọc trên ${account.username}`)
       const repliedSigs = new Set(this.store.getAiRepliedSignatures())
       const faqItems = this.store.getAiFaqItems()
 
-      for (const thread of unreadThreads) {
+      for (const thread of threadsToProcess) {
         if (!this.replyRunning || page.isClosed()) break
         const threadKey = this.normalizeThreadKey(thread.href)
 
@@ -628,6 +798,24 @@ export class AiMessengerService {
         const textMessages = convo.messages.filter((m) => m.text.length > 0).map(({ sender, text }) => ({ sender, text }))
         if (textMessages.length === 0) continue
         const lastMsg = textMessages[textMessages.length - 1]
+        const lastCandidateSnippet =
+          textMessages
+            .filter((m) => m.sender === 'them')
+            .slice(-2)
+            .map((m) => m.text)
+            .join(' | ') || lastMsg.text
+
+        this.store.upsertAiInboxItem({
+          threadKey,
+          threadUrl: thread.href,
+          accountId: account.id,
+          accountUsername: account.username,
+          candidateName: convo.candidateName,
+          lastMessage: lastCandidateSnippet,
+          status: lastMsg.sender === 'me' ? 'read' : 'unread',
+          updatedAt: Date.now(),
+        })
+        this.pushEvent('ai:data_updated', {})
         if (lastMsg.sender === 'me') continue
 
         const sig = createHash('sha1').update(`${threadKey}|${lastMsg.text}`).digest('hex').slice(0, 16)
@@ -647,6 +835,16 @@ export class AiMessengerService {
             candidateName: convo.candidateName,
             question: lastMsg.text,
             reason: aiReply.reason || 'Câu hỏi nằm ngoài dữ liệu công việc & FAQ',
+          })
+          this.store.upsertAiInboxItem({
+            threadKey,
+            threadUrl: thread.href,
+            accountId: account.id,
+            accountUsername: account.username,
+            candidateName: convo.candidateName,
+            lastMessage: lastCandidateSnippet,
+            status: 'owner_needed',
+            updatedAt: Date.now(),
           })
           this.store.pauseAiThread({
             threadKey,
@@ -698,6 +896,17 @@ export class AiMessengerService {
           this.store.recordAiSentText(threadKey, aiReply.reply)
           this.store.addAiRepliedSignature(sig)
           repliedSigs.add(sig)
+          this.store.upsertAiInboxItem({
+            threadKey,
+            threadUrl: thread.href,
+            accountId: account.id,
+            accountUsername: account.username,
+            candidateName: convo.candidateName,
+            lastMessage: lastCandidateSnippet,
+            status: 'ai_replied',
+            updatedAt: Date.now(),
+          })
+          this.pushEvent('ai:data_updated', {})
           this.log(`✅ AI đã trả lời "${convo.candidateName}": "${aiReply.reply}"`)
         }
       }
@@ -806,116 +1015,260 @@ export class AiMessengerService {
     }
   }
 
+  private claimNextNewLead(): ReturnType<StoreService['getLeads']>[number] | null {
+    const next = this.store
+      .getLeads()
+      .filter((l) => l.status === 'new' && !this.claimedLeadIds.has(l.id))
+      .sort((a, b) => a.timestamp - b.timestamp || a.id.localeCompare(b.id))[0]
+    if (!next) return null
+    this.claimedLeadIds.add(next.id)
+    return next
+  }
+
+  private async claimAndVerifyNextLead(
+    account: SocialAccount,
+    config: AiConfig,
+    maxVerifyAttempts = 10,
+  ): Promise<
+    | { status: 'ready'; lead: ReturnType<StoreService['getLeads']>[number]; message: string; verdictId: string; rejectedCount: number }
+    | { status: 'empty' | 'error'; rejectedCount: number }
+  > {
+    let rejectedCount = 0
+    for (let attempt = 0; attempt < maxVerifyAttempts; attempt++) {
+      if (!this.outreachRunning) break
+      const lead = this.claimNextNewLead()
+      if (!lead) {
+        return { status: 'empty', rejectedCount }
+      }
+      const userKey = normalizeFacebookProfileLink(lead.authorUrl)
+      try {
+        if (this.store.getAiVerdicts().some((v) => v.leadId === lead.id && v.outcome !== 'failed')) {
+          this.store.updateLeadStatus(lead.id, 'read')
+          this.claimedLeadIds.delete(lead.id)
+          rejectedCount++
+          continue
+        }
+        if (userKey && (this.claimedUserKeys.has(userKey) || this.store.isFacebookUserContacted(lead.authorUrl))) {
+          this.store.updateLeadStatus(lead.id, 'read')
+          this.claimedLeadIds.delete(lead.id)
+          rejectedCount++
+          this.log(`⏭️ Bỏ qua "${lead.authorName}" vì đã từng nhắn tin rồi (${userKey}).`)
+          continue
+        }
+        if (userKey) this.claimedUserKeys.add(userKey)
+        this.log(`🤖 [${account.username}] AI đang thẩm định ứng viên "${lead.authorName}"...`)
+        const verdict = await this.aiService.verifyAndCraftOutreach(lead.content, lead.authorName, config)
+        if (!verdict.success) {
+          this.claimedLeadIds.delete(lead.id)
+          if (userKey) this.claimedUserKeys.delete(userKey)
+          this.log(`⚠️ Lỗi AI thẩm định: ${verdict.error}`)
+          return { status: 'error', rejectedCount }
+        }
+
+        const priorFailed = this.store.getAiVerdicts().find((v) => v.leadId === lead.id && v.outcome === 'failed')
+        const verdictData = {
+          leadId: lead.id,
+          authorName: lead.authorName.replace(/^[💬📌]\s*/gu, '').trim(),
+          authorUrl: lead.authorUrl,
+          postUrl: lead.postUrl,
+          contentSnippet: lead.content.slice(0, 500),
+          isJobSeeker: verdict.isJobSeeker,
+          pronoun: verdict.pronoun,
+          reason: verdict.reason,
+          message: verdict.message,
+          accountUsername: account.username,
+          outcome: verdict.isJobSeeker && verdict.message ? 'pending' : 'rejected',
+        } as const
+        const verdictRecord = priorFailed
+          ? this.store.updateAiVerdict(priorFailed.id, verdictData)!
+          : this.store.addAiVerdict(verdictData)
+        this.pushEvent('ai:verdict', verdictRecord)
+
+        if (!verdict.isJobSeeker || !verdict.message) {
+          this.store.updateLeadStatus(lead.id, 'read')
+          this.claimedLeadIds.delete(lead.id)
+          if (userKey) this.claimedUserKeys.delete(userKey)
+          rejectedCount++
+          this.log(`⏭️ AI loại "${lead.authorName}" (${verdict.reason || 'Không phải ứng viên tìm việc'}) -> chuyển sang người tiếp.`)
+          continue
+        }
+
+        return { status: 'ready', lead, message: verdict.message, verdictId: verdictRecord.id, rejectedCount }
+      } catch (err) {
+        this.claimedLeadIds.delete(lead.id)
+        if (userKey) this.claimedUserKeys.delete(userKey)
+        throw err
+      }
+    }
+    return { status: 'empty', rejectedCount }
+  }
+
   private async runOutreachBatch(): Promise<{ sent: number; rejected: number; idle: boolean; error: number }> {
     const config = this.store.getAiConfig()
     const desiredConcurrency =
       config.outreachAccountId && config.outreachAccountId !== 'rotate'
         ? 1
-        : Math.max(1, Math.min(5, Math.floor(config.maxConcurrentOutreach ?? 3)))
+        : Math.max(1, Math.min(5, Math.floor(config.maxConcurrentOutreach ?? 1)))
     const accounts = this.pickOutreachAccounts(config, desiredConcurrency)
     if (accounts.length === 0) {
       this.log(`⏳ Chưa có nick Facebook chính sẵn sàng (đang bận, đang giãn cách nghỉ giữa các lượt, hết giới hạn ngày hoặc giới hạn 24h).`)
       return { sent: 0, rejected: 0, idle: true, error: 0 }
     }
 
-    // Store prepends incoming leads, so sort by scan timestamp and take the oldest
-    // still-unprocessed lead to prevent newer traffic starving earlier candidates.
-    const availableLeads = this.store
-      .getLeads()
-      .filter((l) => l.status === 'new' && !this.claimedLeadIds.has(l.id))
-      .sort((a, b) => a.timestamp - b.timestamp || a.id.localeCompare(b.id))
-    if (availableLeads.length === 0) {
+    const hasLeads = this.store.getLeads().some((l) => l.status === 'new' && !this.claimedLeadIds.has(l.id))
+    if (!hasLeads) {
       this.log('ℹ️ Chưa có ứng viên mới từ tab "Săn UV Facebook". Sẽ tự kiểm tra lại...')
       return { sent: 0, rejected: 0, idle: true, error: 0 }
     }
 
-    const pairCount = Math.min(accounts.length, availableLeads.length)
-    const pairs = Array.from({ length: pairCount }, (_, idx) => ({
-      account: accounts[idx],
-      lead: availableLeads[idx],
-    }))
-
-    if (pairs.length > 1) {
-      this.log(`⚡ Chạy song song ${pairs.length} luồng nick chính: ${pairs.map((p) => p.account.username).join(', ')}`)
+    if (accounts.length > 1) {
+      this.log(
+        `⚡ Chạy song song ${accounts.length} luồng nick chính (mỗi nick nhắn ${OUTREACH_MESSAGES_PER_ACCOUNT_TURN} người/lượt): ${accounts.map((a) => a.username).join(', ')}`,
+      )
     }
 
-    for (const { account, lead } of pairs) {
+    for (const account of accounts) {
       this.inFlightOutreachAccounts.add(account.id)
-      this.claimedLeadIds.add(lead.id)
     }
 
-    const outcomes = await Promise.all(
-      pairs.map(async ({ account, lead }) => {
+    const turnResults = await Promise.all(
+      accounts.map(async (account) => {
         try {
-          const outcome = await this.processSingleOutreach(account, lead, config)
-          if (outcome === 'sent') {
-            this.accountLastOutreachAt.set(account.id, Date.now())
-          }
-          return outcome
+          return await this.runOutreachAccountTurn(account, config)
         } finally {
           this.inFlightOutreachAccounts.delete(account.id)
-          this.claimedLeadIds.delete(lead.id)
+          this.accountLastSessionEndedAt.set(account.id, Date.now())
         }
       }),
     )
 
     return {
-      sent: outcomes.filter((o) => o === 'sent').length,
-      rejected: outcomes.filter((o) => o === 'rejected').length,
-      idle: false,
-      error: outcomes.filter((o) => o === 'error').length,
+      sent: turnResults.reduce((sum, r) => sum + r.sent, 0),
+      rejected: turnResults.reduce((sum, r) => sum + r.rejected, 0),
+      idle: turnResults.every((r) => r.idle),
+      error: turnResults.reduce((sum, r) => sum + r.error, 0),
     }
   }
 
-  private async processSingleOutreach(
+  private async runOutreachAccountTurn(
     account: SocialAccount,
-    lead: ReturnType<StoreService['getLeads']>[number],
     config: AiConfig,
-  ): Promise<'sent' | 'rejected' | 'error'> {
-    const mode = config.outreachMode || 'dm_and_friend'
-    if (this.store.getAiVerdicts().some((v) => v.leadId === lead.id && v.outcome !== 'failed')) {
-      this.store.updateLeadStatus(lead.id, 'read')
-      return 'rejected'
+  ): Promise<{ sent: number; rejected: number; idle: boolean; error: number }> {
+    let sent = 0
+    let rejected = 0
+    let error = 0
+
+    // Lấy & thẩm định sẵn ứng viên đầu tiên trước khi mở Chrome để tránh mở trình duyệt khi toàn bài rác
+    const firstCandidate = await this.claimAndVerifyNextLead(account, config)
+    if (firstCandidate.status !== 'ready') {
+      rejected += firstCandidate.rejectedCount
+      if (firstCandidate.status === 'error') error += 1
+      return { sent, rejected, idle: firstCandidate.status === 'empty' && rejected === 0, error }
     }
-    this.log(`🤖 [${account.username}] AI đang thẩm định ứng viên "${lead.authorName}"...`)
 
-    const verdict = await this.aiService.verifyAndCraftOutreach(lead.content, lead.authorName, config)
-    if (!verdict.success) {
-      this.log(`⚠️ Lỗi AI thẩm định: ${verdict.error}`)
-      return 'error'
-    }
-
-    const priorFailed = this.store.getAiVerdicts().find((v) => v.leadId === lead.id && v.outcome === 'failed')
-    const verdictData = {
-      leadId: lead.id,
-      authorName: lead.authorName.replace(/^[💬📌]\s*/gu, '').trim(),
-      authorUrl: lead.authorUrl,
-      postUrl: lead.postUrl,
-      contentSnippet: lead.content.slice(0, 500),
-      isJobSeeker: verdict.isJobSeeker,
-      pronoun: verdict.pronoun,
-      reason: verdict.reason,
-      message: verdict.message,
-      accountUsername: account.username,
-      outcome: verdict.isJobSeeker && verdict.message ? 'pending' : 'rejected',
-    } as const
-    const verdictRecord = priorFailed
-      ? this.store.updateAiVerdict(priorFailed.id, verdictData)!
-      : this.store.addAiVerdict(verdictData)
-    this.pushEvent('ai:verdict', verdictRecord)
-
-    if (!verdict.isJobSeeker || !verdict.message) {
-      this.store.updateLeadStatus(lead.id, 'read')
-      this.log(`⏭️ AI loại "${lead.authorName}" (${verdict.reason || 'Không phải ứng viên tìm việc'}) -> chuyển sang người tiếp sau 3 giây.`)
-      return 'rejected'
+    const firstUserKey = normalizeFacebookProfileLink(firstCandidate.lead.authorUrl)
+    const releaseFirstCandidate = () => {
+      this.claimedLeadIds.delete(firstCandidate.lead.id)
+      if (firstUserKey) this.claimedUserKeys.delete(firstUserKey)
     }
 
     const session = await this.createManagedSession(account.id)
     if (!session) {
-      this.finishVerdict(verdictRecord.id, 'failed', 'Đang chờ profile rảnh; lead được giữ lại để thử tiếp')
-      return 'error'
+      this.finishVerdict(firstCandidate.verdictId, 'failed', 'Đang chờ profile rảnh; lead được giữ lại để thử tiếp')
+      releaseFirstCandidate()
+      return { sent: 0, rejected, idle: false, error: 1 }
     }
+
     const { context, page } = session
+    try {
+      const homeState = await this.warmUpFacebookHome(page, account)
+      if (homeState === 'checkpoint') {
+        this.log(`🚨 Tài khoản ${account.username} hết phiên đăng nhập -> đánh dấu CHECKPOINT`)
+        this.store.updateAccountStatus(account.id, 'CHECKPOINT')
+        this.finishVerdict(firstCandidate.verdictId, 'failed', 'Tài khoản CHECKPOINT')
+        releaseFirstCandidate()
+        return { sent: 0, rejected, idle: false, error: 1 }
+      }
+
+      let currentCandidate:
+        | { lead: ReturnType<StoreService['getLeads']>[number]; message: string; verdictId: string }
+        | null = firstCandidate
+
+      while (currentCandidate && sent < OUTREACH_MESSAGES_PER_ACCOUNT_TURN && this.outreachRunning) {
+        const candidate = currentCandidate
+        currentCandidate = null
+
+        let outcome: 'sent' | 'rejected' | 'error' | 'stop_account' = 'rejected'
+        const candidateUserKey = normalizeFacebookProfileLink(candidate.lead.authorUrl)
+        try {
+          outcome = await this.executeOutreachOnOpenPage(page, account, candidate.lead, candidate.message, candidate.verdictId, config)
+        } finally {
+          this.claimedLeadIds.delete(candidate.lead.id)
+          if (candidateUserKey) this.claimedUserKeys.delete(candidateUserKey)
+        }
+
+        if (outcome === 'sent') {
+          sent += 1
+          this.accountLastOutreachAt.set(account.id, Date.now())
+          const maxPerDay = config.maxOutreachPerDay ?? 10
+          const sentToday = this.store.getAccountDailyStats(account.id).outreachToday ?? 0
+          if (sent >= OUTREACH_MESSAGES_PER_ACCOUNT_TURN || sentToday >= maxPerDay || !this.outreachRunning) {
+            break
+          }
+          // Lướt dạo giữa người 1 và người 2 rồi lấy tiếp người 2 trong cùng phiên Chrome
+          await this.browseLikeHumanAfterChat(page, account.username, config.browseAfterOutreachSeconds ?? 50)
+          if (!this.outreachRunning) break
+
+          const nextCandidate = await this.claimAndVerifyNextLead(account, config)
+          if (nextCandidate.status === 'ready') {
+            rejected += nextCandidate.rejectedCount
+            currentCandidate = nextCandidate
+            this.log(`🔄 [${account.username}] Tiếp tục nhắn ứng viên thứ ${sent + 1}/${OUTREACH_MESSAGES_PER_ACCOUNT_TURN} trong cùng phiên rồi đổi nick khác...`)
+          } else {
+            rejected += nextCandidate.rejectedCount
+            if (nextCandidate.status === 'error') error += 1
+            break
+          }
+        } else if (outcome === 'stop_account') {
+          rejected += 1
+          break
+        } else if (outcome === 'error') {
+          error += 1
+          break
+        } else {
+          rejected += 1
+          // Nếu người vừa rồi không mở được chat (ẩn nút Nhắn tin...), thử lấy tiếp người khác trong cùng phiên
+          const nextCandidate = await this.claimAndVerifyNextLead(account, config)
+          if (nextCandidate.status === 'ready') {
+            rejected += nextCandidate.rejectedCount
+            currentCandidate = nextCandidate
+          } else {
+            rejected += nextCandidate.rejectedCount
+            if (nextCandidate.status === 'error') error += 1
+            break
+          }
+        }
+      }
+
+      if (sent > 0) {
+        await this.browseLikeHumanAfterChat(page, account.username, Math.min(35, config.browseAfterOutreachSeconds ?? 50))
+        this.log(`✅ [${account.username}] Đã xong lượt (${sent} người) -> đóng trình duyệt & nhường lượt cho tài khoản chính khác.`)
+      }
+      return { sent, rejected, idle: false, error }
+    } finally {
+      await context.close().catch(() => {})
+    }
+  }
+
+  private async executeOutreachOnOpenPage(
+    page: Page,
+    account: SocialAccount,
+    lead: ReturnType<StoreService['getLeads']>[number],
+    message: string,
+    verdictId: string,
+    config: AiConfig,
+  ): Promise<'sent' | 'rejected' | 'error' | 'stop_account'> {
+    const mode = config.outreachMode || 'dm_and_friend'
     let sentVia: 'dm' | 'comment' | null = null
 
     try {
@@ -923,20 +1276,23 @@ export class AiMessengerService {
       let hitDmLimit = false
       let friendRequested = false
 
-      // Ưu tiên 1: Nếu có link trang cá nhân thật (không ẩn danh) -> vào mở trang cá nhân
+      // Ưu tiên 1: Nếu có link trang cá nhân thật (không ẩn danh) -> đi tuần tự như người thật
       if (lead.authorUrl && lead.authorUrl.includes('facebook.com')) {
-        await page.goto(lead.authorUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
-        await sleep(randomInt(2200, 3800))
-
-        if (await this.checkLoginScreen(page)) {
+        const navState = await this.visitPostAndOpenAuthorProfile(
+          page,
+          account,
+          lead.postUrl,
+          lead.authorUrl,
+          lead.authorName,
+        )
+        if (navState === 'checkpoint') {
           this.log(`🚨 Tài khoản ${account.username} hết phiên đăng nhập -> đánh dấu CHECKPOINT`)
           this.store.updateAccountStatus(account.id, 'CHECKPOINT')
           return 'error'
         }
 
-        // Lướt nhẹ trang cá nhân 1-2 nhịp như người thật xem profile trước khi thao tác
-        await page.mouse.wheel(0, randomInt(160, 320)).catch(() => {})
-        await sleep(randomInt(900, 1600))
+        // Lướt đọc trang cá nhân 8-15 giây rồi kéo lên đầu trang mới thao tác
+        await this.readProfileNaturally(page)
 
         const isAlreadyFriend = await page
           .locator('div[role="button"], a[role="button"]')
@@ -945,20 +1301,38 @@ export class AiMessengerService {
           .isVisible({ timeout: 1500 })
           .catch(() => false)
 
-        if (config.autoAddFriendBeforeMessage !== false || mode !== 'dm_and_friend') {
+        const allowSendDm =
+          mode === 'dm_and_friend' || (mode === 'dm_friends_only' && isAlreadyFriend)
+
+        const trySendFriendRequest = async (): Promise<boolean> => {
+          if (isAlreadyFriend) return true
+          const latestAcc = this.store.getAiAccounts().find((a) => a.id === account.id)
+          if (latestAcc?.friendRequestLimitedUntil && latestAcc.friendRequestLimitedUntil > Date.now()) {
+            this.log(`🛡️ [${account.username}] Đang tạm ngưng Kết bạn 24h -> bỏ qua bước Kết bạn, vẫn nhắn tin bình thường.`)
+            return false
+          }
           const addFriendBtn = page
             .locator('div[role="button"], a[role="button"]')
             .filter({ hasText: /^Thêm bạn bè$|^Add friend$/i })
             .first()
           if (await humanClick(addFriendBtn)) {
             friendRequested = true
-            await sleep(randomInt(1400, 2400))
+            await sleep(randomInt(2200, 3800))
+            if (await this.checkSecurityWarningPopup(page, account)) {
+              return false
+            }
             this.log(`🤝 [${account.username}] Đã gửi lời mời kết bạn tới "${lead.authorName}"`)
           }
+          return true
         }
 
-        const allowSendDm =
-          mode === 'dm_and_friend' || (mode === 'dm_friends_only' && isAlreadyFriend)
+        // Với chế độ cần kết bạn trước (dm_friends_only / friend_and_comment), kết bạn trước và nghỉ 6-10s
+        if (mode !== 'dm_and_friend') {
+          await trySendFriendRequest()
+          if (friendRequested && allowSendDm) {
+            await sleep(randomInt(5500, 9500))
+          }
+        }
 
         if (allowSendDm) {
           const msgBtn = page
@@ -967,21 +1341,21 @@ export class AiMessengerService {
             .first()
 
           if (await humanClick(msgBtn)) {
-            await sleep(randomInt(2200, 3400))
+            await sleep(randomInt(2600, 4200))
             const chatInput = page.locator('div[role="textbox"][contenteditable="true"]').last()
             if (await humanClick(chatInput)) {
-              await sleep(randomInt(400, 800))
-              await humanType(page, verdict.message)
-              await sleep(randomInt(500, 950))
+              await sleep(randomInt(600, 1200))
+              await humanType(page, message)
+              await sleep(randomInt(700, 1400))
               await page.keyboard.press('Enter')
-              await sleep(randomInt(1500, 2500))
+              await sleep(randomInt(2000, 3200))
               sent = true
               sentVia = 'dm'
               const currentThreadKey = this.normalizeThreadKey(page.url())
               if (currentThreadKey.includes('/messages/t/')) {
-                this.store.recordAiSentText(currentThreadKey, verdict.message)
+                this.store.recordAiSentText(currentThreadKey, message)
               }
-              this.log(`✉️ [${account.username}] Đã nhắn tin mời việc cho "${lead.authorName}": "${verdict.message}"`)
+              this.log(`✉️ [${account.username}] Đã nhắn tin mời việc cho "${lead.authorName}": "${message}"`)
             } else {
               // Kiểm tra xem có phải Facebook vừa khoá "Tin nhắn đang chờ 24h" không
               const limitReached = await page
@@ -1012,16 +1386,22 @@ export class AiMessengerService {
           sentVia = 'dm'
           this.log(`🤝 [${account.username}] Chế độ "Chỉ nhắn Bạn bè": đã gửi Kết bạn tới "${lead.authorName}", chờ đồng ý để không dính giới hạn tin nhắn chờ.`)
         }
+
+        // Với chế độ dm_and_friend: nếu có bật kết bạn, nghỉ tự nhiên 5-9s sau khi nhắn rồi mới bấm Kết bạn
+        if (mode === 'dm_and_friend' && sent && !hitDmLimit && config.autoAddFriendBeforeMessage !== false) {
+          await sleep(randomInt(5000, 9000))
+          await trySendFriendRequest()
+        }
       }
 
       if (hitDmLimit) {
         // Giữ nguyên lead.status === 'new' để nick chính tiếp theo nhắn tiếp cho người này
         this.finishVerdict(
-          verdictRecord.id,
+          verdictId,
           'failed',
           `Nick ${account.username} hết lượt Tin nhắn chờ 24h -> đã tạm nghỉ nick này 24h & chuyển sang nick khác`,
         )
-        return 'rejected'
+        return 'stop_account'
       }
 
       // Dự phòng (hoặc chế độ friend_and_comment): Bình luận bài của chính ứng viên mời tự inbox (0% dính giới hạn tin nhắn chờ)
@@ -1038,27 +1418,27 @@ export class AiMessengerService {
         const cmtBox = page.locator('div[role="textbox"][contenteditable="true"]').first()
         if (await humanClick(cmtBox)) {
           await sleep(randomInt(400, 750))
-          await humanType(page, verdict.message)
+          await humanType(page, message)
           await sleep(randomInt(500, 900))
           await page.keyboard.press('Enter')
           await sleep(randomInt(1500, 2300))
           sent = true
           sentVia = 'comment'
-          this.log(`💬 [${account.username}] Đã bình luận mời việc bài của "${lead.authorName}": "${verdict.message}"`)
+          this.log(`💬 [${account.username}] Đã bình luận mời việc bài của "${lead.authorName}": "${message}"`)
         }
       }
 
       if (sent) {
         this.leadFailureCounts.delete(lead.id)
         this.store.updateLeadStatus(lead.id, 'contacted')
+        this.store.markFacebookUserContacted(lead.authorUrl)
         this.store.incrementAccountDailyOutreach(account.id)
-        this.finishVerdict(verdictRecord.id, sentVia === 'comment' ? 'sent_comment' : 'sent_dm')
-        await this.browseLikeHumanAfterChat(page, account.username, config.browseAfterOutreachSeconds ?? 50)
+        this.finishVerdict(verdictId, sentVia === 'comment' ? 'sent_comment' : 'sent_dm')
         return 'sent'
       } else {
         this.store.updateLeadStatus(lead.id, 'read')
-        this.log(`⚠️ Không mở được khung chat hoặc bình luận cho "${lead.authorName}", chuyển sang người tiếp sau 3 giây.`)
-        this.finishVerdict(verdictRecord.id, 'failed', 'Không mở được khung chat/bình luận (nút Nhắn tin bị ẩn hoặc bài của HR)')
+        this.log(`⚠️ Không mở được khung chat hoặc bình luận cho "${lead.authorName}", chuyển sang người tiếp.`)
+        this.finishVerdict(verdictId, 'failed', 'Không mở được khung chat/bình luận (nút Nhắn tin bị ẩn hoặc bài của HR)')
         return 'rejected'
       }
     } catch (err: any) {
@@ -1066,7 +1446,7 @@ export class AiMessengerService {
       const failures = (this.leadFailureCounts.get(lead.id) ?? 0) + 1
       this.leadFailureCounts.set(lead.id, failures)
       const shortMsg = String(err?.message || err).split('\n')[0]
-      this.finishVerdict(verdictRecord.id, 'failed', `Lỗi mạng (lần ${failures}/2): ${shortMsg}`)
+      this.finishVerdict(verdictId, 'failed', `Lỗi mạng (lần ${failures}/2): ${shortMsg}`)
       if (failures >= 2) {
         this.store.updateLeadStatus(lead.id, 'read')
         this.leadFailureCounts.delete(lead.id)
@@ -1075,8 +1455,6 @@ export class AiMessengerService {
         this.log(`⚠️ Lỗi mở trang "${lead.authorName}" (lần ${failures}/2), sẽ thử lại: ${shortMsg}`)
       }
       return 'error'
-    } finally {
-      await context.close().catch(() => {})
     }
   }
 }

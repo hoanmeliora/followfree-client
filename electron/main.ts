@@ -1205,6 +1205,23 @@ function setupIpcHandlers(
     if (!workerService) return { success: false, error: 'WorkerService chưa sẵn sàng' }
     return await workerService.openAccountBrowser(id, 'https://www.facebook.com/messages/t/')
   })
+  ipcMain.handle('ai:getInboxItems', async () => storeService.getAiInboxItems())
+  ipcMain.handle('ai:markInboxRead', async (_e, threadKey: string) => {
+    storeService.markAiInboxRead(threadKey)
+    return { success: true }
+  })
+  ipcMain.handle('ai:clearInboxItems', async () => {
+    storeService.clearAiInboxItems()
+    return { success: true }
+  })
+  ipcMain.handle(
+    'ai:openInboxThread',
+    async (_e, { accountId, threadUrl, threadKey }: { accountId: string; threadUrl: string; threadKey: string }) => {
+      if (!workerService) return { success: false, error: 'WorkerService chưa sẵn sàng' }
+      storeService.markAiInboxRead(threadKey)
+      return await workerService.openAccountBrowser(accountId, threadUrl)
+    },
+  )
 
   const parseFacebookViaOrCookieAccounts = (
     rawInput: string,

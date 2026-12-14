@@ -24,6 +24,22 @@ export function getRestrictionCooldownMs(restrictCount: number): number {
   return RESTRICTION_COOLDOWNS_MS[index]
 }
 
+/** Normalizes a Facebook profile/group-member URL into a clean canonical profile link. */
+export function normalizeFacebookProfileLink(authorUrl?: string): string | null {
+  const raw = (authorUrl || '').trim()
+  if (!raw || !raw.includes('facebook.com')) return null
+  const groupUserMatch = raw.match(/\/groups\/[^/]+\/user\/(\d+)/i)
+  if (groupUserMatch) return `https://www.facebook.com/profile.php?id=${groupUserMatch[1]}`
+  const profileIdMatch = raw.match(/[?&]id=(\d+)/i)
+  if (profileIdMatch) return `https://www.facebook.com/profile.php?id=${profileIdMatch[1]}`
+  const cleaned = raw.split('?')[0].split('#')[0].replace(/\/+$/, '').toLowerCase()
+  const pathMatch = cleaned.match(/facebook\.com\/([^/]+)$/i)
+  if (pathMatch && !['groups', 'watch', 'profile.php', 'messages', 'share', 'reel'].includes(pathMatch[1])) {
+    return `https://www.facebook.com/${pathMatch[1]}`
+  }
+  return cleaned
+}
+
 export interface AccountDailyStats {
   dayKey: string
   postsToday: number
@@ -57,6 +73,7 @@ export interface SocialAccount {
   restrictedAt?: number // Lưu thời điểm bị cấm đăng để có thể thử lại sau cooldown
   restrictCount?: number // Số lần bị hạn chế liên tiếp, dùng để tăng dần thời gian chờ
   dmLimitedUntil?: number // Thời điểm hết hạn tạm nghỉ do đạt giới hạn tin nhắn chờ 24h trên Facebook
+  friendRequestLimitedUntil?: number // Thời điểm hết hạn tạm ngưng gửi lời mời kết bạn (vẫn nhắn tin bình thường)
   messengerPin?: string // PIN khôi phục lịch sử Messenger, lưu riêng theo tài khoản
 }
 
@@ -217,6 +234,17 @@ export interface CandidateCareItem {
 
 export type AiVerdictOutcome = 'rejected' | 'pending' | 'sent_dm' | 'sent_comment' | 'failed'
 
+export interface AiInboxItem {
+  threadKey: string
+  threadUrl: string
+  accountId: string
+  accountUsername: string
+  candidateName: string
+  lastMessage: string
+  status: 'unread' | 'ai_replied' | 'owner_needed' | 'read'
+  updatedAt: number
+}
+
 export interface AiVerdictRecord {
   id: string
   createdAt: number
@@ -241,6 +269,7 @@ export interface AiBackupPayload {
   aiFaqItems: AiFaqItem[]
   aiPausedThreads: Record<string, AiPausedThread>
   aiCareCandidates?: CandidateCareItem[]
+  contactedFacebookUsers?: string[]
 }
 
 export interface DiscoveredPage {
@@ -730,6 +759,19 @@ export class StoreService {
     }
   }
 
+  markAiAccountFriendLimited(id: string, hours = 24): void {
+    const accounts = this.getAiAccounts()
+    const index = accounts.findIndex((a) => a.id === id)
+    if (index !== -1) {
+      if (hours <= 0) {
+        delete accounts[index].friendRequestLimitedUntil
+      } else {
+        accounts[index].friendRequestLimitedUntil = Date.now() + hours * 60 * 60 * 1000
+      }
+      this.saveAiAccounts(accounts)
+    }
+  }
+
   updateAiAccountCookie(id: string, cookieData: string): void {
     const accounts = this.getAiAccounts()
     const index = accounts.findIndex((a) => a.id === id)
@@ -1067,7 +1109,7 @@ export class StoreService {
       activeStartHour: 8,
       activeEndHour: 21,
       browseAfterOutreachSeconds: 50,
-      maxConcurrentOutreach: 3,
+      maxConcurrentOutreach: 1,
     }
     return { ...defaults, ...((this.store as any).get('aiConfig') ?? {}) }
   }
@@ -1251,6 +1293,7 @@ export class StoreService {
       aiFaqItems: this.getAiFaqItems(),
       aiPausedThreads: this.getAiPausedThreads(),
       aiCareCandidates: this.getAiCareCandidates(),
+      contactedFacebookUsers: this.getContactedFacebookLinks(),
     }
   }
 
@@ -1274,6 +1317,14 @@ export class StoreService {
     }
     if (Array.isArray(payload.aiCareCandidates)) {
       ;(this.store as any).set('aiCareCandidates', payload.aiCareCandidates)
+    }
+    if (payload.contactedFacebookUsers) {
+      const existing = this.getContactedFacebookLinks()
+      const incoming = Array.isArray(payload.contactedFacebookUsers)
+        ? payload.contactedFacebookUsers
+        : Object.keys(payload.contactedFacebookUsers)
+      const merged = Array.from(new Set([...existing, ...incoming.map((u) => normalizeFacebookProfileLink(u) || u).filter(Boolean)]))
+      ;(this.store as any).set('contactedFacebookUsers', merged.slice(-10000))
     }
     return { success: true }
   }
@@ -1404,5 +1455,57 @@ export class StoreService {
       if (list.length > 5000) list.shift()
       ;(this.store as any).set('repliedThreadPosts', list)
     }
+  }
+
+  // --- Unified Notification Table across all main AI accounts ---
+  getAiInboxItems(): AiInboxItem[] {
+    const list = ((this.store as any).get('aiInboxItems') as AiInboxItem[]) ?? []
+    return [...list].sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  upsertAiInboxItem(item: AiInboxItem): void {
+    if (!item.threadKey) return
+    const list = this.getAiInboxItems().filter((x) => x.threadKey !== item.threadKey)
+    list.unshift(item)
+    ;(this.store as any).set('aiInboxItems', list.slice(0, 80))
+  }
+
+  markAiInboxRead(threadKey: string): void {
+    if (!threadKey) return
+    const list = this.getAiInboxItems().map((x) =>
+      x.threadKey === threadKey ? { ...x, status: 'read' as const } : x,
+    )
+    ;(this.store as any).set('aiInboxItems', list)
+  }
+
+  clearAiInboxItems(): void {
+    ;(this.store as any).set('aiInboxItems', [])
+  }
+
+  // --- Cross-group per-person outreach deduplication ---
+  getContactedFacebookLinks(): string[] {
+    const stored = (this.store as any).get('contactedFacebookUsers')
+    if (Array.isArray(stored)) return stored
+    if (stored && typeof stored === 'object') {
+      return Object.keys(stored)
+    }
+    return []
+  }
+
+  isFacebookUserContacted(authorUrl?: string): boolean {
+    const link = normalizeFacebookProfileLink(authorUrl)
+    if (!link) return false
+    return this.getContactedFacebookLinks().includes(link)
+  }
+
+  markFacebookUserContacted(authorUrl?: string): void {
+    const link = normalizeFacebookProfileLink(authorUrl)
+    if (!link) return
+    const list = this.getContactedFacebookLinks()
+    if (list.includes(link)) return
+    list.push(link)
+    if (list.length > 10000) list.splice(0, list.length - 10000)
+    ;(this.store as any).set('contactedFacebookUsers', list)
+    this.scheduleDriveBackup()
   }
 }

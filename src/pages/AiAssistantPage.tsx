@@ -64,6 +64,17 @@ interface PendingQuestion {
   status: 'pending' | 'answered' | 'dismissed'
 }
 
+interface InboxItem {
+  threadKey: string
+  threadUrl: string
+  accountId: string
+  accountUsername: string
+  candidateName: string
+  lastMessage: string
+  status: 'unread' | 'ai_replied' | 'owner_needed' | 'read'
+  updatedAt: number
+}
+
 interface PausedThread {
   threadKey: string
   threadUrl: string
@@ -133,7 +144,7 @@ export function AiAssistantPage() {
     activeStartHour: 8,
     activeEndHour: 21,
     browseAfterOutreachSeconds: 50,
-    maxConcurrentOutreach: 3,
+    maxConcurrentOutreach: 1,
   outreachIntroOnly: true,
     outreachMode: 'dm_and_friend',
     outreachGreetingTemplate: 'Em chào {xung_ho} ạ, {xung_ho} đang tìm việc làm có phải không ạ?',
@@ -169,6 +180,7 @@ export function AiAssistantPage() {
   const [aiLogs, setAiLogs] = useState<Array<{ time: string; message: string }>>([])
 
   const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([])
+  const [inboxItems, setInboxItems] = useState<InboxItem[]>([])
   const [pausedThreads, setPausedThreads] = useState<PausedThread[]>([])
   const [faqItems, setFaqItems] = useState<FaqItem[]>([])
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({})
@@ -240,16 +252,18 @@ export function AiAssistantPage() {
   }
 
   const refreshLearningData = async () => {
-    const [pending, paused, faqs, cares] = await Promise.all([
+    const [pending, paused, faqs, cares, inbox] = await Promise.all([
       window.electronAPI?.aiGetPendingQuestions?.(),
       window.electronAPI?.aiGetPausedThreads?.(),
       window.electronAPI?.aiGetFaqItems?.(),
       window.electronAPI?.aiGetCareCandidates?.(),
+      window.electronAPI?.aiGetInboxItems?.(),
     ])
     if (Array.isArray(pending)) setPendingQuestions(pending.filter((p) => p.status === 'pending'))
     if (Array.isArray(paused)) setPausedThreads(paused)
     if (Array.isArray(faqs)) setFaqItems(faqs)
     if (Array.isArray(cares)) setCareCandidates(cares)
+    if (Array.isArray(inbox)) setInboxItems(inbox)
   }
 
   useEffect(() => {
@@ -293,7 +307,7 @@ export function AiAssistantPage() {
             activeStartHour: savedConfig.activeStartHour ?? 8,
             activeEndHour: savedConfig.activeEndHour ?? 21,
             browseAfterOutreachSeconds: savedConfig.browseAfterOutreachSeconds ?? 50,
-            maxConcurrentOutreach: savedConfig.maxConcurrentOutreach ?? 3,
+            maxConcurrentOutreach: savedConfig.maxConcurrentOutreach ?? 1,
             ownerNotifyUrl: savedConfig.ownerNotifyUrl || '',
             pauseReplyMessage: savedConfig.pauseReplyMessage || '',
             outreachIntroOnly: savedConfig.outreachIntroOnly ?? true,
@@ -1770,8 +1784,8 @@ export function AiAssistantPage() {
                   min={1}
                   max={5}
                   disabled={outreachRunning}
-                  value={config.maxConcurrentOutreach ?? 3}
-                  onChange={(e) => setConfig({ ...config, maxConcurrentOutreach: Math.max(1, Math.min(5, parseInt(e.target.value, 10) || 3)) })}
+                  value={config.maxConcurrentOutreach ?? 1}
+                  onChange={(e) => setConfig({ ...config, maxConcurrentOutreach: Math.max(1, Math.min(5, parseInt(e.target.value, 10) || 1)) })}
                 />
               </div>
               <div className="ai-form-group" style={{ margin: 0 }}>
@@ -1941,6 +1955,123 @@ export function AiAssistantPage() {
                 {replyRunning ? '⏹️ Dừng AI Trực Messenger' : '▶️ Bật AI Trực Messenger'}
               </button>
             </div>
+          </div>
+
+          <div className="ai-card" style={{ marginBottom: '16px', borderLeft: '4px solid #7c3aed' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '10px' }}>
+              <div>
+                <h3 style={{ margin: '0 0 4px 0' }}>
+                  📬 Bảng Gom Tin Nhắn Mới Từ Các Nick Chính ({inboxItems.filter((i) => i.status === 'unread' || i.status === 'owner_needed').length} cần chú ý)
+                </h3>
+                <p className="ai-hint" style={{ margin: 0 }}>
+                  Gom gọn ứng viên vừa nhắn về 1 chỗ khi AI Trực Messenger xoay vòng qua các nick chính. Bấm &quot;Mở ngay đoạn chat&quot; để vào thẳng nick đó trả lời tay.
+                </p>
+              </div>
+              {inboxItems.length > 0 && (
+                <button
+                  type="button"
+                  className="ai-btn-secondary"
+                  style={{ padding: '6px 12px', fontSize: '12px' }}
+                  onClick={async () => {
+                    await window.electronAPI?.aiClearInboxItems?.()
+                    setInboxItems([])
+                  }}
+                >
+                  🗑️ Xoá danh sách
+                </button>
+              )}
+            </div>
+
+            {inboxItems.length === 0 ? (
+              <div style={{ padding: '14px', background: '#f8fafc', borderRadius: '8px', border: '1px dashed #cbd5e1', color: '#64748b', fontSize: '13px', textAlign: 'center' }}>
+                Chưa ghi nhận tin nhắn mới nào từ các nick chính. Bật &quot;AI Trực Messenger&quot; để hệ thống tự gom về đây.
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '340px', overflowY: 'auto' }}>
+                {inboxItems.map((item) => {
+                  const statusInfo: Record<InboxItem['status'], { label: string; bg: string; fg: string }> = {
+                    unread: { label: '🔴 Mới chưa đọc', bg: '#fee2e2', fg: '#991b1b' },
+                    owner_needed: { label: '🙋 Chờ Chủ trả lời', bg: '#fef3c7', fg: '#92400e' },
+                    ai_replied: { label: '🤖 AI đã trả lời', bg: '#dcfce7', fg: '#166534' },
+                    read: { label: '✓ Đã xem', bg: '#f1f5f9', fg: '#475569' },
+                  }
+                  const st = statusInfo[item.status]
+                  return (
+                    <div
+                      key={item.threadKey}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '12px',
+                        padding: '10px 12px',
+                        borderRadius: '8px',
+                        background: item.status === 'unread' || item.status === 'owner_needed' ? '#ffffff' : '#f8fafc',
+                        border: '1px solid #e2e8f0',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ flex: '1 1 320px', minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '4px' }}>
+                          <span style={{ fontWeight: 700, fontSize: '13px', color: '#0f172a' }}>{item.candidateName}</span>
+                          <span style={{ fontSize: '11px', fontWeight: 600, padding: '2px 8px', borderRadius: '999px', background: '#e0f2fe', color: '#0369a1' }}>
+                            Nick: {item.accountUsername}
+                          </span>
+                          <span style={{ fontSize: '11px', fontWeight: 700, padding: '2px 8px', borderRadius: '999px', background: st.bg, color: st.fg }}>
+                            {st.label}
+                          </span>
+                          <span style={{ fontSize: '11px', color: '#64748b' }}>
+                            {new Date(item.updatedAt).toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '13px', color: '#334155', wordBreak: 'break-word' }}>
+                          “{item.lastMessage}”
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+                        {item.status !== 'read' && (
+                          <button
+                            type="button"
+                            className="ai-btn-secondary"
+                            style={{ padding: '6px 10px', fontSize: '12px' }}
+                            onClick={async () => {
+                              await window.electronAPI?.aiMarkInboxRead?.(item.threadKey)
+                              setInboxItems((prev) =>
+                                prev.map((x) => (x.threadKey === item.threadKey ? { ...x, status: 'read' } : x)),
+                              )
+                            }}
+                          >
+                            ✓ Đã xem
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="ai-btn-primary"
+                          style={{ padding: '6px 12px', fontSize: '12px', margin: 0, background: '#2563eb' }}
+                          onClick={async () => {
+                            const res = await window.electronAPI?.aiOpenInboxThread?.({
+                              accountId: item.accountId,
+                              threadUrl: item.threadUrl,
+                              threadKey: item.threadKey,
+                            })
+                            if (res && !res.success) {
+                              setSaveMessage({ text: res.error || 'Tài khoản này đang bận, thử lại sau vài giây!', kind: 'error' })
+                              setTimeout(() => setSaveMessage(null), 3500)
+                              return
+                            }
+                            setInboxItems((prev) =>
+                              prev.map((x) => (x.threadKey === item.threadKey ? { ...x, status: 'read' } : x)),
+                            )
+                          }}
+                        >
+                          💬 Mở ngay đoạn chat
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
           </div>
 
           <div className="ai-card" style={{ marginBottom: '16px' }}>

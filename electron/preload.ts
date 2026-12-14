@@ -116,6 +116,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   aiImportAccount: (rawInput: string) => ipcRenderer.invoke('ai:importAccount', rawInput),
   aiOpenAccountBrowser: (id: string) => ipcRenderer.invoke('ai:openAccountBrowser', id),
   aiDebugOpenMessenger: (id: string) => ipcRenderer.invoke('ai:debugOpenMessenger', id),
+  aiGetInboxItems: () => ipcRenderer.invoke('ai:getInboxItems'),
+  aiMarkInboxRead: (threadKey: string) => ipcRenderer.invoke('ai:markInboxRead', threadKey),
+  aiClearInboxItems: () => ipcRenderer.invoke('ai:clearInboxItems'),
+  aiOpenInboxThread: (data: { accountId: string; threadUrl: string; threadKey: string }) =>
+    ipcRenderer.invoke('ai:openInboxThread', data),
   aiUpdateAccountProxy: (id: string, proxy: string) => ipcRenderer.invoke('ai:updateAccountProxy', { id, proxy }),
   aiUpdateMessengerPin: (id: string, pin: string) => ipcRenderer.invoke('ai:updateMessengerPin', { id, pin }),
   aiRemoveAccount: (id: string) => ipcRenderer.invoke('ai:removeAccount', id),

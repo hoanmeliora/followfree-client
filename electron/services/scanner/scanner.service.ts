@@ -1136,6 +1136,23 @@ export function evaluateCandidateComment(
 export class ScannerService {
   private timer: NodeJS.Timeout | null = null
   private cycleInProgress = false
+  private offHoursLogged = false
+
+  private isWithinActiveHours(): boolean {
+    const aiCfg = this.store.getAiConfig()
+    if (aiCfg.activeHoursEnabled === false) return true
+    const startHour = Math.max(0, Math.min(23, Math.floor(aiCfg.activeStartHour ?? 8)))
+    const endHour = Math.max(1, Math.min(24, Math.floor(aiCfg.activeEndHour ?? 21)))
+    if (startHour === endHour) return true
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date())
+    const hour = Number(parts.find((p) => p.type === 'hour')?.value || 0)
+    return startHour < endHour ? hour >= startHour && hour < endHour : hour >= startHour || hour < endHour
+  }
   private quickScanGroupIndex = 0 // Xoay vòng nhóm khi quét luân phiên
   private currentContext: BrowserContext | null = null
   private keywordGroupCache = new Map<string, { urls: string[]; cachedAt: number }>()
@@ -1275,6 +1292,16 @@ export class ScannerService {
 
   private async runCycle(): Promise<void> {
     if (!this.isRunning()) return
+    if (!this.isWithinActiveHours()) {
+      if (!this.offHoursLogged) {
+        const aiCfg = this.store.getAiConfig()
+        this.log(`🌙 Ngoài khung giờ hoạt động (${aiCfg.activeStartHour ?? 8}h–${aiCfg.activeEndHour ?? 21}h), Săn UV tạm nghỉ cho an toàn...`)
+        this.offHoursLogged = true
+      }
+      this.scheduleNext(60_000)
+      return
+    }
+    this.offHoursLogged = false
     const configuredMinutes = this.store.getScannerConfig().intervalMinutes
 
     // Chế độ chạy liên tục: nếu cấu hình <= 3 phút thì nghỉ ngẫu nhiên từ 1 đến 3 phút (60s - 180s)

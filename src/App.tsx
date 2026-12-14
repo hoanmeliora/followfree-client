@@ -145,6 +145,10 @@ declare global {
       aiImportAccount?: (rawInput: string) => Promise<{ success: boolean; added: number; accounts?: any[]; error?: string }>
       aiOpenAccountBrowser?: (id: string) => Promise<{ success: boolean; error?: string }>
       aiDebugOpenMessenger?: (id: string) => Promise<{ success: boolean; error?: string; unreadCount?: number }>
+      aiGetInboxItems?: () => Promise<any[]>
+      aiMarkInboxRead?: (threadKey: string) => Promise<{ success: boolean }>
+      aiClearInboxItems?: () => Promise<{ success: boolean }>
+      aiOpenInboxThread?: (data: { accountId: string; threadUrl: string; threadKey: string }) => Promise<{ success: boolean; error?: string }>
       aiUpdateAccountProxy?: (id: string, proxy: string) => Promise<{ success: boolean; account?: any }>
       aiUpdateMessengerPin?: (id: string, pin: string) => Promise<{ success: boolean }>
       aiRemoveAccount?: (id: string) => Promise<{ success: boolean }>

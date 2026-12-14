@@ -23,14 +23,17 @@ import {
 const SERVER_URL = process.env.SERVER_URL || 'https://followfree-server.onrender.com'
 const HEARTBEAT_INTERVAL_MS = 30_000
 const TASK_COOLDOWN_MS = 10 * 60_000
-const MAX_ACTIVE_PROFILES = 3
+const MAX_ACTIVE_PROFILES = 4
+const MAX_PARALLEL_GROUP_POST_THREADS = 1
 
-function isAutomationWindowOpen(): boolean {
+function isAutomationWindowOpen(config?: { activeHoursEnabled?: boolean; activeStartHour?: number; activeEndHour?: number }): boolean {
+  if (config?.activeHoursEnabled === false) return true
+  const startHour = Math.max(0, Math.min(23, Math.floor(config?.activeStartHour ?? 8)))
+  const endHour = Math.max(1, Math.min(24, Math.floor(config?.activeEndHour ?? 21)))
+  if (startHour === endHour) return true
   const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date())
   const hour = Number(parts.find((p) => p.type === 'hour')?.value || 0)
-  const minute = Number(parts.find((p) => p.type === 'minute')?.value || 0)
-  const current = hour * 60 + minute
-  return [[8, 9], [10, 11], [13, 14], [15, 16], [18, 19], [20, 21]].some(([start, end]) => current >= start * 60 && current < end * 60)
+  return startHour < endHour ? hour >= startHour && hour < endHour : hour >= startHour || hour < endHour
 }
 
 interface TaskPayload {
@@ -76,6 +79,7 @@ export class WorkerService {
   private cancelledCampaignIds: Set<string> = new Set()
   private activeTaskContext: BrowserContext | null = null
   private activeProfileIds: Set<string> = new Set()
+  private readonly windowSlotByAccount = new Map<string, number>()
   private activePlatformFilter: string | null = null
   private groupPostExecuting = false
   private groupTurnsInFlight = 0
@@ -499,12 +503,18 @@ export class WorkerService {
   }
 
   private pickParallelAccount(): { account: any; slot: number } | null {
-    const roster = this.facebookRoster()
-    if (roster.length === 0) return null
+    const baseRoster = this.facebookRoster()
+    if (baseRoster.length === 0) return null
+    // Ưu tiên nick ít bài đăng hôm nay nhất & nghỉ lâu nhất (tính cả thời điểm quét bài) để 10-30 nick xoay đều
+    const roster = [...baseRoster].sort((a, b) => {
+      const sA = this.store.getAccountDailyStats(a.id)
+      const sB = this.store.getAccountDailyStats(b.id)
+      if (sA.postsToday !== sB.postsToday) return sA.postsToday - sB.postsToday
+      return (sA.lastActiveAt ?? 0) - (sB.lastActiveAt ?? 0)
+    })
     const dailyLimit = this.store.getSettings().maxPostsPerAccountPerDay ?? 8
     const now = Date.now()
-    for (let step = 0; step < roster.length; step++) {
-      const index = (this.groupRosterCursor + step) % roster.length
+    for (let index = 0; index < roster.length; index++) {
       const account = roster[index]
       if (this.runningGroupAccountIds.has(account.id) || this.activeProfileIds.has(account.id)) continue
       if ((this.accountRestUntil.get(account.id) || 0) > now) continue
@@ -561,12 +571,12 @@ export class WorkerService {
       this.finishGroupWaveIfIdle()
       return
     }
-    if (!isAutomationWindowOpen()) {
+    if (!isAutomationWindowOpen(this.store.getAiConfig())) {
       this.scheduleGroupPump(60_000)
       return
     }
 
-    while (this.groupTurnsInFlight < MAX_ACTIVE_PROFILES && this.groupPool.size > 0) {
+    while (this.groupTurnsInFlight < MAX_PARALLEL_GROUP_POST_THREADS && this.groupPool.size > 0) {
       const picked = this.pickParallelAccount()
       if (!picked) {
         const dailyLimit = this.store.getSettings().maxPostsPerAccountPerDay ?? 8
@@ -1139,7 +1149,12 @@ export class WorkerService {
       await new Promise((resolve) => setTimeout(resolve, 750))
     }
     this.activeProfileIds.add(accountId)
-    const { app } = require('electron')
+    const usedSlots = new Set(this.windowSlotByAccount.values())
+    let slot = 0
+    while (usedSlots.has(slot)) slot += 1
+    this.windowSlotByAccount.set(accountId, slot)
+
+    const { app, screen } = require('electron')
     const path = require('path')
     const fs = require('fs')
 
@@ -1205,11 +1220,29 @@ export class WorkerService {
       launchArgs.push('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
     }
 
+    if (!isHeadless) {
+      try {
+        const workArea = screen.getPrimaryDisplay().workArea
+        const cols = 3
+        const colW = Math.max(360, Math.floor(workArea.width / cols))
+        const colIdx = slot % cols
+        const rowOffset = slot >= cols ? 36 : 0
+        const winX = workArea.x + colIdx * colW
+        const winY = workArea.y + rowOffset
+        const winW = colIdx === cols - 1 ? Math.max(360, workArea.width - colW * (cols - 1)) : colW
+        const winH = Math.max(520, workArea.height - rowOffset)
+        launchArgs.push(`--window-position=${winX},${winY}`, `--window-size=${winW},${winH}`)
+      } catch {
+        // Fallback to default window sizing if Electron screen is unavailable
+      }
+    }
+
     const contextOptions: any = {
       headless: isHeadless,
       colorScheme: 'light',
-      viewport: fingerprint.viewport,
-      deviceScaleFactor: fingerprint.deviceScaleFactor,
+      ...(isHeadless
+        ? { viewport: fingerprint.viewport, deviceScaleFactor: fingerprint.deviceScaleFactor }
+        : { viewport: null }),
       locale: 'vi-VN',
       timezoneId: fingerprint.timezoneId,
       userAgent: fingerprint.userAgent,
@@ -1241,11 +1274,11 @@ export class WorkerService {
       `[OmniProfile] Mở profile "${account?.username || accountId}" | OS=${fingerprint.osName} | GPU=${fingerprint.webglVendor} | VP=${fingerprint.viewport.width}x${fingerprint.viewport.height} | Proxy=${effectiveProxy ? (accountProxy?.display || effectiveProxy.server) : 'Direct'}`,
     )
 
-    this.activeProfileIds.add(accountId)
     try {
       const context = await chromium.launchPersistentContext(profilePath, contextOptions)
       context.on('close', () => {
         this.activeProfileIds.delete(accountId)
+        this.windowSlotByAccount.delete(accountId)
       })
 
       // Inject lớp Anti-Detect (Canvas, WebGL, Audio, ClientHints, Screen) đồng bộ theo Profile ID
@@ -1264,6 +1297,7 @@ export class WorkerService {
       return { context, page }
     } catch (err) {
       this.activeProfileIds.delete(accountId)
+      this.windowSlotByAccount.delete(accountId)
       throw err
     }
   }
