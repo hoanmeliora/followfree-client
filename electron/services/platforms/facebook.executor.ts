@@ -16,6 +16,7 @@ export class FacebookExecutor implements IPlatformExecutor {
   private accountPageState: Record<string, { mainAccountName: string | null, pageIndex: number, tasksDone: number, maxTasks: number, pageCount?: number }> = {};
 
   private scannerService?: any;
+  private groupJoinAnswerer?: (question: string) => Promise<string | null>
 
   constructor(
     private readonly automationService: AutomationService,
@@ -28,6 +29,10 @@ export class FacebookExecutor implements IPlatformExecutor {
 
   setScannerService(scanner: any) {
     this.scannerService = scanner;
+  }
+
+  setGroupJoinAnswerer(answerer: (question: string) => Promise<string | null>): void {
+    this.groupJoinAnswerer = answerer
   }
 
   async performAction(page: Page, task: any, account?: any, shouldStop?: () => boolean): Promise<boolean | string> {
@@ -66,6 +71,9 @@ export class FacebookExecutor implements IPlatformExecutor {
 
         case 'POST_GROUP':
           return await this.postToGroup(page, task, accountId, shouldStop)
+
+        case 'JOIN_GROUPS':
+          return await this.joinGroupsFromList(page, task, accountId, shouldStop)
 
         case 'COMMENT':
           console.warn('[Facebook] COMMENT chưa được implement')
@@ -1416,25 +1424,52 @@ export class FacebookExecutor implements IPlatformExecutor {
   }
 
   private async postToGroup(page: Page, task: any, accountId: string = 'default', shouldStop?: () => boolean): Promise<boolean | string> {
+    let scanAfterPost = false
+    let skipTrailingScan = false
+    let groups: string[] = []
+    const sharedPool = (task as any).__groupPool as { size: number; claim(): string | undefined; pushFront(items: string[]): void } | undefined
+    const releaseUnpostedGroups = () => {
+      if (!sharedPool || groups.length === 0) return
+      sharedPool.pushFront(groups)
+      groups = []
+    }
+    const scanThreeGroups = async (accountSlot: number) => {
+      if (!this.scannerService?.scanQuicklyWithPage || shouldStop?.() || page.isClosed()) return
+      try {
+        console.log(`[Facebook] 🔍 Nick #${accountSlot} quét 3 nhóm săn khách...`)
+        const found = await this.scannerService.scanQuicklyWithPage(page, 3)
+        console.log(`[Facebook] 🔍 Nick #${accountSlot} quét xong 3 nhóm${typeof found === 'number' ? `, ${found} khách mới` : ''}.`)
+      } catch (scanErr) {
+        console.warn('[Facebook] Lỗi quét 3 nhóm:', scanErr)
+      }
+    }
+
     try {
       console.log(`[Facebook] Bắt đầu tác vụ POST_GROUP...`);
       const campaignMeta = task.campaign.metadata || {};
       const taskMeta = task.metadata || {};
       console.log('[Facebook] Debug taskMeta:', JSON.stringify(taskMeta));
       
-      // Lấy danh sách nhóm còn lại (nếu được bàn giao từ nick trước) hoặc danh sách ban đầu
-      let groups = [...(taskMeta.remainingGroups || taskMeta.groupIds || taskMeta.schedule?.groupIds || campaignMeta.schedule?.groupIds || [])];
-      if (taskMeta.remainingGroups) {
-          delete taskMeta.remainingGroups;
-      }
-      // Fallback cho các task cũ đã được tạo ra trước khi cập nhật logic băm nhỏ
-      if (!groups || groups.length === 0) {
-          if (taskMeta.groupId) {
-              groups = [taskMeta.groupId];
-          } else {
-              console.error('[Facebook] Không có danh sách nhóm để đăng bài trong Task này.');
-              return false;
+      // Kho nhóm dùng chung khi 3 nick chạy cùng lúc. Mỗi vòng chỉ lấy 1 nhóm để nick khác không đăng trùng.
+      if (sharedPool) {
+          groups = []
+      } else {
+          groups = [...(taskMeta.remainingGroups || taskMeta.groupIds || taskMeta.schedule?.groupIds || campaignMeta.schedule?.groupIds || [])];
+          if (taskMeta.remainingGroups) {
+              delete taskMeta.remainingGroups;
           }
+          if (!groups || groups.length === 0) {
+              if (taskMeta.groupId) {
+                  groups = [taskMeta.groupId];
+              } else {
+                  console.error('[Facebook] Không có danh sách nhóm để đăng bài trong Task này.');
+                  return false;
+              }
+          }
+      }
+      if (sharedPool && sharedPool.size === 0) {
+          console.log('[Facebook] Kho nhóm dùng chung đã hết.');
+          return true;
       }
 
       const postData = campaignMeta.postData || taskMeta.postData || {};
@@ -1450,7 +1485,14 @@ export class FacebookExecutor implements IPlatformExecutor {
       const shouldRandomizeHash = settings?.randomizeMediaHash !== false;
       // Mỗi lượt chỉ đăng ngẫu nhiên 2-5 bài rồi nhường sang nick tiếp theo để tự nhiên như người thật
       const maxPostsThisTurn = Math.floor(Math.random() * 4) + 2;
-      console.log(`[Facebook] 🎲 Lượt này đăng tối đa ${maxPostsThisTurn} bài (ngẫu nhiên 2–5 bài/lượt) trước khi xoay sang nick khác.`);
+      const accountSlot = Math.max(1, Number(taskMeta.accountSlot) || 1);
+      const scanFirst = accountSlot % 2 === 1;
+      scanAfterPost = !scanFirst;
+      console.log(`[Facebook] 🎲 Nick #${accountSlot} (${scanFirst ? 'lẻ: quét 3 nhóm rồi đăng' : 'chẵn: đăng rồi quét 3 nhóm'}) — tối đa ${maxPostsThisTurn} bài (ngẫu nhiên 2–5) rồi nghỉ nhường nick sau.`);
+
+      if (scanFirst) {
+        await scanThreeGroups(accountSlot);
+      }
 
       // Làm ấm phiên (Pre-Warming) trên News Feed trước khi vào nhóm đăng bài
       if (!shouldStop?.() && !page.isClosed()) {
@@ -1465,16 +1507,22 @@ export class FacebookExecutor implements IPlatformExecutor {
       let publishedCount = 0;
       let skippedByCooldownCount = 0;
 
-      while (groups.length > 0) {
+      while ((sharedPool ? sharedPool.size + groups.length : groups.length) > 0) {
+          if (publishedCount >= maxPostsThisTurn) break
           if (shouldStop?.() || page.isClosed()) {
               console.log('[Facebook] Đã nhận lệnh dừng lịch trình Auto Post.');
               return false;
+          }
+          if (sharedPool && groups.length === 0) {
+              const nextGroup = sharedPool.claim();
+              if (!nextGroup) break;
+              groups.push(nextGroup);
           }
           if (maxPostsPerDay > 0 && this.store) {
               const accStats = this.store.getAccountDailyStats(accountId);
               if (accStats.postsToday >= maxPostsPerDay) {
                   console.log(`[Facebook] 🛡️ Tài khoản ${accountId} đã chạm giới hạn ${accStats.postsToday}/${maxPostsPerDay} bài/ngày để chống ban. Kết thúc lượt của nick này.`);
-                  if (groups.length > 0) {
+                  if (!sharedPool && groups.length > 0) {
                       task.metadata = { ...(task.metadata || {}), remainingGroups: [...groups] };
                   }
                   break;
@@ -1539,7 +1587,7 @@ export class FacebookExecutor implements IPlatformExecutor {
               throw new Error('CHECKPOINT');
           }
 
-          // --- KIỂM TRA & TỰ ĐỘNG THAM GIA NHÓM ---
+          // Chế độ đăng chỉ tiếp tục trong nhóm mà tài khoản đã là thành viên.
           const membershipState = await page.evaluate(() => {
             const btns = Array.from(document.querySelectorAll('div[role="button"]'));
             for (const btn of btns) {
@@ -1552,50 +1600,12 @@ export class FacebookExecutor implements IPlatformExecutor {
             return 'UNKNOWN';
           });
 
-          if (membershipState === 'PENDING') {
-            console.log('[Facebook] Nhóm đang chờ phê duyệt, bỏ qua...');
+          if (membershipState !== 'JOINED') {
+            console.log(`[Facebook] Tài khoản chưa là thành viên (${membershipState}), bỏ qua nhóm; hãy gửi yêu cầu tham gia riêng trước.`);
             groups.splice(currentIndex, 1);
             continue;
           }
-
-          if (membershipState === 'NOT_JOINED' || membershipState === 'UNKNOWN') {
-            console.log('[Facebook] Có vẻ chưa tham gia nhóm. Thử bấm Tham gia...');
-            const clickedJoin = await page.evaluate(() => {
-              const btns = Array.from(document.querySelectorAll('div[role="button"], span[role="button"], [aria-label]'));
-              for (const btn of btns) {
-                const aria = (btn.getAttribute('aria-label') || '').toLowerCase();
-                const txt = (btn.textContent || '').toLowerCase().trim();
-                if (aria === 'tham gia nhóm' || aria === 'join group' || aria === 'join' || txt === 'tham gia nhóm' || txt === 'join group') {
-                  (btn as HTMLElement).click();
-                  return true;
-                }
-              }
-              return false;
-            });
-
-            if (clickedJoin) {
-              console.log('[Facebook] Đã bấm Tham gia nhóm. Chờ modal câu hỏi (nếu có)...');
-              await this.automationService.wait(3000);
-              
-              const hasModal = await page.$('div[aria-label="Trả lời câu hỏi"], div[aria-label="Answer questions"], div[aria-label="Membership questions"]');
-              if (hasModal) {
-                 console.log('[Facebook] Nhóm yêu cầu trả lời câu hỏi. Thử tick bừa...');
-                 const options = await page.$$('div[role="checkbox"], div[role="radio"]');
-                 if (options.length > 0) {
-                     await options[0].click(); 
-                 }
-                 const textareas = await page.$$('textarea');
-                 for (const ta of textareas) {
-                   await ta.fill('Đồng ý');
-                 }
-                 await this.automationService.simulateHumanClick(page, 'div[aria-label="Gửi"], div[aria-label="Submit"]');
-              }
-              console.log('[Facebook] Xử lý xong Tham gia nhóm. Sẽ thử đăng bài ngay (nếu nhóm cho phép đăng không cần duyệt)...');
-              await this.automationService.wait(3000);
-            }
-          } else {
-            console.log('[Facebook] Xác nhận đã là thành viên của Nhóm!');
-          }
+          console.log('[Facebook] Xác nhận đã là thành viên của Nhóm!');
 
           // Chờ trang nhóm ổn định rồi tìm đúng hộp "Bạn viết gì đi..." trên trang nhóm
           const composerTrigger = page.locator([
@@ -1874,6 +1884,7 @@ export class FacebookExecutor implements IPlatformExecutor {
 
               if (isRestricted) {
                   console.error('[Facebook] 🚨 Phát hiện thông báo cấm đăng/hạn chế từ Facebook để tránh spam!');
+                  skipTrailingScan = true;
                   return 'RESTRICTED';
               }
 
@@ -1883,22 +1894,14 @@ export class FacebookExecutor implements IPlatformExecutor {
               this.store?.incrementAccountDailyPost(accountId, 1);
               groups.splice(currentIndex, 1); // Xóa khỏi danh sách sau khi đăng thành công
 
-              // Nếu đã đủ số bài random (2-5 bài) cho lượt này mà vẫn còn nhóm -> bàn giao cho nick tiếp theo
-              if (groups.length > 0 && publishedCount >= maxPostsThisTurn) {
-                  console.log(`[Facebook] 🔄 Đã đăng xong ${publishedCount}/${maxPostsThisTurn} bài cho lượt này. Bàn giao ${groups.length} nhóm còn lại sang nick tiếp theo!`);
-                  task.metadata = { ...(task.metadata || {}), remainingGroups: [...groups] };
-                  break;
-              }
-              
-              // CHẾ ĐỘ LUÂN PHIÊN: Cứ sau 3 bài đăng thì tranh thủ lướt quét săn khách (nếu tab Săn Khách đang bật)
-              if (this.scannerService && this.scannerService.scanQuicklyWithPage && publishedCount % 3 === 0 && groups.length > 0 && !shouldStop?.()) {
-                  try {
-                      console.log('[Facebook] 🔄 Kích hoạt chế độ LUÂN PHIÊN: Tạm dừng đăng bài, tranh thủ lướt nhóm săn khách...');
-                      await this.scannerService.scanQuicklyWithPage(page, 2);
-                      console.log('[Facebook] 🔄 Quét săn khách xong một vòng! Tiếp tục luồng đăng bài viết...');
-                  } catch (scanErr) {
-                      console.warn('[Facebook] Lỗi trong lượt quét săn khách luân phiên:', scanErr);
+              // Đủ 2–5 bài của lượt này mà còn nhóm -> nhường nick kế tiếp (quét 3 nhóm nằm ở đầu hoặc cuối lượt, theo số lẻ/chẵn)
+              if (publishedCount >= maxPostsThisTurn && (groups.length > 0 || (sharedPool && sharedPool.size > 0))) {
+                  const left = groups.length + (sharedPool?.size || 0);
+                  console.log(`[Facebook] 🔄 Đã đăng xong ${publishedCount}/${maxPostsThisTurn} bài cho lượt này. Còn khoảng ${left} nhóm cho nick khác.`);
+                  if (!sharedPool && groups.length > 0) {
+                      task.metadata = { ...(task.metadata || {}), remainingGroups: [...groups] };
                   }
+                  break;
               }
 
               if (groups.length > 0) {
@@ -1925,12 +1928,80 @@ export class FacebookExecutor implements IPlatformExecutor {
       return true;
 
     } catch (e) {
+       skipTrailingScan = true;
        if (shouldStop?.()) {
            console.log('[Facebook] Đã dừng tác vụ postToGroup theo yêu cầu.');
            return false;
        }
        console.error('[Facebook] Lỗi trong quá trình postToGroup:', e);
        return false;
+    } finally {
+       releaseUnpostedGroups();
+       if (scanAfterPost && !skipTrailingScan && !shouldStop?.() && !page.isClosed()) {
+         const accountSlot = Math.max(1, Number((task?.metadata || {}).accountSlot) || 1);
+         await scanThreeGroups(accountSlot);
+       }
     }
+  }
+
+  private async joinGroupsFromList(page: Page, task: any, accountId: string, shouldStop?: () => boolean): Promise<boolean> {
+    const meta = task.metadata || task.campaign?.metadata || {}
+    const groups: string[] = meta.groupIds || meta.schedule?.groupIds || []
+    if (!groups.length) return false
+    let allSucceeded = true
+    for (const group of groups) {
+      if (shouldStop?.() || page.isClosed()) break
+      const url = /^https?:\/\//i.test(group) ? group : `https://www.facebook.com/groups/${group}`
+      if (!/^https:\/\/(?:www\.)?facebook\.com\/groups\//i.test(url)) {
+        console.warn(`[Facebook] Bỏ qua URL nhóm không hợp lệ: ${group}`)
+        allSucceeded = false
+        continue
+      }
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 35000 })
+      await this.automationService.wait(2500)
+      const state = await page.evaluate(() => {
+        const buttons = Array.from(document.querySelectorAll('[role="button"], button')) as HTMLElement[]
+        const labels = buttons.map((button) => `${button.getAttribute('aria-label') || ''} ${button.innerText || ''}`.toLowerCase().trim())
+        if (labels.some((label) => /đã tham gia|joined/.test(label))) return 'joined'
+        if (labels.some((label) => /hủy yêu cầu|cancel request|đã gửi yêu cầu/.test(label))) return 'pending'
+        const join = buttons.find((button) => /tham gia nhóm|join group/.test(`${button.getAttribute('aria-label') || ''} ${button.innerText || ''}`.toLowerCase()))
+        if (!join) return 'unknown'
+        join.click()
+        return 'requested'
+      }).catch(() => 'unknown')
+      if (state === 'unknown') allSucceeded = false
+      console.log(`[Facebook] Yêu cầu tham gia nhóm ${url}: ${state} (account ${accountId})`)
+      if (state === 'requested') {
+        await this.automationService.wait(2500)
+        const dialog = page.locator('[role="dialog"]:visible').last()
+        if (await dialog.count().catch(() => 0)) {
+          const questionFields = dialog.locator('textarea:visible, input[type="text"]:visible, [contenteditable="true"]:visible')
+          const fieldCount = await questionFields.count().catch(() => 0)
+          let answered = true
+          for (let index = 0; index < fieldCount; index += 1) {
+            const field = questionFields.nth(index)
+            const question = await field.evaluate((el) => {
+              const parent = el.parentElement?.parentElement
+              return `${parent?.innerText || ''} ${el.getAttribute('aria-label') || el.getAttribute('placeholder') || ''}`.trim()
+            }).catch(() => '')
+            const answer = await this.groupJoinAnswerer?.(question)
+            if (!answer) { answered = false; break }
+            await field.fill(answer).catch(async () => {
+              await field.click().catch(() => {})
+              await page.keyboard.type(answer, { delay: 20 }).catch(() => {})
+            })
+          }
+          if (answered) {
+            const submit = dialog.getByRole('button', { name: /gửi|submit|send|tham gia nhóm|join group/i }).last()
+            if (await submit.isVisible().catch(() => false)) await submit.click().catch(() => {})
+            else allSucceeded = false
+          } else {
+            console.warn(`[Facebook] Không tạo được câu trả lời cho biểu mẫu tham gia ${url}`)
+            allSucceeded = false
+          }
+        }
+      }
+    }
+    return allSucceeded
   }
 }

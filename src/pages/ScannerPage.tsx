@@ -204,8 +204,10 @@ function isSameLead(a: Lead, b: Lead): boolean {
 
 export function ScannerPage() {
   const [industryMode, setIndustryMode] = useState<IndustryMode>('RECRUITMENT')
+  const [groupSourceMode, setGroupSourceMode] = useState<'keywords' | 'joined'>('keywords')
   const [configTab, setConfigTab] = useState<'target' | 'filters'>('target')
   const [groupsText, setGroupsText] = useState('')
+  const [joinedGroupsText, setJoinedGroupsText] = useState('')
   const [keywordsText, setKeywordsText] = useState('')
   const [commentKeywordsText, setCommentKeywordsText] = useState('')
   const [excludeKeywordsText, setExcludeKeywordsText] = useState('')
@@ -233,7 +235,9 @@ export function ScannerPage() {
     api.scannerGetConfig().then((config) => {
       const mode = config.industryMode || 'RECRUITMENT'
       setIndustryMode(mode)
-      setGroupsText(config.groups.join('\n'))
+      setGroupSourceMode(config.groupSourceMode || 'keywords')
+      setGroupsText((config.groupsByKeyword ?? (config.groupSourceMode !== 'joined' ? config.groups : [])).join('\n'))
+      setJoinedGroupsText((config.joinedGroups ?? (config.groupSourceMode === 'joined' ? config.groups : [])).join('\n'))
       setKeywordsText(config.keywords.join('\n'))
       setCommentKeywordsText((config.commentKeywords ?? []).join('\n'))
       setExcludeKeywordsText((config.excludeKeywords ?? []).join('\n'))
@@ -282,7 +286,10 @@ export function ScannerPage() {
   const saveConfig = useCallback(async (): Promise<boolean> => {
     const result = await window.electronAPI.scannerSaveConfig({
       industryMode,
-      groups: splitLines(groupsText),
+      groupSourceMode,
+      groups: splitLines(groupSourceMode === 'joined' ? joinedGroupsText : groupsText),
+      groupsByKeyword: splitLines(groupsText),
+      joinedGroups: splitLines(joinedGroupsText),
       keywords: splitLines(keywordsText),
       commentKeywords: splitLines(commentKeywordsText),
       excludeKeywords: splitLines(excludeKeywordsText),
@@ -301,7 +308,9 @@ export function ScannerPage() {
     }
     const saved = await window.electronAPI.scannerGetConfig()
     setIndustryMode(saved.industryMode || 'RECRUITMENT')
-    setGroupsText(saved.groups.join('\n'))
+    setGroupSourceMode(saved.groupSourceMode || 'keywords')
+    setGroupsText((saved.groupsByKeyword ?? (saved.groupSourceMode !== 'joined' ? saved.groups : [])).join('\n'))
+    setJoinedGroupsText((saved.joinedGroups ?? (saved.groupSourceMode === 'joined' ? saved.groups : [])).join('\n'))
     setKeywordsText(saved.keywords.join('\n'))
     setCommentKeywordsText((saved.commentKeywords ?? []).join('\n'))
     setExcludeKeywordsText((saved.excludeKeywords ?? []).join('\n'))
@@ -318,7 +327,7 @@ export function ScannerPage() {
       kind: 'success',
     })
     return true
-  }, [industryMode, groupsText, keywordsText, commentKeywordsText, excludeKeywordsText, autoFilterSpam, scanComments, scanCompetitorPages, competitorPageKeywordsText, maxPostAgeDays, maxPostLength, intervalMinutes, recipient])
+  }, [industryMode, groupSourceMode, groupsText, joinedGroupsText, keywordsText, commentKeywordsText, excludeKeywordsText, autoFilterSpam, scanComments, scanCompetitorPages, competitorPageKeywordsText, maxPostAgeDays, maxPostLength, intervalMinutes, recipient])
 
   const switchIndustryMode = (targetMode: IndustryMode) => {
     if (targetMode === industryMode) return
@@ -385,7 +394,11 @@ export function ScannerPage() {
   }
 
   const openPost = async (lead: Lead) => {
-    await window.electronAPI.scannerOpenExternal(lead.postUrl)
+    const result = await window.electronAPI.scannerOpenLead(lead.postUrl)
+    if (!result.success) {
+      setMessage({ text: result.error ?? 'Không mở được bài viết bằng tài khoản Facebook AI', kind: 'error' })
+      return
+    }
     if (lead.status === 'new') await changeStatus(lead.id, 'read')
   }
 
@@ -529,16 +542,21 @@ export function ScannerPage() {
 
           {configTab === 'target' && (
             <div className="scanner-tab-content">
-              <label className="scanner-label">Danh sách nhóm mục tiêu (Link nhóm, ID, hoặc Từ khóa tìm nhóm)</label>
+              <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+                <button type="button" className={`scanner-tab-btn ${groupSourceMode === 'keywords' ? 'active' : ''}`} disabled={isRunning} onClick={() => setGroupSourceMode('keywords')}>🔎 Quét nhóm theo danh sách chỉ định</button>
+                <button type="button" className={`scanner-tab-btn ${groupSourceMode === 'joined' ? 'active' : ''}`} disabled={isRunning} onClick={() => setGroupSourceMode('joined')}>👥 Quét nhóm đã tham gia</button>
+              </div>
+              <label className="scanner-label">{groupSourceMode === 'keywords' ? 'Danh sách URL/ID nhóm hoặc từ khóa tìm nhóm' : 'Danh sách nhóm đã tham gia (URL hoặc ID, mỗi dòng một nhóm)'}</label>
               <textarea
                 id="scanner-groups"
                 className="scanner-textarea"
                 rows={5}
-                placeholder={'https://www.facebook.com/groups/123456789\n123456789\nViệc làm KCN Bắc Ninh Bình Dương'}
-                value={groupsText}
+                placeholder={groupSourceMode === 'keywords' ? 'https://www.facebook.com/groups/123456789\n123456789\nViệc làm KCN Đồng Văn' : 'https://www.facebook.com/groups/123456789\n987654321'}
+                value={groupSourceMode === 'joined' ? joinedGroupsText : groupsText}
                 disabled={isRunning}
-                onChange={(e) => setGroupsText(e.target.value)}
+                onChange={(e) => groupSourceMode === 'joined' ? setJoinedGroupsText(e.target.value) : setGroupsText(e.target.value)}
               />
+              {groupSourceMode === 'joined' && <div className="scanner-hint">Chế độ này chỉ quét các URL/ID bạn nhập, không tìm thêm nhóm bằng từ khóa. Hãy nhập nhóm mà tài khoản quét đã tham gia.</div>}
 
               <label className="scanner-label">
                 Từ khóa quét BÀI VIẾT ({industryMode === 'SPA_BEAUTY' ? 'Trị mụn, triệt lông, tắm trắng, nail, review spa...' : 'Tìm việc, xin việc, công nhân...'} - mỗi dòng 1 từ)

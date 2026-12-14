@@ -1158,7 +1158,10 @@ export class ScannerService {
   /** Validates and persists config. Returns error message when invalid. */
   saveConfig(input: {
     industryMode?: 'RECRUITMENT' | 'SPA_BEAUTY'
+    groupSourceMode?: 'keywords' | 'joined'
     groups: string[]
+    groupsByKeyword?: string[]
+    joinedGroups?: string[]
     keywords: string[]
     intentKeywords?: string[]
     commentKeywords?: string[]
@@ -1172,9 +1175,11 @@ export class ScannerService {
     intervalMinutes: number
     notifyRecipient?: string
   }): { success: boolean; error?: string } {
-    const groups = Array.from(
-      new Set(input.groups.map(normalizeGroupInput).filter((g): g is string => g !== null)),
-    )
+    const normalizeGroups = (values: string[]) => Array.from(new Set(values.map(normalizeGroupInput).filter((g): g is string => g !== null)))
+    const groupSourceMode = input.groupSourceMode || 'keywords'
+    const groupsByKeyword = normalizeGroups(input.groupsByKeyword ?? (groupSourceMode === 'keywords' ? input.groups : []))
+    const joinedGroups = normalizeGroups(input.joinedGroups ?? (groupSourceMode === 'joined' ? input.groups : []))
+    const groups = groupSourceMode === 'joined' ? joinedGroups : groupsByKeyword
     const keywords = Array.from(new Set(input.keywords.map((k) => k.trim()).filter((k) => k.length > 0)))
     const intentKeywords = Array.from(new Set((input.intentKeywords ?? []).map((k) => k.trim()).filter((k) => k.length > 0)))
     const commentKeywords = Array.from(new Set((input.commentKeywords ?? []).map((k) => k.trim()).filter((k) => k.length > 0)))
@@ -1185,7 +1190,9 @@ export class ScannerService {
       return { success: false, error: 'Cần ít nhất 1 nhóm mục tiêu hoặc 1 từ khóa/link Quét Page đối thủ' }
     }
     if (groups.length > MAX_GROUPS) return { success: false, error: `Tối đa ${MAX_GROUPS} nhóm` }
-    if (keywords.length === 0 && competitorPageKeywords.length === 0) return { success: false, error: 'Cần ít nhất 1 từ khóa tìm kiếm' }
+    if (groups.length > 0 && keywords.length === 0) return { success: false, error: 'Cần ít nhất 1 từ khóa lọc bài viết khi quét nhóm' }
+    if (groupSourceMode === 'keywords' && keywords.length === 0 && competitorPageKeywords.length === 0) return { success: false, error: 'Cần ít nhất 1 từ khóa tìm kiếm' }
+    if (groupSourceMode === 'joined' && joinedGroups.some((group) => !group.includes('facebook.com/groups/'))) return { success: false, error: 'Chế độ nhóm đã tham gia chỉ nhận URL hoặc ID nhóm, không nhận từ khóa.' }
 
     const rawRecipient = (input.notifyRecipient ?? '').trim()
     const notifyRecipient = rawRecipient ? normalizeRecipientInput(rawRecipient) : ''
@@ -1198,7 +1205,10 @@ export class ScannerService {
     const maxPostLength = Math.max(0, Math.floor(Number(input.maxPostLength) || 0))
     this.store.updateScannerConfig({
       industryMode: input.industryMode ?? 'RECRUITMENT',
+      groupSourceMode,
       groups,
+      groupsByKeyword,
+      joinedGroups,
       keywords,
       intentKeywords,
       commentKeywords,
@@ -1222,7 +1232,7 @@ export class ScannerService {
   start(): { success: boolean; error?: string } {
     const config = this.store.getScannerConfig()
     const hasPageTargets = (config.competitorPageKeywords?.length ?? 0) > 0
-    if ((config.groups.length === 0 && !hasPageTargets) || (config.keywords.length === 0 && !hasPageTargets)) {
+    if ((config.groups.length === 0 && !hasPageTargets) || ((config.groupSourceMode !== 'joined' && config.keywords.length === 0) && !hasPageTargets)) {
       return { success: false, error: 'Hãy lưu danh sách nhóm (hoặc Page đối thủ) và từ khóa trước' }
     }
     this.store.updateScannerConfig({ isRunning: true })
@@ -1342,9 +1352,10 @@ export class ScannerService {
       const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
       const bound = await this.ipv6Service.bindIpToSystem(fixedIp)
       if (bound) {
-        this.localProxyService.start(8888)
-        this.localProxyService.setBindIp(fixedIp)
-        proxyUrl = 'http://127.0.0.1:8888'
+        const port = await this.localProxyService.ensureProxyForBindIp(fixedIp)
+        if (port) {
+          proxyUrl = `http://127.0.0.1:${port}`
+        }
       }
     }
 
@@ -1379,6 +1390,7 @@ export class ScannerService {
     const cycleLeads: ScrapedLead[] = []
     let totalPostsRead = 0
     let groupsScanned = 0
+    let finalGroupList: string[] = []
 
     try {
       // 1. KIỂM TRA VÀ CHUYỂN NGAY VỀ TÀI KHOẢN CÁ NHÂN NẾU ĐANG KẸT Ở FANPAGE
@@ -1431,6 +1443,7 @@ export class ScannerService {
           targetGroupUrls.add(input)
           continue
         }
+        if (config.groupSourceMode === 'joined') continue
 
         // Nếu là từ khoá, ưu tiên dùng cache 3 giờ để tránh gọi trang Search liên tục mỗi 1-3 phút
         const kwKey = input.trim().toLowerCase()
@@ -1503,7 +1516,7 @@ export class ScannerService {
         }
       }
 
-      const finalGroupList = Array.from(targetGroupUrls)
+      finalGroupList = Array.from(targetGroupUrls)
       this.log(`🚀 Bắt đầu quét tổng cộng ${finalGroupList.length} nhóm...`)
 
       for (const groupUrl of finalGroupList) {
@@ -1580,7 +1593,7 @@ export class ScannerService {
       }
     }
 
-    this.log(`✅ Xong lượt quét: ${groupsScanned}/${config.groups.length} nhóm, đọc ${totalPostsRead} bài, ${newLeads} khách mới`)
+    this.log(`✅ Xong lượt quét: ${groupsScanned}/${finalGroupList.length} nhóm đã xử lý, đọc ${totalPostsRead} bài, ${newLeads} khách mới`)
   }
 
   private async discoverCompetitorPostUrls(page: Page, keywords: string[]): Promise<string[]> {
@@ -2047,6 +2060,21 @@ export class ScannerService {
       .catch(() => false)
     if (isLoginScreen) throw new Error('SESSION_EXPIRED')
 
+    if (config.groupSourceMode === 'joined') {
+      const membership = await page.evaluate(() => {
+        const labels = Array.from(document.querySelectorAll('[role="button"], button')).map((node) =>
+          `${node.getAttribute('aria-label') || ''} ${(node as HTMLElement).innerText || node.textContent || ''}`.toLowerCase().trim(),
+        )
+        if (labels.some((label) => /đã tham gia|joined/.test(label))) return 'joined'
+        if (labels.some((label) => /hủy yêu cầu|cancel request|đã gửi yêu cầu/.test(label))) return 'pending'
+        return 'not_joined'
+      }).catch(() => 'not_joined')
+      if (membership !== 'joined') {
+        this.log(`⏭️ Bỏ qua nhóm ${groupUrl}: tài khoản chưa tham gia hoặc yêu cầu vẫn đang chờ duyệt.`)
+        return { postsRead: 0, newLeads: [] }
+      }
+    }
+
     // Kích hoạt bộ cảm biến phát hiện người dùng chạm/thao tác màn hình để tạm dừng 30s
     await this.setupUserInteractionDetector(page)
 
@@ -2465,29 +2493,33 @@ export class ScannerService {
       return 0
     }
 
-    const groups = config.groups.filter(g => g.includes('facebook.com/groups/'))
+    // For keyword mode, use URLs discovered in the full cycle cache as well as explicitly listed URLs.
+    const groups = config.groupSourceMode === 'joined'
+      ? config.groups.filter(g => g.includes('facebook.com/groups/'))
+      : Array.from(new Set([
+          ...config.groups.filter(g => g.includes('facebook.com/groups/')),
+          ...config.groups.flatMap((input) => this.keywordGroupCache.get(input.trim().toLowerCase())?.urls ?? []),
+        ]))
     if (groups.length === 0) return 0
 
-    // Đảm bảo chuyển về Tài khoản cá nhân trước khi quét
-    await this.ensurePersonalProfile(page)
-
-    // Xoay vòng nhóm thông minh (Round-Robin) thay vì luôn lấy từ đầu
+    // Giữ chỉ số trước mọi await để 3 nick quét cùng lúc không lấy trùng nhóm
     const selectedGroups: string[] = []
     const totalGroups = groups.length
     const numToPick = Math.min(maxGroups, totalGroups)
-
     for (let i = 0; i < numToPick; i++) {
       const idx = (this.quickScanGroupIndex + i) % totalGroups
       selectedGroups.push(groups[idx])
     }
     this.quickScanGroupIndex = (this.quickScanGroupIndex + numToPick) % totalGroups
 
+    await this.ensurePersonalProfile(page)
+
     let foundLeadsCount = 0
 
     for (const groupUrl of selectedGroups) {
       if (page.isClosed()) break
       try {
-        this.log(`🔍 [Luân phiên] Tạm nghỉ đăng, đang quét săn khách tại nhóm (${selectedGroups.indexOf(groupUrl) + 1}/${selectedGroups.length}): ${groupUrl}`)
+        this.log(`🔍 [Luân phiên] Quét săn khách nhóm ${selectedGroups.indexOf(groupUrl) + 1}/${selectedGroups.length}: ${groupUrl}`)
         const result = await this.scanGroup(page, groupUrl, config)
         foundLeadsCount += result.newLeads.length
       } catch (err) {

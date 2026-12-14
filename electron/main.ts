@@ -58,6 +58,7 @@ axios.interceptors.response.use(
 )
 let tray: Tray | null = null
 let workerService: WorkerService | null = null
+let aiMessengerServiceRef: AiMessengerService | null = null
 let emailService: EmailService | null = null
 let autoRegService: AutoRegService | null = null
 let pageFarmService: PageFarmService | null = null
@@ -827,7 +828,10 @@ function setupIpcHandlers(
   ipcMain.handle('scanner:getConfig', async () => workerService!.scanner.getConfig())
   ipcMain.handle('scanner:saveConfig', async (_e, input: {
     industryMode?: 'RECRUITMENT' | 'SPA_BEAUTY'
+    groupSourceMode?: 'keywords' | 'joined'
     groups: string[]
+    groupsByKeyword?: string[]
+    joinedGroups?: string[]
     keywords: string[]
     intentKeywords?: string[]
     commentKeywords?: string[]
@@ -846,7 +850,19 @@ function setupIpcHandlers(
     if (!isValid) return { success: false, error: 'Dữ liệu không hợp lệ' }
     return workerService!.scanner.saveConfig(input)
   })
-  ipcMain.handle('scanner:start', async () => workerService!.scanner.start())
+  ipcMain.handle('scanner:start', async () => {
+    const result = await workerService!.scanner.start()
+    if (!result?.success) return result
+    // Khi người dùng bật AI tiếp cận trong cấu hình, mỗi lead mới từ Scanner sẽ
+    // được AI lấy từ hàng đợi ngay ở chu kỳ kế tiếp.
+    if (storeService.getAiConfig().autoOutreachLeads) {
+      const aiResult = aiMessengerService.startOutreach()
+      if (!aiResult.success) {
+        mainWindow?.webContents.send('ai:log', { time: new Date().toLocaleTimeString('vi-VN'), message: `⚠️ Scanner đang chạy nhưng AI chưa khởi động: ${aiResult.error}` })
+      }
+    }
+    return result
+  })
   ipcMain.handle('scanner:stop', async () => {
     await workerService!.scanner.stop()
     return { success: true }
@@ -885,6 +901,21 @@ function setupIpcHandlers(
     await shell.openExternal(url)
     return { success: true }
   })
+  let scannerAiAccountIndex = 0
+  ipcMain.handle('scanner:openLead', async (_e, url: string) => {
+    if (typeof url !== 'string' || !/^https:\/\/(?:www\.)?facebook\.com\//i.test(url)) return { success: false, error: 'Link Facebook không hợp lệ' }
+    const accounts = storeService.getAiAccounts().filter((account) => account.platform === 'FACEBOOK' && account.status === 'ACTIVE')
+    if (accounts.length === 0) return { success: false, error: 'Chưa có tài khoản Facebook trong tab Trợ lý AI FB & Zalo' }
+    for (let offset = 0; offset < accounts.length; offset += 1) {
+      const index = (scannerAiAccountIndex + offset) % accounts.length
+      const result = await workerService!.openAccountBrowser(accounts[index].id, url)
+      if (result.success) {
+        scannerAiAccountIndex = (index + 1) % accounts.length
+        return { ...result, account: accounts[index].username }
+      }
+    }
+    return { success: false, error: 'Các tài khoản Facebook AI hiện đang bận tác vụ khác' }
+  })
 
   // Settings
   ipcMain.handle('settings:get', async () => {
@@ -910,6 +941,14 @@ function setupIpcHandlers(
 
   // AI Automation IPCs
   const aiService = new AiService()
+  workerService?.setGroupJoinAnswerer(async (question) => {
+    const result = await aiService.answerGroupJoinQuestion(question, storeService.getAiConfig())
+    if (!result.success) {
+      mainWindow?.webContents.send('ai:log', { time: new Date().toLocaleTimeString('vi-VN'), message: `⚠️ AI không trả lời được câu hỏi tham gia nhóm: ${result.error}` })
+      return null
+    }
+    return result.answer || null
+  })
   const aiMessengerService = new AiMessengerService(
     storeService,
     aiService,
@@ -917,12 +956,26 @@ function setupIpcHandlers(
     (accountId) => workerService!.isProfileBusy(accountId),
     (channel, data) => mainWindow?.webContents.send(channel, data),
   )
+  aiMessengerServiceRef = aiMessengerService
   const aiCareService = new AiCareService(
     storeService,
     aiService,
     (accountId) => workerService!.createManagedSession(accountId),
     (channel, data) => mainWindow?.webContents.send(channel, data),
   )
+  let aiOwnsScanner = false
+
+  const startAiOutreachWithScanner = async () => {
+    const scannerResult = await workerService!.scanner.start()
+    if (!scannerResult?.success) return scannerResult
+    aiOwnsScanner = true
+    const outreachResult = aiMessengerService.startOutreach()
+    if (!outreachResult.success) {
+      await workerService!.scanner.stop().catch(() => {})
+      aiOwnsScanner = false
+    }
+    return outreachResult
+  }
 
   // Check due candidate follow-ups every 30 minutes while AI automation is running
   setInterval(() => {
@@ -945,6 +998,10 @@ function setupIpcHandlers(
   ipcMain.handle('ai:startAutomation', async () => aiMessengerService.start())
   ipcMain.handle('ai:stopAutomation', async () => {
     aiMessengerService.stop()
+    if (aiOwnsScanner) {
+      await workerService!.scanner.stop().catch(() => {})
+      aiOwnsScanner = false
+    }
     return { success: true }
   })
   ipcMain.handle('ai:startReply', async () => aiMessengerService.startReply())
@@ -952,12 +1009,54 @@ function setupIpcHandlers(
     aiMessengerService.stopReply()
     return { success: true }
   })
-  ipcMain.handle('ai:startOutreach', async () => aiMessengerService.startOutreach())
+  ipcMain.handle('ai:startOutreach', async () => startAiOutreachWithScanner())
   ipcMain.handle('ai:stopOutreach', async () => {
     aiMessengerService.stopOutreach()
+    if (aiOwnsScanner) {
+      await workerService!.scanner.stop().catch(() => {})
+      aiOwnsScanner = false
+    }
     return { success: true }
   })
   ipcMain.handle('ai:getAutomationStatus', async () => aiMessengerService.getStatus())
+  ipcMain.handle('facebook:toggleAutomations', async (_e, enabled: boolean) => {
+    if (enabled) {
+      const post = storeService.getAutoPostConfig()
+      const groups = String(post.groupIds || '').split('\n').map((value: string) => value.trim()).filter(Boolean)
+      const content = [post.content1, post.content2, post.content3].filter((value: string) => String(value || '').trim()).join(' | ')
+      const images = (post.images || []).map((image: any) => image.path).filter(Boolean)
+      if (groups.length && (post.mode !== 'POST' || content || images.length)) {
+        const interval = Math.max(1, Number.parseInt(String(post.interval || '180'), 10) || 180)
+        const metadata: any = { schedule: { repeat: Boolean(post.repeatEnabled), interval, groupIds: groups, type: post.mode || 'POST' } }
+        if ((post.mode || 'POST') === 'POST') metadata.postData = { content, imageUrls: images, isAnonymous: Boolean(post.isAnonymous) }
+        await workerService!.startLocalCampaign({
+          platform: 'FACEBOOK',
+          actionType: (post.mode || 'POST') === 'POST' ? 'POST_GROUP' : 'SHARE_GROUP',
+          targetUrl: (post.mode || 'POST') === 'POST' ? 'AUTO_POST' : (post.targetUrl || ''),
+          targetCount: (post.mode || 'POST') === 'POST' ? Math.ceil(groups.length / 3) : groups.length,
+          metadata,
+        })
+        await workerService!.start()
+      }
+      const scannerResult = await workerService!.scanner.start()
+      if (!scannerResult.success) return scannerResult
+      const config = storeService.getAiConfig()
+      if (config.autoOutreachLeads) {
+        const outreach = aiMessengerService.startOutreach()
+        if (!outreach.success) return outreach
+      }
+      if (config.autoReplyMessages) {
+        const reply = aiMessengerService.startReply()
+        if (!reply.success) return reply
+      }
+      return { success: true }
+    }
+    aiMessengerService.stop()
+    await workerService!.scanner.stop()
+    workerService!.stopLocalCampaign('local_autopost')
+    if (aiOwnsScanner) aiOwnsScanner = false
+    return { success: true }
+  })
   ipcMain.handle('ai:getVerdicts', async () => storeService.getAiVerdicts())
   ipcMain.handle('ai:clearVerdicts', async () => {
     storeService.clearAiVerdicts()
@@ -968,11 +1067,18 @@ function setupIpcHandlers(
   ipcMain.handle('ai:getAccounts', async () => {
     const now = Date.now()
     const accounts = storeService.getAiAccounts()
-    return accounts.map((acc) => ({
-      ...acc,
+    return accounts.map((acc) => {
+      const { messengerPin, ...safeAccount } = acc
+      return {
+      ...safeAccount,
+      hasMessengerPin: Boolean(messengerPin),
       isDmLimited: Boolean(acc.dmLimitedUntil && acc.dmLimitedUntil > now),
       dailyStats: storeService.getAccountDailyStats(acc.id),
-    }))
+      }
+    })
+  })
+  ipcMain.handle('ai:getUnreadMessageCount', async (_e, id: string) => {
+    return await aiMessengerService.getUnreadMessageCount(id)
   })
 
   ipcMain.handle('ai:removeAccount', async (_e, id: string) => {
@@ -1086,10 +1192,18 @@ function setupIpcHandlers(
     const updated = storeService.updateAiAccountProxy(id, proxy)
     return { success: Boolean(updated), account: updated }
   })
+  ipcMain.handle('ai:updateMessengerPin', async (_e, { id, pin }: { id: string; pin: string }) => {
+    const updated = storeService.updateAiAccountMessengerPin(id, pin)
+    return { success: Boolean(updated) }
+  })
 
   ipcMain.handle('ai:openAccountBrowser', async (_e, id: string) => {
     if (!workerService) return { success: false, error: 'WorkerService chưa sẵn sàng' }
     return await workerService.openAccountBrowser(id)
+  })
+  ipcMain.handle('ai:debugOpenMessenger', async (_e, id: string) => {
+    if (!workerService) return { success: false, error: 'WorkerService chưa sẵn sàng' }
+    return await workerService.openAccountBrowser(id, 'https://www.facebook.com/messages/t/')
   })
 
   const parseFacebookViaOrCookieAccounts = (
@@ -1189,6 +1303,9 @@ function setupIpcHandlers(
   })
 
   ipcMain.handle('ai:loginAccount', async () => {
+    // Đảm bảo luồng AI không giữ profile/session khi người dùng mở đăng nhập thủ công.
+    aiMessengerService.stop()
+    await new Promise((resolve) => setTimeout(resolve, 800))
     return new Promise((resolve) => {
       const accountId = 'ai_' + Date.now()
       const fingerprint = createDeterministicFingerprint(accountId)
@@ -1298,6 +1415,11 @@ app.whenReady().then(async () => {
   workerService = new WorkerService(storeService, (event, data) => {
     // Push realtime updates to React UI
     mainWindow?.webContents.send(event, data)
+    if (event === 'scanner:new_lead' && storeService.getAiConfig().autoOutreachLeads && aiMessengerServiceRef) {
+      const startResult = aiMessengerServiceRef.startOutreach()
+      if (startResult.success) aiMessengerServiceRef.onNewLead()
+      else mainWindow?.webContents.send('ai:log', { time: new Date().toLocaleTimeString('vi-VN'), message: `⚠️ Không thể khởi động AI cho lead mới: ${startResult.error}` })
+    }
   })
 
   emailService.on('new_code', (codeInfo) => {

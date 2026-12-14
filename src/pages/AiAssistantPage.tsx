@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import './AiAssistantPage.css'
 
 export interface JobItem {
@@ -35,6 +35,11 @@ export interface AiConfig {
   autoOutreachLeads?: boolean
   maxOutreachPerDay?: number
   outreachDelayMinutes?: number
+  activeHoursEnabled?: boolean
+  activeStartHour?: number
+  activeEndHour?: number
+  browseAfterOutreachSeconds?: number
+  maxConcurrentOutreach?: number
   ownerNotifyUrl?: string
   pauseReplyMessage?: string
   outreachIntroOnly?: boolean
@@ -124,6 +129,11 @@ export function AiAssistantPage() {
     autoOutreachLeads: false,
     maxOutreachPerDay: 10,
     outreachDelayMinutes: 3,
+    activeHoursEnabled: true,
+    activeStartHour: 8,
+    activeEndHour: 21,
+    browseAfterOutreachSeconds: 50,
+    maxConcurrentOutreach: 3,
   outreachIntroOnly: true,
     outreachMode: 'dm_and_friend',
     outreachGreetingTemplate: 'Em chào {xung_ho} ạ, {xung_ho} đang tìm việc làm có phải không ạ?',
@@ -146,12 +156,13 @@ export function AiAssistantPage() {
 
   const [activeSubTab, setActiveSubTab] = useState<'accounts' | 'jobs' | 'learning' | 'care'>('accounts')
   const [saveMessage, setSaveMessage] = useState<{ text: string; kind: 'success' | 'error' } | null>(null)
-  const [fbAccounts, setFbAccounts] = useState<Array<{ id: string; username: string; status: string; proxy?: string; dmLimitedUntil?: number; isDmLimited?: boolean; dailyStats?: { outreachToday?: number } }>>([])
+  const [fbAccounts, setFbAccounts] = useState<Array<{ id: string; username: string; status: string; proxy?: string; dmLimitedUntil?: number; isDmLimited?: boolean; unreadMessageCount?: number; dailyStats?: { outreachToday?: number } }>>([])
   const [aiLoginLoading, setAiLoginLoading] = useState(false)
   const [showImportBox, setShowImportBox] = useState(false)
   const [importText, setImportText] = useState('')
   const [importingAcc, setImportingAcc] = useState(false)
   const [proxyDrafts, setProxyDrafts] = useState<Record<string, string>>({})
+  const [messengerPinDrafts, setMessengerPinDrafts] = useState<Record<string, string>>({})
   const [replyRunning, setReplyRunning] = useState(false)
   const [outreachRunning, setOutreachRunning] = useState(false)
   const aiAutoRunning = replyRunning || outreachRunning
@@ -182,6 +193,8 @@ export function AiAssistantPage() {
   const [modelsStatus, setModelsStatus] = useState<{ text: string; ok: boolean } | null>(null)
   const [customModelMode, setCustomModelMode] = useState(false)
   const [testingConnection, setTestingConnection] = useState(false)
+  const unreadCheckInFlight = useRef(false)
+  const unreadCheckCancelled = useRef(false)
 
   const refreshAiAccounts = async () => {
     const accs = await window.electronAPI?.aiGetAccounts?.()
@@ -201,6 +214,28 @@ export function AiAssistantPage() {
             ? 'rotate'
             : prev.outreachAccountId,
       }))
+    }
+  }
+
+  const refreshUnreadCounts = async () => {
+    if (unreadCheckInFlight.current) return
+    unreadCheckInFlight.current = true
+    try {
+    const accs = await window.electronAPI?.aiGetAccounts?.()
+    if (!Array.isArray(accs)) return
+    const withCounts: any[] = []
+    for (let index = 0; index < accs.length; index += 1) {
+      if (unreadCheckCancelled.current) return
+      const acc = accs[index]
+      const result = await window.electronAPI?.aiGetUnreadMessageCount?.(acc.id)
+      withCounts.push({ ...acc, unreadMessageCount: result?.count ?? 0 })
+      setFbAccounts((current) => current.map((item) => item.id === acc.id ? { ...item, unreadMessageCount: result?.count ?? 0 } : item))
+      if (index < accs.length - 1) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 180_000))
+      }
+    }
+    } finally {
+      unreadCheckInFlight.current = false
     }
   }
 
@@ -254,6 +289,11 @@ export function AiAssistantPage() {
             autoOutreachLeads: Boolean(savedConfig.autoOutreachLeads),
             maxOutreachPerDay: savedConfig.maxOutreachPerDay ?? 10,
             outreachDelayMinutes: savedConfig.outreachDelayMinutes ?? 3,
+            activeHoursEnabled: savedConfig.activeHoursEnabled ?? true,
+            activeStartHour: savedConfig.activeStartHour ?? 8,
+            activeEndHour: savedConfig.activeEndHour ?? 21,
+            browseAfterOutreachSeconds: savedConfig.browseAfterOutreachSeconds ?? 50,
+            maxConcurrentOutreach: savedConfig.maxConcurrentOutreach ?? 3,
             ownerNotifyUrl: savedConfig.ownerNotifyUrl || '',
             pauseReplyMessage: savedConfig.pauseReplyMessage || '',
             outreachIntroOnly: savedConfig.outreachIntroOnly ?? true,
@@ -345,11 +385,17 @@ export function AiAssistantPage() {
     void window.electronAPI?.aiGetVerdicts?.().then((list) => {
       if (Array.isArray(list)) setVerdicts(list)
     })
+    void refreshUnreadCounts()
+    const unreadTimer = window.setInterval(() => {
+      void refreshUnreadCounts()
+    }, 180_000)
     window.electronAPI?.on?.('ai:status', onAiStatus)
     window.electronAPI?.on?.('ai:log', onAiLog)
     window.electronAPI?.on?.('ai:data_updated', onAiDataUpdated)
     window.electronAPI?.on?.('ai:verdict', onAiVerdict)
     return () => {
+      unreadCheckCancelled.current = true
+      window.clearInterval(unreadTimer)
       window.electronAPI?.off?.('ai:status', onAiStatus)
       window.electronAPI?.off?.('ai:log', onAiLog)
       window.electronAPI?.off?.('ai:data_updated', onAiDataUpdated)
@@ -405,11 +451,35 @@ export function AiAssistantPage() {
     await refreshAiAccounts()
   }
 
+  const handleAiDebugMessenger = async (id: string) => {
+    const res = await window.electronAPI?.aiDebugOpenMessenger?.(id)
+    if (res && !res.success && res.error) {
+      setSaveMessage({ text: res.error, kind: 'error' })
+      setTimeout(() => setSaveMessage(null), 4000)
+    } else if (res?.success) {
+      setFbAccounts((current) => current.map((item) => item.id === id ? { ...item, unreadMessageCount: res.unreadCount ?? 0 } : item))
+      setSaveMessage({ text: `Đã kiểm tra Messenger: ${res.unreadCount ?? 0} cuộc trò chuyện chưa đọc`, kind: 'success' })
+      setTimeout(() => setSaveMessage(null), 4000)
+    }
+  }
+
   const handleAiSaveProxy = async (id: string) => {
     const proxy = (proxyDrafts[id] || '').trim()
     await window.electronAPI?.aiUpdateAccountProxy?.(id, proxy)
     await refreshAiAccounts()
     setSaveMessage({ text: 'Đã cập nhật proxy riêng cho tài khoản chính!', kind: 'success' })
+    setTimeout(() => setSaveMessage(null), 2500)
+  }
+
+  const handleAiSaveMessengerPin = async (id: string) => {
+    const pin = (messengerPinDrafts[id] || '').trim()
+    if (pin && !/^\d{6}$/.test(pin)) {
+      setSaveMessage({ text: 'PIN Messenger phải gồm đúng 6 chữ số.', kind: 'error' })
+      setTimeout(() => setSaveMessage(null), 3000)
+      return
+    }
+    await window.electronAPI?.aiUpdateMessengerPin?.(id, pin)
+    setSaveMessage({ text: pin ? 'Đã lưu PIN Messenger riêng cho tài khoản.' : 'Đã xoá PIN Messenger của tài khoản.', kind: 'success' })
     setTimeout(() => setSaveMessage(null), 2500)
   }
 
@@ -1290,6 +1360,9 @@ export function AiAssistantPage() {
                         <span style={{ fontSize: '12px', color: '#64748b' }}>
                           Đã tiếp cận hôm nay: <strong>{acc.dailyStats?.outreachToday ?? 0}</strong>
                         </span>
+                        <span style={{ fontSize: '12px', fontWeight: 700, color: (acc.unreadMessageCount ?? 0) > 0 ? '#b91c1c' : '#64748b', background: (acc.unreadMessageCount ?? 0) > 0 ? '#fee2e2' : '#f1f5f9', padding: '2px 8px', borderRadius: '999px' }}>
+                          💬 Tin chưa đọc: {acc.unreadMessageCount ?? 0}
+                        </span>
                         {acc.isDmLimited && acc.dmLimitedUntil && (
                           <span
                             style={{
@@ -1326,7 +1399,16 @@ export function AiAssistantPage() {
                           disabled={aiAutoRunning}
                           onClick={() => handleAiOpenBrowser(acc.id)}
                         >
-                          🌐 Mở trình duyệt
+                          🌐 Mở tài khoản
+                        </button>
+                        <button
+                          type="button"
+                          className="ai-btn-secondary"
+                          style={{ padding: '5px 10px', fontSize: '12px' }}
+                          disabled={aiAutoRunning}
+                          onClick={() => handleAiDebugMessenger(acc.id)}
+                        >
+                          🔍 Mở Messenger kiểm tra
                         </button>
                         <button
                           type="button"
@@ -1357,6 +1439,27 @@ export function AiAssistantPage() {
                         onClick={() => handleAiSaveProxy(acc.id)}
                       >
                         Lưu Proxy
+                      </button>
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={6}
+                        placeholder="PIN Messenger 6 số (nếu có)"
+                        disabled={aiAutoRunning}
+                        value={messengerPinDrafts[acc.id] ?? ''}
+                        onChange={(e) => setMessengerPinDrafts({ ...messengerPinDrafts, [acc.id]: e.target.value.replace(/\D/g, '').slice(0, 6) })}
+                        style={{ flex: 1, padding: '6px 10px', fontSize: '12px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#ffffff', color: '#0f172a' }}
+                      />
+                      <button
+                        type="button"
+                        className="ai-btn-secondary"
+                        style={{ padding: '6px 10px', fontSize: '12px' }}
+                        disabled={aiAutoRunning}
+                        onClick={() => handleAiSaveMessengerPin(acc.id)}
+                      >
+                        Lưu PIN
                       </button>
                     </div>
                   </div>
@@ -1647,7 +1750,7 @@ export function AiAssistantPage() {
                 />
               </div>
               <div className="ai-form-group" style={{ margin: 0 }}>
-                <label>Giãn cách giữa 2 lần nhắn mới (phút)</label>
+                <label>Giãn cách giữa 2 lần nhắn mới / nick (phút)</label>
                 <input
                   type="number"
                   min={1}
@@ -1656,6 +1759,79 @@ export function AiAssistantPage() {
                   value={config.outreachDelayMinutes ?? 3}
                   onChange={(e) => setConfig({ ...config, outreachDelayMinutes: Math.max(1, parseInt(e.target.value, 10) || 3) })}
                 />
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginTop: '12px' }}>
+              <div className="ai-form-group" style={{ margin: 0 }}>
+                <label>Số nick chính chạy song song tối đa (xoay vòng)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={5}
+                  disabled={outreachRunning}
+                  value={config.maxConcurrentOutreach ?? 3}
+                  onChange={(e) => setConfig({ ...config, maxConcurrentOutreach: Math.max(1, Math.min(5, parseInt(e.target.value, 10) || 3)) })}
+                />
+              </div>
+              <div className="ai-form-group" style={{ margin: 0 }}>
+                <label>Lướt dạo Facebook sau khi chat xong (giây)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={180}
+                  disabled={outreachRunning}
+                  value={config.browseAfterOutreachSeconds ?? 50}
+                  onChange={(e) => setConfig({ ...config, browseAfterOutreachSeconds: Math.max(0, Math.min(180, parseInt(e.target.value, 10) || 0)) })}
+                />
+              </div>
+            </div>
+
+            <div
+              style={{
+                marginTop: '12px',
+                padding: '10px 12px',
+                background: '#f8fafc',
+                border: '1px solid #e2e8f0',
+                borderRadius: '8px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '10px',
+              }}
+            >
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0, cursor: 'pointer', fontWeight: 600, fontSize: '13px' }}>
+                <input
+                  type="checkbox"
+                  disabled={outreachRunning}
+                  checked={config.activeHoursEnabled ?? true}
+                  onChange={(e) => setConfig({ ...config, activeHoursEnabled: e.target.checked })}
+                />
+                🕒 Chỉ chạy AI trong khung giờ (giờ VN)
+              </label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
+                <span>Từ</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={23}
+                  disabled={outreachRunning || config.activeHoursEnabled === false}
+                  style={{ width: '64px', padding: '4px 8px' }}
+                  value={config.activeStartHour ?? 8}
+                  onChange={(e) => setConfig({ ...config, activeStartHour: Math.max(0, Math.min(23, parseInt(e.target.value, 10) || 0)) })}
+                />
+                <span>h đến</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={24}
+                  disabled={outreachRunning || config.activeHoursEnabled === false}
+                  style={{ width: '64px', padding: '4px 8px' }}
+                  value={config.activeEndHour ?? 21}
+                  onChange={(e) => setConfig({ ...config, activeEndHour: Math.max(1, Math.min(24, parseInt(e.target.value, 10) || 21)) })}
+                />
+                <span>h</span>
               </div>
             </div>
 

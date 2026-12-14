@@ -57,6 +57,7 @@ export interface SocialAccount {
   restrictedAt?: number // Lưu thời điểm bị cấm đăng để có thể thử lại sau cooldown
   restrictCount?: number // Số lần bị hạn chế liên tiếp, dùng để tăng dần thời gian chờ
   dmLimitedUntil?: number // Thời điểm hết hạn tạm nghỉ do đạt giới hạn tin nhắn chờ 24h trên Facebook
+  messengerPin?: string // PIN khôi phục lịch sử Messenger, lưu riêng theo tài khoản
 }
 
 interface AppData {
@@ -157,6 +158,11 @@ export interface AiConfig {
   outreachFemaleGreetings?: string[]
   outreachMode?: 'dm_and_friend' | 'friend_and_comment' | 'dm_friends_only'
   autoAddFriendBeforeMessage?: boolean
+  activeHoursEnabled?: boolean
+  activeStartHour?: number
+  activeEndHour?: number
+  browseAfterOutreachSeconds?: number
+  maxConcurrentOutreach?: number
   driveBackupDir?: string
   lastBackupAt?: number
 }
@@ -250,7 +256,10 @@ export interface DiscoveredPage {
 
 export interface ScannerConfig {
   industryMode?: 'RECRUITMENT' | 'SPA_BEAUTY';
+  groupSourceMode?: 'keywords' | 'joined';
   groups: string[];
+  groupsByKeyword?: string[];
+  joinedGroups?: string[];
   keywords: string[];
   intentKeywords?: string[];
   commentKeywords?: string[];
@@ -744,6 +753,15 @@ export class StoreService {
     return accounts[index]
   }
 
+  updateAiAccountMessengerPin(id: string, pin: string): SocialAccount | null {
+    const accounts = this.getAiAccounts()
+    const index = accounts.findIndex((a) => a.id === id)
+    if (index === -1) return null
+    accounts[index].messengerPin = pin.trim()
+    this.saveAiAccounts(accounts)
+    return accounts[index]
+  }
+
   updateAiAccountFingerprint(id: string, fingerprint: AccountFingerprint): void {
     const accounts = this.getAiAccounts()
     const index = accounts.findIndex((a) => a.id === id)
@@ -1045,6 +1063,11 @@ export class StoreService {
         'Em chào chị, không biết chị đã tìm được công việc phù hợp chưa ạ?',
       ],
       autoAddFriendBeforeMessage: true,
+      activeHoursEnabled: true,
+      activeStartHour: 8,
+      activeEndHour: 21,
+      browseAfterOutreachSeconds: 50,
+      maxConcurrentOutreach: 3,
     }
     return { ...defaults, ...((this.store as any).get('aiConfig') ?? {}) }
   }

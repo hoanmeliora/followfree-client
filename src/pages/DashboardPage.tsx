@@ -47,7 +47,7 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
   const [showPasswordModal, setShowPasswordModal] = useState(false)
   const [passwordForm, setPasswordForm] = useState({ oldPassword: '', newPassword: '' })
   const [passwordError, setPasswordError] = useState('')
-  const [activeTab, setActiveTab] = useState<'accounts' | 'campaigns' | 'deposits' | 'emails' | 'autoreg' | 'autopost' | 'threads' | 'tiktok' | 'scanner' | 'ai' | 'settings'>('ai')
+  const [activeTab, setActiveTab] = useState<'accounts' | 'campaigns' | 'deposits' | 'emails' | 'autoreg' | 'autopost' | 'threads' | 'tiktok' | 'scanner' | 'ai' | 'activity' | 'settings'>('ai')
   const [appSettings, setAppSettings] = useState({
     runHeadless: false,
     autoJoinKeywords: '',
@@ -327,6 +327,12 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
               <span className="nav-icon">🧠</span> Trợ Lý AI FB &amp; Zalo
             </button>
             <button
+              className={`nav-item ${activeTab === 'activity' ? 'active' : ''}`}
+              onClick={() => setActiveTab('activity')}
+            >
+              <span className="nav-icon">📊</span> Hoạt động
+            </button>
+            <button
               className={`nav-item ${activeTab === 'autoreg' ? 'active' : ''}`}
               onClick={() => setActiveTab('autoreg')}
               style={{ background: activeTab === 'autoreg' ? '' : 'rgba(233, 69, 96, 0.1)', color: activeTab === 'autoreg' ? '' : '#e94560' }}
@@ -390,6 +396,8 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
           {activeTab === 'scanner' && <ScannerPage />}
 
           {activeTab === 'ai' && <AiAssistantPage />}
+
+          {activeTab === 'activity' && <ActivityPage />}
 
           {activeTab === 'settings' && (
             <div className="accounts-section">
@@ -606,6 +614,87 @@ export function DashboardPage({ session, onLogout, onSessionUpdate }: Props) {
         </div>
       )}
 
+    </div>
+  )
+}
+
+function ActivityPage() {
+  const [worker, setWorker] = useState<any>(null)
+  const [scanner, setScanner] = useState<any>(null)
+  const [ai, setAi] = useState<any>(null)
+  const [toggleBusy, setToggleBusy] = useState(false)
+  const [toggleError, setToggleError] = useState('')
+  const refresh = useCallback(async () => {
+    const [workerStatus, scannerConfig, aiStatus] = await Promise.all([
+      window.electronAPI?.getWorkerStatus?.(),
+      window.electronAPI?.scannerGetConfig?.(),
+      window.electronAPI?.aiGetAutomationStatus?.(),
+    ])
+    setWorker(workerStatus || null)
+    setScanner(scannerConfig || null)
+    setAi(aiStatus || null)
+  }, [])
+
+  useEffect(() => {
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), 3000)
+    const onWorker = (value: any) => setWorker(value)
+    const onScanner = (value: any) => setScanner((current: any) => ({ ...current, ...value }))
+    const onAi = (value: any) => setAi((current: any) => ({ ...current, ...value }))
+    window.electronAPI?.on?.('worker:status', onWorker)
+    window.electronAPI?.on?.('scanner:status', onScanner)
+    window.electronAPI?.on?.('ai:status', onAi)
+    return () => {
+      window.clearInterval(timer)
+      window.electronAPI?.off?.('worker:status', onWorker)
+      window.electronAPI?.off?.('scanner:status', onScanner)
+      window.electronAPI?.off?.('ai:status', onAi)
+    }
+  }, [refresh])
+
+  const cardStyle: React.CSSProperties = { background: 'rgba(255,255,255,0.03)', border: '1px solid var(--border)', borderRadius: 12, padding: 18 }
+  const state = (running: boolean, busy?: boolean) => busy ? 'Đang xử lý' : running ? 'Đang chạy · chờ lượt' : 'Đã dừng'
+  const aiLogs = Array.isArray(ai?.logs) ? ai.logs : []
+  const anyFacebookRunning = Boolean(scanner?.isRunning || ai?.outreachRunning || ai?.replyRunning || worker?.activeLocalCampaigns?.includes('local_autopost'))
+  const toggleFacebook = async () => {
+    if (toggleBusy) return
+    setToggleBusy(true)
+    setToggleError('')
+    try {
+      const result = await window.electronAPI?.facebookToggleAutomations?.(!anyFacebookRunning)
+      if (!result?.success) setToggleError(result?.error || 'Không thể đổi trạng thái các luồng Facebook')
+      await refresh()
+    } catch (error: any) {
+      setToggleError(error?.message || 'Lỗi điều khiển luồng Facebook')
+    } finally {
+      setToggleBusy(false)
+    }
+  }
+
+  return (
+    <div className="accounts-section">
+      <div className="section-header">
+        <h2>📊 Hoạt động</h2>
+        <p className="section-desc">Trạng thái các luồng được cập nhật tự động mỗi 3 giây.</p>
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 18, flexWrap: 'wrap' }}>
+        <button type="button" className={anyFacebookRunning ? 'ai-btn-secondary' : 'ai-btn-primary'} disabled={toggleBusy} onClick={() => void toggleFacebook()}>
+          {toggleBusy ? 'Đang cập nhật…' : anyFacebookRunning ? '⏹ Tắt luồng Facebook' : '▶ Bật luồng Facebook'}
+        </button>
+        <span className="ai-hint">Điều khiển Auto Post Nhóm, Săn UV, AI lọc/tiếp cận và AI Trực theo cấu hình đã lưu.</span>
+      </div>
+      {toggleError && <div style={{ marginTop: 10, color: '#b91c1c' }}>{toggleError}</div>}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12, marginTop: 18 }}>
+        <div style={cardStyle}><strong>🎯 Săn UV Facebook</strong><div style={{ marginTop: 10 }}>{state(Boolean(scanner?.isRunning), Boolean(scanner?.scanning))}</div><small>Chu kỳ quét: {scanner?.intervalMinutes ?? '—'} phút</small></div>
+        <div style={cardStyle}><strong>🧠 AI lọc & tiếp cận</strong><div style={{ marginTop: 10 }}>{state(Boolean(ai?.outreachRunning), Boolean(ai?.outreachBusy))}</div><small>{ai?.outreachBusy ? 'Đang thẩm định/xử lý lead' : 'Chờ lead hoặc đến lượt tiếp theo'}</small></div>
+        <div style={cardStyle}><strong>💬 AI Trực Messenger</strong><div style={{ marginTop: 10 }}>{state(Boolean(ai?.replyRunning), Boolean(ai?.replyBusy))}</div><small>{ai?.replyBusy ? 'Đang kiểm tra hội thoại' : 'Luồng trả lời độc lập'}</small></div>
+        <div style={cardStyle}><strong>⚙️ Worker</strong><div style={{ marginTop: 10 }}>{state(Boolean(worker?.running), Boolean(worker?.currentTask))}</div><small>{worker?.currentTask ? `Tác vụ: ${worker.currentTask}` : `Tài khoản: ${worker?.accountCount ?? 0}`}</small></div>
+        <div style={cardStyle}><strong>🔄 Auto Post Nhóm</strong><div style={{ marginTop: 10 }}>{worker?.activeLocalCampaigns?.includes('local_autopost') ? (worker?.currentCampaignId === 'local_autopost' ? 'Đang đăng' : 'Đang chạy · chờ lượt') : 'Đã dừng'}</div><small>Lịch đăng tự động Facebook</small></div>
+      </div>
+      <div style={{ ...cardStyle, marginTop: 16 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}><strong>Nhật ký AI gần đây</strong><button className="ai-btn-secondary" onClick={() => void refresh()}>Làm mới</button></div>
+        {aiLogs.length === 0 ? <div className="ai-hint">Chưa có log AI trong phiên này.</div> : <div style={{ maxHeight: 360, overflow: 'auto', display: 'grid', gap: 7 }}>{aiLogs.map((entry: any, index: number) => <div key={`${entry.time}-${index}`} style={{ fontSize: 12, borderBottom: '1px solid var(--border)', paddingBottom: 7 }}><span style={{ color: 'var(--text-secondary)' }}>[{entry.time}]</span> {entry.message}</div>)}</div>}
+      </div>
     </div>
   )
 }

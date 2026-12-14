@@ -23,6 +23,15 @@ import {
 const SERVER_URL = process.env.SERVER_URL || 'https://followfree-server.onrender.com'
 const HEARTBEAT_INTERVAL_MS = 30_000
 const TASK_COOLDOWN_MS = 10 * 60_000
+const MAX_ACTIVE_PROFILES = 3
+
+function isAutomationWindowOpen(): boolean {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(new Date())
+  const hour = Number(parts.find((p) => p.type === 'hour')?.value || 0)
+  const minute = Number(parts.find((p) => p.type === 'minute')?.value || 0)
+  const current = hour * 60 + minute
+  return [[8, 9], [10, 11], [13, 14], [15, 16], [18, 19], [20, 21]].some(([start, end]) => current >= start * 60 && current < end * 60)
+}
 
 interface TaskPayload {
   id: string
@@ -68,6 +77,23 @@ export class WorkerService {
   private activeTaskContext: BrowserContext | null = null
   private activeProfileIds: Set<string> = new Set()
   private activePlatformFilter: string | null = null
+  private groupPostExecuting = false
+  private groupTurnsInFlight = 0
+  private groupRosterCursor = 0
+  private groupCampaignId: string | null = null
+  private groupSeedTask: TaskPayload | null = null
+  private groupPumpTimer: NodeJS.Timeout | null = null
+  private groupPumpAt = 0
+  private readonly accountRestUntil = new Map<string, number>()
+  private readonly runningGroupAccountIds = new Set<string>()
+  private runningGroupNames: string[] = []
+  private readonly activeGroupContexts = new Set<BrowserContext>()
+  private groupPool: {
+    items: string[]
+    readonly size: number
+    claim(): string | undefined
+    pushFront(batch: string[]): void
+  } | null = null
 
   private readonly ipv6Service = new Ipv6Service()
   private readonly localProxyService = new LocalProxyService()
@@ -83,6 +109,11 @@ export class WorkerService {
 
   private readonly nurturingService: NurturingService
   readonly scanner: ScannerService
+
+  setGroupJoinAnswerer(answerer: (question: string) => Promise<string | null>): void {
+    const executor = this.executorRegistry.get('FACEBOOK') as FacebookExecutor | undefined
+    executor?.setGroupJoinAnswerer(answerer)
+  }
 
   constructor(
     private readonly store: StoreService,
@@ -114,8 +145,8 @@ export class WorkerService {
         await this.injectSessionCookies(created.context, account, '.facebook.com')
         return created
       },
-      // Chỉ chặn Scanner toàn cục khi Nurturing đang chạy; khi Worker đăng bài thì Scanner vẫn được chạy song song bằng nick khác đang rảnh!
-      () => this.nurturingService.isRunning(),
+      // Khi đang đăng/bàn giao nhóm thì Scanner không mở nick khác; chính nick đang chạy sẽ quét 3 nhóm trong lượt của nó
+      () => this.nurturingService.isRunning() || this.isGroupPostPipelineActive(),
       (channel, data) => this.pushEvent(channel, data),
       (accountId) => this.activeProfileIds.has(accountId),
     )
@@ -202,6 +233,12 @@ export class WorkerService {
     if (this.activeTaskContext) {
       void this.activeTaskContext.close().catch(() => {})
     }
+    for (const context of this.activeGroupContexts) {
+      void context.close().catch(() => {})
+    }
+    this.activeGroupContexts.clear()
+    if (this.groupPool) this.groupPool.items.length = 0
+    if (this.groupPumpTimer) clearTimeout(this.groupPumpTimer)
 
     this.nurturingService.stopNurturing()
     this.currentTask = null
@@ -411,16 +448,244 @@ export class WorkerService {
       console.log(`[LocalScheduler] Đang đóng trình duyệt của tác vụ ${campaignId} đang chạy...`)
       void this.activeTaskContext.close().catch(() => {})
     }
+    if (this.groupCampaignId === campaignId) {
+      if (this.groupPool) this.groupPool.items.length = 0
+      if (this.groupPumpTimer) clearTimeout(this.groupPumpTimer)
+      for (const context of this.activeGroupContexts) {
+        void context.close().catch(() => {})
+      }
+    }
 
     this.pushEvent('worker:status', this.getStatus())
   }
 
-  private async processNextTask() {
-    if (!this.running || this.currentTask) return
-    if (this.taskQueue.length === 0) {
-      // Hàng đợi rỗng, không tự ý chiếm quyền trình duyệt
+  private readPostGroups(task: TaskPayload): string[] {
+    const meta = (task as any).metadata || {}
+    const campaignMeta = (task as any).campaign?.metadata || {}
+    const groups = [
+      ...(meta.remainingGroups || meta.groupIds || meta.schedule?.groupIds || campaignMeta.schedule?.groupIds || campaignMeta.groupIds || []),
+    ]
+    if (groups.length === 0 && meta.groupId) groups.push(meta.groupId)
+    return groups.filter((group: unknown) => typeof group === 'string' && group.trim().length > 0)
+  }
+
+  private armGroupPool(task: TaskPayload): boolean {
+    const items = this.readPostGroups(task)
+    if (items.length === 0) {
+      console.error('[Worker] Không có nhóm để đăng.')
+      return false
+    }
+    this.groupPool = {
+      items,
+      get size() { return items.length },
+      claim() { return items.shift() },
+      pushFront(batch: string[]) { items.unshift(...batch) },
+    }
+    this.groupSeedTask = task
+    this.groupCampaignId = task.campaignId || task.campaign?.id || 'local_autopost'
+    this.currentCampaignId = this.groupCampaignId
+    this.currentTask = 'POST_GROUP'
+    this.groupRosterCursor = 0
+    const slots = Math.min(MAX_ACTIVE_PROFILES, items.length)
+    console.log(`[Worker] 🚀 ${slots} nick chạy cùng lúc, mỗi nick một việc. Kho còn ${items.length} nhóm.`)
+    this.pushEvent('worker:status', this.getStatus())
+    return true
+  }
+
+  private facebookRoster() {
+    return this.store.getAccounts().filter((account) =>
+      (account.platform || '').toUpperCase() === 'FACEBOOK' && account.status === 'ACTIVE',
+    )
+  }
+
+  private pickParallelAccount(): { account: any; slot: number } | null {
+    const roster = this.facebookRoster()
+    if (roster.length === 0) return null
+    const dailyLimit = this.store.getSettings().maxPostsPerAccountPerDay ?? 8
+    const now = Date.now()
+    for (let step = 0; step < roster.length; step++) {
+      const index = (this.groupRosterCursor + step) % roster.length
+      const account = roster[index]
+      if (this.runningGroupAccountIds.has(account.id) || this.activeProfileIds.has(account.id)) continue
+      if ((this.accountRestUntil.get(account.id) || 0) > now) continue
+      if (dailyLimit > 0 && this.store.getAccountDailyStats(account.id).postsToday >= dailyLimit) continue
+      if (!this.ipv6Available && !parseProxyConfig(account.proxy)) {
+        if (!this.store.activeIpv4Accounts.has(account.id) && this.store.activeIpv4Accounts.size >= 5) continue
+        this.store.activeIpv4Accounts.add(account.id)
+      }
+      this.groupRosterCursor = (index + 1) % roster.length
+      return { account, slot: index + 1 }
+    }
+    return null
+  }
+
+  private msUntilNextFreeAccount(): number {
+    const now = Date.now()
+    const waits = [...this.accountRestUntil.values()].map((until) => until - now).filter((wait) => wait > 0)
+    if (waits.length === 0) return 15_000
+    return Math.min(...waits) + 300
+  }
+
+  private scheduleGroupPump(delayMs: number) {
+    const fireAt = Date.now() + delayMs
+    if (this.groupPumpTimer && this.groupPumpAt <= fireAt) return
+    if (this.groupPumpTimer) clearTimeout(this.groupPumpTimer)
+    this.groupPumpAt = fireAt
+    this.groupPumpTimer = setTimeout(() => {
+      this.groupPumpTimer = null
+      this.groupPumpAt = 0
+      this.pumpGroupTurns()
+    }, delayMs)
+  }
+
+  private finishGroupWaveIfIdle() {
+    if (this.groupTurnsInFlight > 0 || !this.groupPool || this.groupPool.size > 0) return
+    console.log('[Worker] ✅ Hết danh sách nhóm. Các nick đang chạy đã xong phần của mình.')
+    this.groupPool = null
+    this.groupSeedTask = null
+    this.groupCampaignId = null
+    if (this.currentTask === 'POST_GROUP') this.currentTask = null
+    this.currentCampaignId = null
+    this.currentAccountName = undefined
+    this.runningGroupNames = []
+    this.pushEvent('worker:status', this.getStatus())
+    if (this.taskQueue.length > 0) {
+      setTimeout(() => { void this.processNextTask() }, 1000)
+    }
+  }
+
+  private pumpGroupTurns() {
+    if (!this.running || !this.groupPool || !this.groupSeedTask) return
+    if (this.groupCampaignId && this.cancelledCampaignIds.has(this.groupCampaignId)) {
+      this.groupPool.items.length = 0
+      this.finishGroupWaveIfIdle()
       return
     }
+    if (!isAutomationWindowOpen()) {
+      this.scheduleGroupPump(60_000)
+      return
+    }
+
+    while (this.groupTurnsInFlight < MAX_ACTIVE_PROFILES && this.groupPool.size > 0) {
+      const picked = this.pickParallelAccount()
+      if (!picked) {
+        const dailyLimit = this.store.getSettings().maxPostsPerAccountPerDay ?? 8
+        const anyoneCanPostLater = this.facebookRoster().some((account) => {
+          if (this.runningGroupAccountIds.has(account.id) || this.activeProfileIds.has(account.id)) return true
+          if ((this.accountRestUntil.get(account.id) || 0) > Date.now()) return true
+          const postsToday = this.store.getAccountDailyStats(account.id).postsToday
+          return dailyLimit <= 0 || postsToday < dailyLimit
+        })
+        if (!anyoneCanPostLater) {
+          console.warn(this.facebookRoster().length === 0
+            ? '[Worker] Không còn nick Facebook ACTIVE để đăng.'
+            : `[Worker] 🛡️ Các nick đã chạm trần ${dailyLimit} bài/ngày. Dừng để bảo vệ nick.`)
+          this.groupPool.items.length = 0
+          this.finishGroupWaveIfIdle()
+        } else {
+          this.scheduleGroupPump(this.msUntilNextFreeAccount())
+        }
+        break
+      }
+
+      this.groupTurnsInFlight++
+      this.runningGroupAccountIds.add(picked.account.id)
+      const restMs = 120_000 + Math.floor(Math.random() * 60_000)
+      void this.runParallelTurn(picked.account, picked.slot).finally(() => {
+        this.groupTurnsInFlight--
+        this.runningGroupAccountIds.delete(picked.account.id)
+        this.runningGroupNames = this.runningGroupNames.filter((name) => name !== picked.account.username)
+        this.currentAccountName = this.runningGroupNames.join(', ') || undefined
+        this.accountRestUntil.set(picked.account.id, Date.now() + restMs)
+        const mins = Math.floor(restMs / 60_000)
+        const secs = Math.round((restMs % 60_000) / 1000)
+        console.log(`[Worker] ⏳ ${picked.account.username} nghỉ ${mins} phút ${secs} giây. Slot này chờ hết giờ nghỉ rồi mới gọi nick kế tiếp.`)
+        this.pushEvent('worker:status', this.getStatus())
+        this.scheduleGroupPump(restMs)
+        this.finishGroupWaveIfIdle()
+      })
+    }
+  }
+
+  private async runParallelTurn(account: any, slot: number) {
+    const seed = this.groupSeedTask
+    if (!seed || !this.groupPool) return
+    const turnTask: any = {
+      ...seed,
+      id: `task_${Date.now()}_${account.id}`,
+      metadata: { ...((seed as any).metadata || {}), accountSlot: slot },
+    }
+    turnTask.__groupPool = this.groupPool
+    this.runningGroupNames.push(account.username)
+    this.currentAccountName = this.runningGroupNames.join(', ')
+    this.currentTask = 'POST_GROUP'
+    const scanFirst = slot % 2 === 1
+    console.log(`[Worker] 🔢 Nick #${slot} "${account.username}" chạy song song (${scanFirst ? 'quét 3 nhóm rồi đăng 2–5' : 'đăng 2–5 rồi quét 3 nhóm'})`)
+    this.pushEvent('worker:status', this.getStatus())
+
+    const executor = this.executorRegistry.get('FACEBOOK')
+    if (!executor) return
+    this.groupPostExecuting = true
+    try {
+      const result = await this.executeWithPlaywright(turnTask, account, executor)
+      if (result === 'RESTRICTED') {
+        console.warn(`[Worker] Tài khoản ${account.username} bị giới hạn/cấm đăng. Cập nhật trạng thái -> RESTRICTED`)
+        this.store.updateAccountStatus(account.id, 'RESTRICTED')
+        this.reportTaskResult(turnTask.id, account.id, false, 'RESTRICTED')
+        const campaignId = this.groupCampaignId || seed.campaignId || seed.campaign?.id || 'local_autopost'
+        console.warn(`[Worker] Dừng toàn bộ lượt Auto Post ${campaignId} sau khi phát hiện hạn chế.`)
+        this.stopLocalCampaign(campaignId)
+      } else if (result === true) {
+        const stats = this.store.getWorkerStats()
+        this.store.updateWorkerStats({
+          tasksCompleted: stats.tasksCompleted + 1,
+          totalPointsEarned: stats.totalPointsEarned + 1,
+          lastRunAt: new Date().toISOString(),
+        })
+        this.reportTaskResult(turnTask.id, account.id, true)
+        this.pushEvent('worker:task_completed', { taskId: turnTask.id, accountName: account.username })
+      } else {
+        this.reportTaskResult(turnTask.id, account.id, false, result === 'ALREADY_DONE' ? 'ALREADY_DONE' : undefined)
+      }
+    } catch (err: any) {
+      console.error('Task execution error:', err)
+      if (account.status === 'CHECKPOINT' || /checkpoint|xác minh danh tính/i.test(String(err?.message || ''))) {
+        const campaignId = this.groupCampaignId || seed.campaignId || seed.campaign?.id || 'local_autopost'
+        console.warn(`[Worker] Dừng toàn bộ lượt Auto Post ${campaignId} do tài khoản ${account.username} gặp checkpoint.`)
+        this.stopLocalCampaign(campaignId)
+      }
+      this.reportTaskResult(turnTask.id, account.id, false, err.message)
+    } finally {
+      if (this.groupTurnsInFlight <= 1) this.groupPostExecuting = false
+    }
+  }
+
+  private async processNextTask() {
+    if (!this.running) return
+    if (!isAutomationWindowOpen()) {
+      this.taskCooldownTimer = setTimeout(() => { void this.processNextTask() }, 60_000)
+      return
+    }
+
+    const head = this.taskQueue[0]
+    const headIsFacebookPost = head?.campaign?.actionType === 'POST_GROUP'
+      && (head.campaign?.platform || '').toUpperCase() === 'FACEBOOK'
+    if (this.groupPool || headIsFacebookPost) {
+      if (!this.groupPool && headIsFacebookPost) {
+        if (this.currentTask && this.currentTask !== 'POST_GROUP') return
+        const task = this.taskQueue.shift()!
+        const taskCampaignId = task.campaignId || task.campaign?.id || null
+        if (taskCampaignId && this.cancelledCampaignIds.has(taskCampaignId)) {
+          return this.processNextTask()
+        }
+        if (!this.armGroupPool(task)) return
+      }
+      this.pumpGroupTurns()
+      return
+    }
+
+    if (this.currentTask || this.groupTurnsInFlight > 0) return
+    if (this.taskQueue.length === 0) return
     const task = this.taskQueue.shift()!
     const taskCampaignId = task.campaignId || task.campaign?.id || null
     if (taskCampaignId && this.cancelledCampaignIds.has(taskCampaignId)) {
@@ -529,21 +794,36 @@ export class WorkerService {
       let account: any
       if (isGroupPostTask) {
         const lastAccountId = (task as any).metadata?.lastAccountId as string | undefined
-        // Ưu tiên nick đăng ít bài nhất trong ngày, không trùng nick vừa chạy lượt trước (nếu có nick khác), và nghỉ lâu nhất
-        const sorted = [...idleMatchingAccounts].sort((a, b) => {
-          if (lastAccountId && idleMatchingAccounts.length > 1) {
-            const isLastA = a.id === lastAccountId ? 1 : 0
-            const isLastB = b.id === lastAccountId ? 1 : 0
-            if (isLastA !== isLastB) return isLastA - isLastB
+        // Đi đúng thứ tự danh sách nick: nick 1 xong thì nick 2, không nhảy theo số bài trong ngày
+        const roster = this.store.getAccounts().filter((a) =>
+          (a.platform || '').toUpperCase() === platform.toUpperCase() && a.status === 'ACTIVE',
+        )
+        const eligibleIds = roster
+          .filter((a) => idleMatchingAccounts.some((idle) => idle.id === a.id))
+          .map((a) => a.id)
+        let cursor = 0
+        if (lastAccountId) {
+          const lastIdx = roster.findIndex((a) => a.id === lastAccountId)
+          cursor = lastIdx >= 0 ? (lastIdx + 1) % Math.max(roster.length, 1) : 0
+        }
+        let chosenId = eligibleIds[0]
+        if (roster.length > 0 && eligibleIds.length > 0) {
+          for (let step = 0; step < roster.length; step++) {
+            const candidate = roster[(cursor + step) % roster.length]
+            if (eligibleIds.includes(candidate.id)) {
+              chosenId = candidate.id
+              break
+            }
           }
-          const statA = this.store.getAccountDailyStats(a.id)
-          const statB = this.store.getAccountDailyStats(b.id)
-          if (statA.postsToday !== statB.postsToday) return statA.postsToday - statB.postsToday
-          return (statA.lastActiveAt || 0) - (statB.lastActiveAt || 0)
-        })
-        account = sorted[0]
+        }
+        account = idleMatchingAccounts.find((a) => a.id === chosenId) || idleMatchingAccounts[0]
+        const slot = Math.max(1, roster.findIndex((a) => a.id === account.id) + 1)
+        const scanFirst = slot % 2 === 1
+        ;(task as any).metadata = { ...((task as any).metadata || {}), accountSlot: slot }
         const accStats = this.store.getAccountDailyStats(account.id)
-        console.log(`[Worker] 🔄 Xoay vòng chọn nick "${account.username}" (đã đăng ${accStats.postsToday}/${dailyLimit} bài hôm nay)`)
+        console.log(
+          `[Worker] 🔢 Nick #${slot} "${account.username}" (${scanFirst ? 'lẻ: quét 3 nhóm → đăng 2–5 nhóm' : 'chẵn: đăng 2–5 nhóm → quét 3 nhóm'}) · đã đăng ${accStats.postsToday}/${dailyLimit} bài hôm nay`,
+        )
       } else {
         if (this.roundRobinIndex[platform] === undefined) {
           this.roundRobinIndex[platform] = 0
@@ -556,6 +836,7 @@ export class WorkerService {
       this.currentAccountName = account.username
       this.pushEvent('worker:status', this.getStatus())
 
+      if (isGroupPostTask) this.groupPostExecuting = true
       const result = await this.executeWithPlaywright(task, account, executor)
 
       // Nếu nick hiện tại đã hoàn thành lượt random 2-5 bài (hoặc chạm trần ngày) mà vẫn còn nhóm chưa đăng -> giao phần còn lại cho nick kế tiếp trong dàn 4 nick
@@ -622,7 +903,17 @@ export class WorkerService {
     }
   }
 
+  private isGroupPostPipelineActive(): boolean {
+    if (this.groupPostExecuting || this.groupTurnsInFlight > 0) return true
+    if (this.groupPool && this.groupPool.size > 0) return true
+    return this.taskQueue.some((t) => {
+      const action = t.campaign?.actionType
+      return action === 'POST_GROUP' || action === 'SHARE_GROUP'
+    })
+  }
+
   private finishTask() {
+    this.groupPostExecuting = false
     if (this.currentCampaignId && !this.localTimers[this.currentCampaignId]) {
       this.cancelledCampaignIds.delete(this.currentCampaignId)
     }
@@ -633,12 +924,14 @@ export class WorkerService {
     if (this.taskQueue.length > 0) {
       const nextTask = this.taskQueue[0]
       const isHandoff = nextTask?.id?.endsWith('_handoff')
-      // Khi bàn giao nhóm còn lại sang nick khác: nghỉ ngẫu nhiên 3-6 phút để đỡ giống bot và giảm tải mỗi lượt
+      // Nick vừa xong lượt thì nghỉ 2–3 phút rồi mới tới nick kế tiếp trong danh sách
       const cooldownMs = isHandoff
-        ? (Math.floor(Math.random() * 180_000) + 180_000)
+        ? (Math.floor(Math.random() * 60_000) + 120_000)
         : TASK_COOLDOWN_MS
       if (isHandoff) {
-        console.log(`[Worker] ⏳ Chờ ${Math.round(cooldownMs / 60_000)} phút rồi xoay sang nick tiếp theo đăng phần nhóm còn lại...`)
+        const mins = Math.floor(cooldownMs / 60_000)
+        const secs = Math.round((cooldownMs % 60_000) / 1000)
+        console.log(`[Worker] ⏳ Nick này nghỉ ${mins} phút ${secs} giây rồi tới nick tiếp theo, cho đến khi hết danh sách nhóm...`)
       }
       this.taskCooldownTimer = setTimeout(() => this.processNextTask(), cooldownMs)
     }
@@ -653,7 +946,6 @@ export class WorkerService {
    * OmniLogin fingerprint, proxy, and cookies. Returns null if the profile is currently busy.
    */
   async createManagedSession(accountId: string): Promise<{ context: BrowserContext; page: Page } | null> {
-    if (this.activeProfileIds.has(accountId)) return null
     const account = this.store.findAccountById(accountId)
     if (!account) return null
 
@@ -669,9 +961,7 @@ export class WorkerService {
       if (this.ipv6Available) {
         const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
         if (fixedIp && (await this.ipv6Service.bindIpToSystem(fixedIp))) {
-          this.localProxyService.start(8888)
-          this.localProxyService.setBindIp(fixedIp)
-          fallbackProxyUrl = 'http://127.0.0.1:8888'
+          fallbackProxyUrl = await this.localProxyService.ensureProxyForBindIp(fixedIp)
         } else {
           this.ipv6BindBlocked = true
           this.localProxyService.setBindIp(null)
@@ -679,16 +969,21 @@ export class WorkerService {
       }
     }
 
-    const created = await this.createBrowserContext(accountId, fallbackProxyUrl)
-    await this.injectSessionCookies(created.context, account, '.facebook.com').catch(() => {})
-    return created
+    try {
+      const created = await this.createBrowserContext(accountId, fallbackProxyUrl)
+      await this.injectSessionCookies(created.context, account, '.facebook.com').catch(() => {})
+      return created
+    } catch (error) {
+      this.activeProfileIds.delete(accountId)
+      throw error
+    }
   }
 
   /**
    * Opens an isolated Playwright browser profile using the exact same fingerprint,
    * proxy, and persistent profile directory as automated tasks (OmniLogin behavior).
    */
-  async openAccountBrowser(accountId: string): Promise<{ success: boolean; error?: string }> {
+  async openAccountBrowser(accountId: string, targetUrl?: string): Promise<{ success: boolean; error?: string; unreadCount?: number }> {
     const account = this.store.findAccountById(accountId)
     if (!account) return { success: false, error: 'Không tìm thấy tài khoản' }
     if (this.activeProfileIds.has(accountId)) {
@@ -696,6 +991,9 @@ export class WorkerService {
         success: false,
         error: 'Profile của nick này đang chạy tác vụ tự động. Vui lòng đợi xong hoặc dừng trước khi mở thủ công.',
       }
+    }
+    if (this.activeProfileIds.size >= MAX_ACTIVE_PROFILES) {
+      return { success: false, error: `Đã có ${MAX_ACTIVE_PROFILES} profile đang chạy. Tài khoản này sẽ được mở sau khi có profile rảnh.` }
     }
 
     const platform = (account.platform || 'FACEBOOK').toUpperCase()
@@ -722,9 +1020,7 @@ export class WorkerService {
       if (this.ipv6Available) {
         const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
         if (fixedIp && (await this.ipv6Service.bindIpToSystem(fixedIp))) {
-          this.localProxyService.start(8888)
-          this.localProxyService.setBindIp(fixedIp)
-          fallbackProxyUrl = 'http://127.0.0.1:8888'
+          fallbackProxyUrl = await this.localProxyService.ensureProxyForBindIp(fixedIp)
         } else {
           this.ipv6BindBlocked = true
           this.localProxyService.setBindIp(null)
@@ -757,22 +1053,79 @@ export class WorkerService {
         syncTimer = null
       }
       if (latestCookies.length > 0) {
-        const newCookieStr = JSON.stringify(latestCookies)
-        this.store.updateAccountCookie(accountId, newCookieStr)
         const hasLoginCookie = latestCookies.some(
           c => c.name === 'c_user' || c.name === 'sessionid' || c.name === 'ds_user_id',
         )
+        // Only overwrite stored cookies when a real authenticated session exists
         if (hasLoginCookie) {
+          this.store.updateAccountCookie(accountId, JSON.stringify(latestCookies))
           this.store.updateAccountStatus(accountId, 'ACTIVE')
+          this.reportCapacityUpdate()
+          console.log(`[OmniProfile] Đã lưu ${latestCookies.length} cookies cho ${account.username} sau khi đóng trình duyệt.`)
+        } else {
+          console.warn(`[OmniProfile] Phiên đóng cho ${account.username} chưa có cookie đăng nhập -> giữ nguyên cookie đã lưu.`)
         }
-        this.reportCapacityUpdate()
-        console.log(`[OmniProfile] Đã lưu ${latestCookies.length} cookies cho ${account.username} sau khi đóng trình duyệt.`)
       }
     })
 
-    void page.goto(target.url, { waitUntil: 'domcontentloaded', timeout: 35000 }).catch(() => {})
+    const destination = targetUrl || target.url
+    if (!/^https:\/\/(?:www\.)?facebook\.com(?:\/|$)/i.test(destination) && platform === 'FACEBOOK') {
+      await context.close().catch(() => {})
+      return { success: false, error: 'Link Facebook không hợp lệ' }
+    }
+    try {
+      await page.goto(destination, { waitUntil: 'domcontentloaded', timeout: 35000 })
+      if (/facebook\.com\/messages\//i.test(destination)) {
+        await this.fillMessengerRecoveryPin(page, account.messengerPin)
+      }
+    } catch (error: any) {
+      console.error(`[OmniProfile] Không mở được trang ${destination}:`, error?.message || error)
+      return { success: false, error: `Không tải được trang tài khoản: ${error?.message || 'lỗi điều hướng'}` }
+    }
     void captureCookies()
+    if (/facebook\.com\/messages\//i.test(destination)) {
+      await new Promise((resolve) => setTimeout(resolve, 1500))
+      const unreadCount = await page.evaluate(() => {
+        const blueDots = new Set<Element>()
+        for (const el of Array.from(document.querySelectorAll('*'))) {
+          const text = `${el.getAttribute('aria-label') || ''} ${(el as HTMLElement).innerText || ''}`.toLowerCase()
+          const style = window.getComputedStyle(el as HTMLElement)
+          const rect = (el as HTMLElement).getBoundingClientRect()
+          const match = style.backgroundColor.match(/rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)/i)
+          if (match && Number(match[3]) > Number(match[1]) * 1.4 && Number(match[3]) > Number(match[2]) * 1.25 && rect.width >= 5 && rect.width <= 20 && rect.height >= 5 && rect.height <= 20) blueDots.add(el)
+        }
+        if (blueDots.size > 0) return blueDots.size
+        return Array.from(document.querySelectorAll('[aria-label*="chưa đọc" i], [aria-label*="unread" i]')).length
+      }).catch(() => 0)
+      return { success: true, unreadCount }
+    }
     return { success: true }
+  }
+
+  private async fillMessengerRecoveryPin(page: Page, pin?: string): Promise<void> {
+    if (!pin?.trim()) return
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+      const dialog = page.locator('[role="dialog"]:visible').last()
+      if (await dialog.count().catch(() => 0) === 0) continue
+      const dialogText = await dialog.innerText().catch(() => '')
+      if (!/(nhập mã PIN để khôi phục|enter your PIN to restore|mã PIN)/i.test(dialogText)) continue
+      const inputs = dialog.locator('input:visible')
+      const count = await inputs.count().catch(() => 0)
+      if (count >= 6) {
+        for (let i = 0; i < 6; i += 1) await inputs.nth(i).fill('1').catch(() => {})
+      } else {
+        if (count > 0) {
+          await inputs.first().click().catch(() => {})
+          await page.keyboard.type(pin.trim(), { delay: 80 }).catch(() => {})
+        }
+      }
+      const confirmButton = dialog.getByRole('button', { name: /tiếp tục|khôi phục|xác nhận|continue|restore|confirm|done/i }).last()
+      if (await confirmButton.isVisible().catch(() => false)) await confirmButton.click().catch(() => {})
+      else await page.keyboard.press('Enter').catch(() => {})
+      await new Promise((resolve) => setTimeout(resolve, 4000))
+      return
+    }
   }
 
   private async createBrowserContext(
@@ -780,6 +1133,12 @@ export class WorkerService {
     proxyUrl?: string,
     options?: { forceHeadless?: boolean },
   ): Promise<{ context: BrowserContext; page: Page }> {
+    // Shared FIFO-style slot gate for scanner, AI, worker and manual profiles.
+    // One profile ID can only own one live context.
+    while (this.activeProfileIds.has(accountId) || this.activeProfileIds.size >= MAX_ACTIVE_PROFILES) {
+      await new Promise((resolve) => setTimeout(resolve, 750))
+    }
+    this.activeProfileIds.add(accountId)
     const { app } = require('electron')
     const path = require('path')
     const fs = require('fs')
@@ -912,27 +1271,40 @@ export class WorkerService {
   /** Loads the stored login cookies into the browser profile when it has no active session yet. */
   private async injectSessionCookies(context: BrowserContext, account: { cookieData?: string }, fallbackDomain: string): Promise<void> {
     const existingCookies = await context.cookies().catch(() => [])
-    const hasSession = existingCookies.some(c => c.name === 'c_user' || c.name === 'sessionid')
+    const isFb = fallbackDomain.includes('facebook.com')
+    const hasSession = isFb
+      ? existingCookies.some(c => c.name === 'c_user') && existingCookies.some(c => c.name === 'xs')
+      : existingCookies.some(c => c.name === 'c_user' || c.name === 'sessionid' || c.name === 'ds_user_id')
     if (hasSession || !account.cookieData) return
 
     let rawCookies: any[] = []
     try {
       rawCookies = JSON.parse(account.cookieData)
     } catch {
-      rawCookies = account.cookieData.split(';').map((pair: string) => {
-        const [name, ...rest] = pair.trim().split('=')
-        return { name, value: rest.join('='), domain: fallbackDomain, path: '/' }
-      })
+      const mobileUiCookies = new Set(['wd', 'm_pixel_ratio', 'vpd', 'wl_cbv'])
+      rawCookies = account.cookieData
+        .split(';')
+        .map((pair: string) => {
+          const trimmed = pair.trim()
+          if (!trimmed || !trimmed.includes('=')) return null
+          const [name, ...rest] = trimmed.split('=')
+          const cleanName = name.trim()
+          const cleanVal = rest.join('=').trim()
+          if (!cleanName || !cleanVal || (isFb && mobileUiCookies.has(cleanName))) return null
+          return { name: cleanName, value: cleanVal, domain: fallbackDomain, path: '/' }
+        })
+        .filter(Boolean) as any[]
     }
 
-    if (!Array.isArray(rawCookies)) return
+    if (!Array.isArray(rawCookies) || rawCookies.length === 0) return
 
+    const defaultExpires = Math.floor(Date.now() / 1000) + 90 * 24 * 60 * 60
     const sanitizedCookies: any[] = []
     for (const c of rawCookies) {
       if (!c || !c.name || typeof c.name !== 'string') continue
       const cookieObj: any = {
-        name: c.name,
-        value: c.value || '',
+        name: c.name.trim(),
+        value: String(c.value ?? ''),
         path: c.path || '/',
         domain: c.domain || fallbackDomain,
         secure: typeof c.secure === 'boolean' ? c.secure : true,
@@ -943,11 +1315,15 @@ export class WorkerService {
         if (s === 'strict') cookieObj.sameSite = 'Strict'
         else if (s === 'lax') cookieObj.sameSite = 'Lax'
         else if (s === 'none') cookieObj.sameSite = 'None'
+      } else if (isFb && cookieObj.secure) {
+        cookieObj.sameSite = 'None'
       }
       if (c.expirationDate && typeof c.expirationDate === 'number') {
         cookieObj.expires = Math.floor(c.expirationDate)
       } else if (c.expires && typeof c.expires === 'number') {
         cookieObj.expires = Math.floor(c.expires)
+      } else {
+        cookieObj.expires = defaultExpires
       }
       sanitizedCookies.push(cookieObj)
     }
@@ -970,31 +1346,22 @@ export class WorkerService {
     account: any,
     executor: IPlatformExecutor,
   ): Promise<boolean | string> {
-    let bound = false
+    let proxyUrl: string | undefined
     try {
-      if (this.ipv6Available) {
+      if (this.ipv6Available && !parseProxyConfig(account.proxy)) {
         const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
-        if (fixedIp) {
-          bound = await this.ipv6Service.bindIpToSystem(fixedIp)
-          if (bound) {
-            this.localProxyService.setBindIp(fixedIp)
-            await new Promise(r => setTimeout(r, 3000))
-          } else {
-            this.localProxyService.setBindIp(null)
-          }
+        if (fixedIp && await this.ipv6Service.bindIpToSystem(fixedIp)) {
+          proxyUrl = await this.localProxyService.ensureProxyForBindIp(fixedIp)
         }
-      } else {
-        this.localProxyService.setBindIp(null)
       }
     } catch (e: any) {
-      this.localProxyService.setBindIp(null)
+      console.warn('[Worker] Không gắn được IPv6 riêng cho nick này:', e?.message || e)
     }
-
-    const proxyUrl = bound ? 'http://127.0.0.1:8888' : undefined
     const taskCampaignId = task.campaignId || task.campaign?.id
     const shouldStop = () => !this.running || (Boolean(taskCampaignId) && this.cancelledCampaignIds.has(taskCampaignId!))
     const { context, page } = await this.createBrowserContext(account.id, proxyUrl)
     this.activeTaskContext = context
+    this.activeGroupContexts.add(context)
 
     try {
       if (shouldStop()) {
@@ -1074,6 +1441,7 @@ export class WorkerService {
 
       return result
     } finally {
+      this.activeGroupContexts.delete(context)
       if (this.activeTaskContext === context) {
         this.activeTaskContext = null
       }

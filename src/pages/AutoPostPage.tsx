@@ -163,6 +163,32 @@ export default function AutoPostPage({ addLog, session }: Props) {
     }
   };
 
+  const handleJoinListedGroups = async () => {
+    const groups = groupIds.split('\n').map((g) => g.trim()).filter((g) => g && g !== '[NHÓM_ĐÃ_THAM_GIA]')
+    if (!groups.length) {
+      setStatusMsg({ text: 'Hãy nhập URL hoặc ID nhóm cụ thể trước.', type: 'error' })
+      return
+    }
+    setIsLoading(true)
+    try {
+      const result = await window.electronAPI?.createLocalCampaign?.({
+        platform: 'FACEBOOK',
+        actionType: 'JOIN_GROUPS',
+        targetUrl: groups[0],
+        targetCount: groups.length,
+        metadata: { groupIds: groups, schedule: { groupIds: groups, repeat: false, interval: 0 } },
+      })
+      if (result?.error) throw new Error(result.error)
+      await window.electronAPI?.startWorker?.()
+      setStatusMsg({ text: `Đã đưa ${groups.length} nhóm vào hàng đợi tham gia. Nhóm cần duyệt/câu trả lời sẽ chờ bạn xử lý thủ công.`, type: 'success' })
+      addLog(`Đã xếp hàng tham gia ${groups.length} nhóm Facebook.`, 'success')
+    } catch (error: any) {
+      setStatusMsg({ text: error?.message || 'Không thể xếp hàng tham gia nhóm.', type: 'error' })
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
   return (
     <div className="accounts-section" style={{ maxWidth: '800px', margin: '0 auto', padding: '10px' }}>
       <div className="section-header" style={{ textAlign: 'center', marginBottom: '30px' }}>
@@ -329,7 +355,7 @@ export default function AutoPostPage({ addLog, session }: Props) {
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <label style={{ fontSize: '13px', fontWeight: 500, color: 'var(--text-secondary)' }}>🎯 Danh sách từ khoá tìm nhóm (Mỗi từ khoá 1 dòng):</label>
+            <label style={{ fontSize: '13px', fontWeight: 500, color: 'var(--text-secondary)' }}>📣 Danh sách nhóm đăng theo chỉ định (URL/ID nhóm, mỗi dòng một nhóm):</label>
             <button
               type="button"
               onClick={() => setGroupIds(prev => prev ? prev + '\n[NHÓM_ĐÃ_THAM_GIA]' : '[NHÓM_ĐÃ_THAM_GIA]')}
@@ -339,14 +365,14 @@ export default function AutoPostPage({ addLog, session }: Props) {
                 fontSize: '11px', cursor: 'pointer'
               }}
             >
-              ➕ Đăng nhóm đã tham gia
+              ➕ Dùng nhóm đã tham gia
             </button>
           </div>
           <textarea 
             rows={5}
             value={groupIds} 
             onChange={e => setGroupIds(e.target.value)} 
-            placeholder="Ví dụ:&#10;sinh viên&#10;bất động sản&#10;kiếm tiền online" 
+            placeholder="https://www.facebook.com/groups/123456789&#10;123456789&#10;[NHÓM_ĐÃ_THAM_GIA] để dùng nhóm đã tham gia từ hệ thống" 
             style={{
               width: '100%', padding: '12px 14px', background: 'var(--bg-primary)',
               border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)',
@@ -354,6 +380,10 @@ export default function AutoPostPage({ addLog, session }: Props) {
               fontFamily: 'monospace'
             }}
           />
+          <button type="button" className="ai-btn-secondary" disabled={isLoading} onClick={() => void handleJoinListedGroups()}>
+            {isLoading ? 'Đang xếp hàng…' : '👥 Tham gia các nhóm trong danh sách'}
+          </button>
+          <small style={{ color: 'var(--text-muted)' }}>Chỉ gửi yêu cầu tham gia. Nhóm yêu cầu câu trả lời hoặc duyệt sẽ không được tự trả lời/thao tác tiếp.</small>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>

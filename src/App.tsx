@@ -61,7 +61,10 @@ declare global {
 
       scannerGetConfig: () => Promise<{
         industryMode?: 'RECRUITMENT' | 'SPA_BEAUTY'
+        groupSourceMode?: 'keywords' | 'joined'
         groups: string[]
+        groupsByKeyword?: string[]
+        joinedGroups?: string[]
         keywords: string[]
         intentKeywords?: string[]
         commentKeywords?: string[]
@@ -78,7 +81,10 @@ declare global {
       }>
       scannerSaveConfig: (input: {
         industryMode?: 'RECRUITMENT' | 'SPA_BEAUTY'
+        groupSourceMode?: 'keywords' | 'joined'
         groups: string[]
+        groupsByKeyword?: string[]
+        joinedGroups?: string[]
         keywords: string[]
         intentKeywords?: string[]
         commentKeywords?: string[]
@@ -107,6 +113,7 @@ declare global {
       scannerRemovePage?: (id: string) => Promise<{ success: boolean }>
       scannerClearPages?: () => Promise<{ success: boolean }>
       scannerOpenExternal: (url: string) => Promise<{ success: boolean }>
+      scannerOpenLead: (url: string) => Promise<{ success: boolean; error?: string; account?: string }>
       onScannerEvent: (channel: 'scanner:new_lead' | 'scanner:status' | 'scanner:log' | 'scanner:pages_updated', cb: (data: any) => void) => () => void
 
       aiGetConfig: () => Promise<any>
@@ -131,11 +138,15 @@ declare global {
         outreachBusy?: boolean
         logs?: Array<{ time: string; message: string }>
       }>
+      facebookToggleAutomations?: (enabled: boolean) => Promise<{ success: boolean; error?: string }>
       aiGetAccounts?: () => Promise<any[]>
+      aiGetUnreadMessageCount?: (id: string) => Promise<{ count: number; error?: string }>
       aiLoginAccount?: () => Promise<{ success: boolean; account?: any; error?: string }>
       aiImportAccount?: (rawInput: string) => Promise<{ success: boolean; added: number; accounts?: any[]; error?: string }>
       aiOpenAccountBrowser?: (id: string) => Promise<{ success: boolean; error?: string }>
+      aiDebugOpenMessenger?: (id: string) => Promise<{ success: boolean; error?: string; unreadCount?: number }>
       aiUpdateAccountProxy?: (id: string, proxy: string) => Promise<{ success: boolean; account?: any }>
+      aiUpdateMessengerPin?: (id: string, pin: string) => Promise<{ success: boolean }>
       aiRemoveAccount?: (id: string) => Promise<{ success: boolean }>
       aiClearDmLimit?: (id: string) => Promise<{ success: boolean }>
       aiGetPendingQuestions?: () => Promise<any[]>

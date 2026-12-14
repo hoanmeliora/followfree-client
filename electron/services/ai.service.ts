@@ -150,6 +150,14 @@ export class AiService {
     return { success: true, usedModel: res.usedModel, reply: res.text }
   }
 
+  async answerGroupJoinQuestion(question: string, config: AiConfig): Promise<{ success: boolean; answer?: string; error?: string }> {
+    const jobs = this.buildJobDatabaseText(config)
+    const system = 'Bạn hỗ trợ người dùng trả lời câu hỏi tham gia nhóm Facebook. Trả lời ngắn gọn, lịch sự, đúng trọng tâm. Không thêm lời giải thích.'
+    const prompt = `Câu hỏi của nhóm: ${question}\n\nThông tin tuyển dụng/công việc được cấu hình (nếu có):\n${jobs || '(không có)'}\n\nHãy soạn câu trả lời tự nhiên, ngắn gọn để xin tham gia nhóm. Nếu câu hỏi hỏi thông tin cá nhân không có trong dữ liệu, trả lời lịch sự theo hướng muốn tham gia để theo dõi/chia sẻ thông tin việc làm. Chỉ xuất câu trả lời.`
+    const result = await this.callLlm(config, system, prompt, 120)
+    return result.success && result.text ? { success: true, answer: result.text.trim() } : { success: false, error: result.error }
+  }
+
   async listModels(config: AiConfig): Promise<{ success: boolean; models: Array<{ id: string; label: string }>; error?: string }> {
     const provider = config.provider || 'gemini'
     const apiKey = (config.apiKey || '').trim()
