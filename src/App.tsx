@@ -149,6 +149,7 @@ declare global {
       aiMarkInboxRead?: (threadKey: string) => Promise<{ success: boolean }>
       aiClearInboxItems?: () => Promise<{ success: boolean }>
       aiOpenInboxThread?: (data: { accountId: string; threadUrl: string; threadKey: string }) => Promise<{ success: boolean; error?: string }>
+      fetchAccountJoinedGroups?: (accountId: string) => Promise<{ success: boolean; groups: string[]; error?: string }>
       aiUpdateAccountProxy?: (id: string, proxy: string) => Promise<{ success: boolean; account?: any }>
       aiUpdateMessengerPin?: (id: string, pin: string) => Promise<{ success: boolean }>
       aiRemoveAccount?: (id: string) => Promise<{ success: boolean }>

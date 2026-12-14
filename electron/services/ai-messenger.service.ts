@@ -1030,7 +1030,7 @@ export class AiMessengerService {
     config: AiConfig,
     maxVerifyAttempts = 10,
   ): Promise<
-    | { status: 'ready'; lead: ReturnType<StoreService['getLeads']>[number]; message: string; verdictId: string; rejectedCount: number }
+    | { status: 'ready'; lead: ReturnType<StoreService['getLeads']>[number]; message: string; pronoun: string; verdictId: string; rejectedCount: number }
     | { status: 'empty' | 'error'; rejectedCount: number }
   > {
     let rejectedCount = 0
@@ -1093,7 +1093,7 @@ export class AiMessengerService {
           continue
         }
 
-        return { status: 'ready', lead, message: verdict.message, verdictId: verdictRecord.id, rejectedCount }
+        return { status: 'ready', lead, message: verdict.message, pronoun: verdict.pronoun || 'anh/chị', verdictId: verdictRecord.id, rejectedCount }
       } catch (err) {
         this.claimedLeadIds.delete(lead.id)
         if (userKey) this.claimedUserKeys.delete(userKey)
@@ -1191,7 +1191,7 @@ export class AiMessengerService {
       }
 
       let currentCandidate:
-        | { lead: ReturnType<StoreService['getLeads']>[number]; message: string; verdictId: string }
+        | { lead: ReturnType<StoreService['getLeads']>[number]; message: string; pronoun: string; verdictId: string }
         | null = firstCandidate
 
       while (currentCandidate && sent < OUTREACH_MESSAGES_PER_ACCOUNT_TURN && this.outreachRunning) {
@@ -1201,7 +1201,7 @@ export class AiMessengerService {
         let outcome: 'sent' | 'rejected' | 'error' | 'stop_account' = 'rejected'
         const candidateUserKey = normalizeFacebookProfileLink(candidate.lead.authorUrl)
         try {
-          outcome = await this.executeOutreachOnOpenPage(page, account, candidate.lead, candidate.message, candidate.verdictId, config)
+          outcome = await this.executeOutreachOnOpenPage(page, account, candidate.lead, candidate.message, candidate.pronoun, candidate.verdictId, config)
         } finally {
           this.claimedLeadIds.delete(candidate.lead.id)
           if (candidateUserKey) this.claimedUserKeys.delete(candidateUserKey)
@@ -1260,11 +1260,19 @@ export class AiMessengerService {
     }
   }
 
+  private pickOutreachCommentText(config: AiConfig, pronoun: string, fallbackMessage: string): string {
+    const pool = (config.outreachCommentTemplates || []).map((t) => t.trim()).filter(Boolean)
+    if (pool.length === 0) return fallbackMessage
+    const chosen = pool[randomInt(0, pool.length - 1)]
+    return chosen.replace(/\{xung_ho\}/gi, pronoun || 'anh/chị')
+  }
+
   private async executeOutreachOnOpenPage(
     page: Page,
     account: SocialAccount,
     lead: ReturnType<StoreService['getLeads']>[number],
     message: string,
+    pronoun: string,
     verdictId: string,
     config: AiConfig,
   ): Promise<'sent' | 'rejected' | 'error' | 'stop_account'> {
@@ -1417,14 +1425,15 @@ export class AiMessengerService {
 
         const cmtBox = page.locator('div[role="textbox"][contenteditable="true"]').first()
         if (await humanClick(cmtBox)) {
+          const commentText = this.pickOutreachCommentText(config, pronoun, message)
           await sleep(randomInt(400, 750))
-          await humanType(page, message)
+          await humanType(page, commentText)
           await sleep(randomInt(500, 900))
           await page.keyboard.press('Enter')
           await sleep(randomInt(1500, 2300))
           sent = true
           sentVia = 'comment'
-          this.log(`💬 [${account.username}] Đã bình luận mời việc bài của "${lead.authorName}": "${message}"`)
+          this.log(`💬 [${account.username}] Đã bình luận mời việc bài của "${lead.authorName}": "${commentText}"`)
         }
       }
 

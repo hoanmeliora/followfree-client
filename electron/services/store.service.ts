@@ -179,6 +179,7 @@ export interface AiConfig {
   outreachGreetingTemplate?: string
   outreachMaleGreetings?: string[]
   outreachFemaleGreetings?: string[]
+  outreachCommentTemplates?: string[]
   outreachMode?: 'dm_and_friend' | 'friend_and_comment' | 'dm_friends_only'
   autoAddFriendBeforeMessage?: boolean
   activeHoursEnabled?: boolean
@@ -1109,6 +1110,13 @@ export class StoreService {
         'Chị ơi, mình đang tìm việc làm ở khu vực nào thế ạ?',
         'Chào chị ạ, chị đang tìm công việc đi làm ngay đúng không ạ?',
         'Em chào chị, không biết chị đã tìm được công việc phù hợp chưa ạ?',
+      ],
+      outreachCommentTemplates: [
+        'Em chào {xung_ho} ạ, bên em đang có việc làm phù hợp, {xung_ho} check tin nhắn hoặc inbox cho em nhé!',
+        'Dạ chào {xung_ho}, {xung_ho} đang cần tìm việc đi làm ngay thì nhắn tin riêng cho em trao đổi cụ thể ạ!',
+        '{xung_ho} ơi bên mình đang tuyển đi làm luôn, {xung_ho} quan tâm nhắn tin cho mình nhé!',
+        'Chào {xung_ho} ạ, nếu {xung_ho} chưa tìm được việc phù hợp thì inbox em gửi thông tin công việc chi tiết nhé ạ!',
+        'Dạ {xung_ho} check tin nhắn chờ hoặc nhắn trực tiếp cho em để em tư vấn công việc cho mình nha!',
       ],
       autoAddFriendBeforeMessage: true,
       activeHoursEnabled: true,

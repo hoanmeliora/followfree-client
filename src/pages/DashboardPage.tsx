@@ -716,6 +716,8 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
   const [proxyInput, setProxyInput] = useState('')
   const [proxyError, setProxyError] = useState('')
   const [isSavingProxy, setIsSavingProxy] = useState(false)
+  const [fetchingGroupsAccId, setFetchingGroupsAccId] = useState<string | null>(null)
+  const [joinedGroupsModal, setJoinedGroupsModal] = useState<{ username: string; groupsText: string; count: number; copied: boolean } | null>(null)
 
   // Form state
   const [platform, setPlatform] = useState('FACEBOOK')
@@ -1067,6 +1069,42 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
                 </button>
               )}
 
+              {/* Lấy all link nhóm của nick Facebook */}
+              {(acc.platform || 'FACEBOOK').toUpperCase() === 'FACEBOOK' && (
+                <button
+                  disabled={fetchingGroupsAccId === acc.id}
+                  onClick={async () => {
+                    setFetchingGroupsAccId(acc.id)
+                    try {
+                      const res = await window.electronAPI?.fetchAccountJoinedGroups?.(acc.id)
+                      if (!res?.success) {
+                        alert(res?.error || 'Không lấy được danh sách nhóm')
+                        return
+                      }
+                      if (res.groups.length === 0) {
+                        alert(`Nick ${acc.username} chưa tham gia nhóm nào hoặc chưa tải được danh sách.`)
+                        return
+                      }
+                      setJoinedGroupsModal({
+                        username: acc.username,
+                        groupsText: res.groups.join('\n'),
+                        count: res.groups.length,
+                        copied: false,
+                      })
+                    } finally {
+                      setFetchingGroupsAccId(null)
+                    }
+                  }}
+                  style={{
+                    marginTop: '8px',
+                    background: 'rgba(16, 185, 129, 0.15)', border: '1px solid rgba(16, 185, 129, 0.4)', borderRadius: '4px', color: '#10b981',
+                    padding: '6px 12px', cursor: fetchingGroupsAccId === acc.id ? 'wait' : 'pointer', fontSize: '12px', width: '100%', fontWeight: 600, transition: 'all 0.2s'
+                  }}
+                >
+                  {fetchingGroupsAccId === acc.id ? '⏳ Đang quét nhóm...' : '📋 Lấy all link nhóm'}
+                </button>
+              )}
+
               {/* Mở Xưởng Đẻ Page */}
               {acc.platform === 'FACEBOOK' && (
               <button
@@ -1094,6 +1132,62 @@ function AccountsTab({ accountCount }: { accountCount: number }) {
               )}
             </div>
           ))}
+        </div>
+      )}
+
+      {joinedGroupsModal && (
+        <div style={{
+          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+          background: 'rgba(0,0,0,0.6)', zIndex: 9999,
+          display: 'flex', justifyContent: 'center', alignItems: 'center'
+        }}>
+          <div style={{
+            background: '#ffffff', color: '#0f172a', padding: '24px', borderRadius: '12px',
+            width: '560px', maxWidth: '92vw', border: '1px solid #e2e8f0', boxShadow: '0 20px 45px rgba(15,23,42,0.2)'
+          }}>
+            <h3 style={{ margin: '0 0 6px 0', color: '#0f172a' }}>
+              📋 Đã lấy {joinedGroupsModal.count} link nhóm của {joinedGroupsModal.username}
+            </h3>
+            <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: '#475569' }}>
+              Bấm Copy toàn bộ rồi dán thẳng vào ô danh sách nhóm ở tab <strong>Đăng bài</strong> hoặc tab <strong>Săn UV Facebook</strong>.
+            </p>
+            <textarea
+              readOnly
+              rows={12}
+              value={joinedGroupsModal.groupsText}
+              style={{
+                width: '100%', padding: '10px 12px', borderRadius: '8px',
+                border: '1px solid #cbd5e1', background: '#f8fafc', color: '#0f172a',
+                fontSize: '12px', fontFamily: 'monospace', boxSizing: 'border-box', marginBottom: '14px'
+              }}
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => setJoinedGroupsModal(null)}
+                style={{
+                  padding: '8px 14px', borderRadius: '6px', border: '1px solid #cbd5e1',
+                  background: '#ffffff', color: '#334155', cursor: 'pointer', fontWeight: 600
+                }}
+              >
+                Đóng
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(joinedGroupsModal.groupsText)
+                  setJoinedGroupsModal({ ...joinedGroupsModal, copied: true })
+                }}
+                style={{
+                  padding: '8px 16px', borderRadius: '6px', border: 'none',
+                  background: joinedGroupsModal.copied ? '#16a34a' : '#2563eb', color: '#ffffff',
+                  cursor: 'pointer', fontWeight: 600
+                }}
+              >
+                {joinedGroupsModal.copied ? '✅ Đã Copy!' : '📋 Copy toàn bộ link'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

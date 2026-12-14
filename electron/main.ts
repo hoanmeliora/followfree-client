@@ -287,6 +287,11 @@ function setupIpcHandlers(
     return { domain: 'https://www.facebook.com', loginUrl: 'https://www.facebook.com/login', cookieDomain: '.facebook.com' }
   }
 
+  ipcMain.handle('account:fetchJoinedGroups', async (_e, accountId: string) => {
+    if (!workerService) return { success: false, groups: [], error: 'WorkerService chưa sẵn sàng' }
+    return await workerService.fetchAccountJoinedGroups(accountId)
+  })
+
   ipcMain.handle('account:openBrowser', async (_e, { id, platform, cookieStr }) => {
     const upperPlatform = (platform || '').toUpperCase()
     if (upperPlatform !== 'GMAIL' && upperPlatform !== 'GMAIL_OAUTH' && workerService) {

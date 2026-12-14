@@ -59,6 +59,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Page Farm
   pageFarmStart: (accountId: string, cookieStr: string, userAgent: string) => ipcRenderer.invoke('pagefarm:start', { accountId, cookieStr, userAgent }),
+  fetchAccountJoinedGroups: (accountId: string) => ipcRenderer.invoke('account:fetchJoinedGroups', accountId),
 
   // Scanner (Săn khách)
   scannerGetConfig: () => ipcRenderer.invoke('scanner:getConfig'),

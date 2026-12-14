@@ -1516,6 +1516,60 @@ export class WorkerService {
     return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16)
   }
 
+  async fetchAccountJoinedGroups(accountId: string): Promise<{ success: boolean; groups: string[]; error?: string }> {
+    const account = this.store.findAccountById(accountId)
+    if (!account) return { success: false, groups: [], error: 'Không tìm thấy tài khoản' }
+    if ((account.platform || 'FACEBOOK').toUpperCase() !== 'FACEBOOK') {
+      return { success: false, groups: [], error: 'Chỉ hỗ trợ lấy danh sách nhóm cho tài khoản Facebook' }
+    }
+    if (this.activeProfileIds.has(accountId)) {
+      return { success: false, groups: [], error: 'Tài khoản này đang chạy tác vụ khác, vui lòng đợi xong rồi thử lại!' }
+    }
+
+    const session = await this.createManagedSession(accountId)
+    if (!session) return { success: false, groups: [], error: 'Không khởi tạo được trình duyệt cho tài khoản này' }
+
+    const { context, page } = session
+    try {
+      await page.goto('https://www.facebook.com/groups/joins/?nav_source=tab', { waitUntil: 'domcontentloaded', timeout: 30000 })
+      await new Promise((r) => setTimeout(r, 4000))
+
+      const isLoginOrCheckpoint = await page
+        .evaluate(() => !!document.querySelector('input[name="email"], input[name="pass"]') || /login|checkpoint/i.test(location.href))
+        .catch(() => false)
+      if (isLoginOrCheckpoint) {
+        this.store.updateAccountStatus(account.id, 'CHECKPOINT')
+        return { success: false, groups: [], error: `Tài khoản ${account.username} bị hết phiên / Checkpoint` }
+      }
+
+      const reservedSegments = new Set(['joins', 'discover', 'feed', 'create', 'notifications', 'requests', 'search', 'category', 'you'])
+      const joinedGroups = new Set<string>()
+      let noNewCount = 0
+
+      for (let s = 0; s < 40 && noNewCount < 3; s++) {
+        if (page.isClosed()) break
+        const hrefs = await page
+          .evaluate(() => Array.from(document.querySelectorAll('a[href*="/groups/"]')).map((a) => (a as HTMLAnchorElement).href))
+          .catch(() => [] as string[])
+        const before = joinedGroups.size
+        for (const href of hrefs) {
+          const match = href.match(/^https:\/\/(?:www|web|m)\.facebook\.com\/groups\/([^/?#]+)/i)
+          if (!match || reservedSegments.has(match[1].toLowerCase())) continue
+          joinedGroups.add(`https://www.facebook.com/groups/${match[1]}`)
+        }
+        noNewCount = joinedGroups.size === before ? noNewCount + 1 : 0
+        await page.mouse.wheel(0, 1500).catch(() => {})
+        await new Promise((r) => setTimeout(r, 1500 + Math.random() * 900))
+      }
+
+      return { success: true, groups: Array.from(joinedGroups) }
+    } catch (err: any) {
+      return { success: false, groups: [], error: err?.message || 'Lỗi khi quét danh sách nhóm đã tham gia' }
+    } finally {
+      await context.close().catch(() => {})
+    }
+  }
+
   async cleanupOnShutdown(): Promise<void> {
     this.stop()
     this.localProxyService.stop()

@@ -46,6 +46,7 @@ export interface AiConfig {
   outreachGreetingTemplate?: string
   outreachMaleGreetings?: string[]
   outreachFemaleGreetings?: string[]
+  outreachCommentTemplates?: string[]
   outreachMode?: 'dm_and_friend' | 'friend_and_comment' | 'dm_friends_only'
   autoAddFriendBeforeMessage?: boolean
   driveBackupDir?: string
@@ -162,6 +163,13 @@ export function AiAssistantPage() {
       'Chào chị ạ, chị đang tìm công việc đi làm ngay đúng không ạ?',
       'Em chào chị, không biết chị đã tìm được công việc phù hợp chưa ạ?',
     ],
+    outreachCommentTemplates: [
+      'Em chào {xung_ho} ạ, bên em đang có việc làm phù hợp, {xung_ho} check tin nhắn hoặc inbox cho em nhé!',
+      'Dạ chào {xung_ho}, {xung_ho} đang cần tìm việc đi làm ngay thì nhắn tin riêng cho em trao đổi cụ thể ạ!',
+      '{xung_ho} ơi bên mình đang tuyển đi làm luôn, {xung_ho} quan tâm nhắn tin cho mình nhé!',
+      'Chào {xung_ho} ạ, nếu {xung_ho} chưa tìm được việc phù hợp thì inbox em gửi thông tin công việc chi tiết nhé ạ!',
+      'Dạ {xung_ho} check tin nhắn chờ hoặc nhắn trực tiếp cho em để em tư vấn công việc cho mình nha!',
+    ],
     autoAddFriendBeforeMessage: true,
   })
 
@@ -174,6 +182,8 @@ export function AiAssistantPage() {
   const [importingAcc, setImportingAcc] = useState(false)
   const [proxyDrafts, setProxyDrafts] = useState<Record<string, string>>({})
   const [messengerPinDrafts, setMessengerPinDrafts] = useState<Record<string, string>>({})
+  const [fetchingGroupsAccId, setFetchingGroupsAccId] = useState<string | null>(null)
+  const [joinedGroupsModal, setJoinedGroupsModal] = useState<{ username: string; groupsText: string; count: number; copied: boolean } | null>(null)
   const [replyRunning, setReplyRunning] = useState(false)
   const [outreachRunning, setOutreachRunning] = useState(false)
   const aiAutoRunning = replyRunning || outreachRunning
@@ -333,6 +343,16 @@ export function AiAssistantPage() {
                     'Chị ơi, mình đang tìm việc làm ở khu vực nào thế ạ?',
                     'Chào chị ạ, chị đang tìm công việc đi làm ngay đúng không ạ?',
                     'Em chào chị, không biết chị đã tìm được công việc phù hợp chưa ạ?',
+                  ],
+            outreachCommentTemplates:
+              Array.isArray(savedConfig.outreachCommentTemplates) && savedConfig.outreachCommentTemplates.length === 5
+                ? savedConfig.outreachCommentTemplates
+                : [
+                    'Em chào {xung_ho} ạ, bên em đang có việc làm phù hợp, {xung_ho} check tin nhắn hoặc inbox cho em nhé!',
+                    'Dạ chào {xung_ho}, {xung_ho} đang cần tìm việc đi làm ngay thì nhắn tin riêng cho em trao đổi cụ thể ạ!',
+                    '{xung_ho} ơi bên mình đang tuyển đi làm luôn, {xung_ho} quan tâm nhắn tin cho mình nhé!',
+                    'Chào {xung_ho} ạ, nếu {xung_ho} chưa tìm được việc phù hợp thì inbox em gửi thông tin công việc chi tiết nhé ạ!',
+                    'Dạ {xung_ho} check tin nhắn chờ hoặc nhắn trực tiếp cho em để em tư vấn công việc cho mình nha!',
                   ],
             autoAddFriendBeforeMessage: savedConfig.autoAddFriendBeforeMessage ?? true,
             driveBackupDir: savedConfig.driveBackupDir || '',
@@ -1427,6 +1447,38 @@ export function AiAssistantPage() {
                         <button
                           type="button"
                           className="ai-btn-secondary"
+                          style={{ padding: '5px 10px', fontSize: '12px', color: '#059669', borderColor: '#a7f3d0', background: '#ecfdf5' }}
+                          disabled={aiAutoRunning || fetchingGroupsAccId === acc.id}
+                          onClick={async () => {
+                            setFetchingGroupsAccId(acc.id)
+                            try {
+                              const res = await window.electronAPI?.fetchAccountJoinedGroups?.(acc.id)
+                              if (!res?.success) {
+                                setSaveMessage({ text: res?.error || 'Không lấy được danh sách nhóm', kind: 'error' })
+                                setTimeout(() => setSaveMessage(null), 3500)
+                                return
+                              }
+                              if (res.groups.length === 0) {
+                                setSaveMessage({ text: `Nick ${acc.username} chưa tham gia nhóm nào hoặc chưa tải được danh sách.`, kind: 'error' })
+                                setTimeout(() => setSaveMessage(null), 3500)
+                                return
+                              }
+                              setJoinedGroupsModal({
+                                username: acc.username,
+                                groupsText: res.groups.join('\n'),
+                                count: res.groups.length,
+                                copied: false,
+                              })
+                            } finally {
+                              setFetchingGroupsAccId(null)
+                            }
+                          }}
+                        >
+                          {fetchingGroupsAccId === acc.id ? '⏳ Đang quét nhóm...' : '📋 Lấy all link nhóm'}
+                        </button>
+                        <button
+                          type="button"
+                          className="ai-btn-secondary"
                           style={{ padding: '5px 10px', fontSize: '12px', color: '#dc2626', borderColor: '#fecaca' }}
                           disabled={aiAutoRunning}
                           onClick={() => handleAiRemoveAccount(acc.id, acc.username)}
@@ -1748,6 +1800,33 @@ export function AiAssistantPage() {
                   value={config.outreachGreetingTemplate ?? 'Em chào {xung_ho} ạ, {xung_ho} đang tìm việc làm có phải không ạ?'}
                   onChange={(e) => setConfig({ ...config, outreachGreetingTemplate: e.target.value })}
                 />
+              </div>
+            </div>
+
+            <div style={{ marginTop: '14px', padding: '12px', background: '#f8fafc', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
+              <label style={{ display: 'block', fontWeight: 700, fontSize: '13px', marginBottom: '4px' }}>
+                💬 5 mẫu bình luận vào bài viết người tìm việc (dùng khi bài ẩn danh hoặc không nhắn tin được)
+              </label>
+              <p className="ai-hint" style={{ marginTop: 0, marginBottom: '10px' }}>
+                Hệ thống chọn ngẫu nhiên 1 câu để bình luận khác nhau giữa các bài. Có thể dùng {'{xung_ho}'} để tự điền anh / chị.
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {[0, 1, 2, 3, 4].map((idx) => (
+                  <input
+                    key={`cmt-tpl-${idx}`}
+                    type="text"
+                    disabled={outreachRunning}
+                    placeholder={`Mẫu bình luận #${idx + 1}...`}
+                    value={(config.outreachCommentTemplates || [])[idx] ?? ''}
+                    onChange={(e) => {
+                      const next = [...(config.outreachCommentTemplates || ['', '', '', '', ''])]
+                      while (next.length < 5) next.push('')
+                      next[idx] = e.target.value
+                      setConfig({ ...config, outreachCommentTemplates: next })
+                    }}
+                    style={{ width: '100%', padding: '8px 10px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#ffffff', color: '#0f172a', fontSize: '12px', boxSizing: 'border-box' }}
+                  />
+                ))}
               </div>
             </div>
 
@@ -2588,6 +2667,60 @@ export function AiAssistantPage() {
                 })}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {joinedGroupsModal && (
+        <div
+          style={{
+            position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+            background: 'rgba(15, 23, 42, 0.5)', zIndex: 9999,
+            display: 'flex', justifyContent: 'center', alignItems: 'center',
+          }}
+        >
+          <div
+            style={{
+              background: '#ffffff', color: '#0f172a', padding: '24px', borderRadius: '12px',
+              width: '560px', maxWidth: '92vw', border: '1px solid #e2e8f0', boxShadow: '0 20px 45px rgba(15,23,42,0.2)',
+            }}
+          >
+            <h3 style={{ margin: '0 0 6px 0', color: '#0f172a' }}>
+              📋 Đã lấy {joinedGroupsModal.count} link nhóm của {joinedGroupsModal.username}
+            </h3>
+            <p style={{ margin: '0 0 12px 0', fontSize: '13px', color: '#475569' }}>
+              Bấm Copy toàn bộ rồi dán thẳng vào ô danh sách nhóm ở tab <strong>Đăng bài</strong> hoặc tab <strong>Săn UV Facebook</strong>.
+            </p>
+            <textarea
+              readOnly
+              rows={12}
+              value={joinedGroupsModal.groupsText}
+              style={{
+                width: '100%', padding: '10px 12px', borderRadius: '8px',
+                border: '1px solid #cbd5e1', background: '#f8fafc', color: '#0f172a',
+                fontSize: '12px', fontFamily: 'monospace', boxSizing: 'border-box', marginBottom: '14px',
+              }}
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+              <button
+                type="button"
+                className="ai-btn-secondary"
+                onClick={() => setJoinedGroupsModal(null)}
+              >
+                Đóng
+              </button>
+              <button
+                type="button"
+                className="ai-btn-primary"
+                style={{ margin: 0, background: joinedGroupsModal.copied ? '#16a34a' : '#2563eb' }}
+                onClick={() => {
+                  void navigator.clipboard.writeText(joinedGroupsModal.groupsText)
+                  setJoinedGroupsModal({ ...joinedGroupsModal, copied: true })
+                }}
+              >
+                {joinedGroupsModal.copied ? '✅ Đã Copy!' : '📋 Copy toàn bộ link'}
+              </button>
+            </div>
           </div>
         </div>
       )}
