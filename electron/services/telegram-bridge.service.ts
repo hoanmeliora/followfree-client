@@ -252,6 +252,22 @@ export class TelegramBridgeService {
     const topicTitle = rawTopicTitle.slice(0, 120)
 
     let binding = this.store.getTelegramTopicBinding(params.threadKey)
+    if (!binding) {
+      const tidMatch = params.threadUrl.match(/\/messages\/(?:e2ee\/)?t\/([a-zA-Z0-9._-]+)/i)
+      const tid = tidMatch?.[1] || ''
+      const allBindings = Object.values(this.store.getTelegramTopicBindings())
+      const matched = allBindings.find(
+        (b) =>
+          b.chatId === chatId &&
+          b.topicId > 0 &&
+          ((tid && b.threadUrl.includes(`/t/${tid}`)) ||
+            (params.candidateName && params.candidateName !== 'Ứng viên' && b.accountId === params.accountId && b.candidateName === params.candidateName)),
+      )
+      if (matched) {
+        binding = { ...matched, threadKey: params.threadKey, threadUrl: params.threadUrl, updatedAt: Date.now() }
+        this.store.saveTelegramTopicBinding(binding)
+      }
+    }
     if (!binding || binding.chatId !== chatId) {
       binding = await this.createTopicAndIntro({
         token: botToken,
@@ -392,10 +408,14 @@ export class TelegramBridgeService {
             this.store.setTelegramLastUpdateId(upd.update_id)
           }
           if (upd.message) {
-            await this.handleIncomingTelegramMessage(botToken, upd.message)
+            void this.handleIncomingTelegramMessage(botToken, upd.message).catch((err) =>
+              console.warn('[TelegramBridge] handleIncomingTelegramMessage error:', err?.message || err),
+            )
           }
           if (upd.callback_query) {
-            await this.handleCallbackQuery(botToken, upd.callback_query)
+            void this.handleCallbackQuery(botToken, upd.callback_query).catch((err) =>
+              console.warn('[TelegramBridge] handleCallbackQuery error:', err?.message || err),
+            )
           }
         }
       } catch (err: any) {
@@ -452,9 +472,24 @@ export class TelegramBridgeService {
       return
     }
 
-    if (text === '/watch' || text.startsWith('/watch@') || text === '/unwatch' || text.startsWith('/unwatch@')) {
+    if (text === '/watch' || text.startsWith('/watch@')) {
       const panel = this.buildWatchPanel()
       await this.sendMessage(token, chatId, panel.text, topicId, msg.message_id, panel.replyMarkup)
+      return
+    }
+
+    if (text === '/unwatch' || text.startsWith('/unwatch@')) {
+      const watchedIds = this.aiMessenger.getWatchedAccountIds()
+      if (watchedIds.length === 0) {
+        await this.sendMessage(token, chatId, 'ℹ️ Hiện không có nick nào đang mở trực Messenger.', topicId, msg.message_id)
+        return
+      }
+      const names: string[] = []
+      for (const wid of watchedIds) {
+        const res = await this.aiMessenger.stopWatchAccount(wid)
+        if (res.accountName) names.push(res.accountName)
+      }
+      await this.sendMessage(token, chatId, `⚪ Đã đóng trực Messenger cho: ${names.join(', ')}.`, topicId, msg.message_id)
       return
     }
 
@@ -581,9 +616,10 @@ export class TelegramBridgeService {
       return
     }
 
-    if (data.startsWith('watch:') || data.startsWith('unwatch:')) {
-      const isStart = data.startsWith('watch:')
-      const accId = data.slice(isStart ? 'watch:'.length : 'unwatch:'.length)
+    if (data.startsWith('w:') || data.startsWith('u:') || data.startsWith('watch:') || data.startsWith('unwatch:')) {
+      const isStart = data.startsWith('w:') || data.startsWith('watch:')
+      const accId = data.includes(':') ? data.slice(data.indexOf(':') + 1) : ''
+      if (!accId) return
       if (isStart) {
         await this.callApi(token, 'editMessageText', {
           chat_id: chatId,
@@ -623,7 +659,7 @@ export class TelegramBridgeService {
       return [
         {
           text: isOn ? `🟢 Đang trực: ${name} (Bấm để Đóng)` : `⚪ Mở trực: ${name}`,
-          callback_data: `${isOn ? 'unwatch' : 'watch'}:${acc.id}`,
+          callback_data: `${isOn ? 'u' : 'w'}:${acc.id}`.slice(0, 64),
         },
       ]
     })

@@ -346,7 +346,7 @@ export class AiMessengerService {
     if (!entry) return { success: true, accountName: label }
     if (entry.timer) clearTimeout(entry.timer)
     this.watchSessions.delete(accountId)
-    await entry.context.close().catch(() => {})
+    await Promise.race([entry.context.close().catch(() => {}), sleep(3000)])
     this.log(`⏹️ [${label}] Đã đóng chế độ trực Messenger.`)
     return { success: true, accountName: label }
   }
@@ -882,7 +882,8 @@ export class AiMessengerService {
   }
 
   private normalizeThreadKey(url: string): string {
-    return (url || '').split('?')[0].split('#')[0].replace(/\/+$/, '')
+    const clean = (url || '').split('?')[0].split('#')[0].replace(/\/+$/, '')
+    return clean.replace(/^https?:\/\/(?:web|m|mbasic|touch)\.facebook\.com/i, 'https://www.facebook.com')
   }
 
   private async notifyOwnerHardQuestion(
