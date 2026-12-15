@@ -142,7 +142,7 @@ function createWindow() {
   // Thoát hẳn phần mềm khi bấm X (không chạy ngầm nữa)
   mainWindow.on('close', () => {
     isQuitting = true
-    aiMessengerServiceRef?.stop()
+    aiMessengerServiceRef?.shutdown()
     telegramBridgeServiceRef?.stop()
     void workerService?.scanner.stop().catch(() => {})
     void workerService?.cleanupOnShutdown().catch(() => {})
@@ -165,7 +165,7 @@ function createTray() {
       label: 'Thoát',
       click: () => {
         isQuitting = true
-        aiMessengerServiceRef?.stop()
+        aiMessengerServiceRef?.shutdown()
         telegramBridgeServiceRef?.stop()
         void workerService?.scanner.stop().catch(() => {})
         void workerService?.cleanupOnShutdown().catch(() => {})
@@ -991,6 +991,13 @@ function setupIpcHandlers(
   const telegramBridgeService = new TelegramBridgeService(storeService, aiMessengerService)
   telegramBridgeServiceRef = telegramBridgeService
   aiMessengerService.setTelegramBridge(telegramBridgeService)
+  aiService.setQuotaAlertHandler((provider) => {
+    storeService.emitSystemAlert({
+      key: 'ai-quota',
+      cooldownMs: 3 * 60 * 60 * 1000,
+      text: `🧠 Toàn bộ API Key ${provider} đã hết quota — AI tạm dừng trả lời/thẩm định. Hãy thêm API Key dự phòng trong tab Trợ lý AI FB hoặc đợi qua ngày.`,
+    })
+  })
   telegramBridgeService.start()
   ipcMain.handle('ai:getTelegramInfo', async () => telegramBridgeService.getInfo())
   ipcMain.handle('ai:testTelegram', async () => await telegramBridgeService.testConnection())
@@ -1457,7 +1464,7 @@ function setupIpcHandlers(
   ipcMain.on('window:hide', () => mainWindow?.hide())
   ipcMain.on('window:close', () => {
     isQuitting = true
-    aiMessengerServiceRef?.stop()
+    aiMessengerServiceRef?.shutdown()
     telegramBridgeServiceRef?.stop()
     void workerService?.scanner.stop().catch(() => {})
     void workerService?.cleanupOnShutdown().catch(() => {})
@@ -1583,7 +1590,7 @@ app.whenReady().then(async () => {
 })
 
 app.on('window-all-closed', () => {
-  aiMessengerServiceRef?.stop()
+  aiMessengerServiceRef?.shutdown()
   void workerService?.scanner.stop().catch(() => {})
   void workerService?.cleanupOnShutdown().catch(() => {})
   app.quit()
@@ -1595,7 +1602,7 @@ app.on('activate', () => {
 
 app.on('before-quit', () => {
   isQuitting = true
-  aiMessengerServiceRef?.stop()
+  aiMessengerServiceRef?.shutdown()
   void workerService?.scanner.stop().catch(() => {})
   void workerService?.cleanupOnShutdown().catch(() => {})
 })

@@ -1011,6 +1011,12 @@ export class WorkerService {
         } else {
           this.ipv6FailedAccounts.add(account.id)
           console.warn(`[Worker] ⚠️ Không gắn được IPv6 riêng cho ${account.username}, chỉ nick này dùng mạng trực tiếp (các nick khác giữ nguyên IPv6).`)
+          this.store.emitSystemAlert({
+            key: `ipv6:${account.id}`,
+            accountId: account.id,
+            cooldownMs: 6 * 60 * 60 * 1000,
+            text: `🌐 Nick "${account.displayName || account.username}" không gắn được IPv6 riêng nên đang dùng mạng trực tiếp — kiểm tra lại IPv6/Proxy để tránh nhiều nick chung IP.`,
+          })
         }
       }
     }
@@ -1019,8 +1025,17 @@ export class WorkerService {
       const created = await this.createBrowserContext(accountId, fallbackProxyUrl)
       await this.injectSessionCookies(created.context, account, '.facebook.com').catch(() => { })
       return created
-    } catch (error) {
+    } catch (error: any) {
       this.activeProfileIds.delete(accountId)
+      const reason = String(error?.message || error || '')
+      if (/proxy|ERR_TUNNEL|ERR_CONNECTION|ECONNREFUSED|ETIMEDOUT|ERR_NAME_NOT_RESOLVED/i.test(reason)) {
+        this.store.emitSystemAlert({
+          key: `proxy:${account.id}`,
+          accountId: account.id,
+          cooldownMs: 60 * 60 * 1000,
+          text: `🔌 Nick "${account.displayName || account.username}" không mở được trình duyệt do lỗi mạng/proxy: ${reason.slice(0, 160)}`,
+        })
+      }
       throw error
     }
   }

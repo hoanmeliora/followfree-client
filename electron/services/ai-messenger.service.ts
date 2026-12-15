@@ -248,11 +248,23 @@ export class AiMessengerService {
     return { success: true }
   }
 
+  /** Dừng các vòng tự động AI trên giao diện (vẫn giữ phiên /watch và cho phép rep từ Telegram). */
   stop(): void {
-    this.stopping = true
     if (this.replyRunning) this.stopReply()
     if (this.outreachRunning) this.stopOutreach()
+  }
+
+  /** Gọi khi thoát hẳn phần mềm: dừng toàn bộ AI, đóng các phiên /watch và hủy hàng đợi gửi tin. */
+  shutdown(): void {
+    this.stopping = true
+    this.stop()
     this.stopAllWatchAccounts()
+    for (const [, tasks] of this.replyQueues.entries()) {
+      for (const task of tasks) {
+        task.resolve({ success: false, error: 'Ứng dụng đang đóng lại.' })
+      }
+    }
+    this.replyQueues.clear()
   }
 
   getWatchedAccountIds(): string[] {
@@ -865,12 +877,16 @@ export class AiMessengerService {
       if (!/(nhập mã PIN để khôi phục|enter your PIN to restore|mã PIN)/i.test(dialogText)) continue
       const inputs = dialog.locator('input:visible')
       const inputCount = await inputs.count().catch(() => 0)
+      const cleanPin = pin.trim()
       if (inputCount >= 6) {
-        for (let i = 0; i < 6; i += 1) await inputs.nth(i).fill('1').catch(() => {})
+        const digits = cleanPin.split('')
+        for (let i = 0; i < Math.min(6, digits.length); i += 1) {
+          await inputs.nth(i).fill(digits[i]).catch(() => {})
+        }
       } else {
         if (inputCount > 0) {
           await inputs.first().click().catch(() => {})
-          await page.keyboard.type(pin.trim(), { delay: 80 }).catch(() => {})
+          await page.keyboard.type(cleanPin, { delay: 80 }).catch(() => {})
         }
       }
       const confirmButton = dialog.getByRole('button', { name: /tiếp tục|khôi phục|xác nhận|continue|restore|confirm|done/i }).last()
@@ -1118,14 +1134,39 @@ export class AiMessengerService {
       }))
   }
 
+  private resolveThreadTarget(
+    threadKey: string,
+  ): { threadKey: string; threadUrl: string; accountId: string; candidateName: string } | null {
+    const inboxItem = this.store.getAiInboxItems().find((x) => x.threadKey === threadKey)
+    if (inboxItem) {
+      return {
+        threadKey: inboxItem.threadKey,
+        threadUrl: inboxItem.threadUrl,
+        accountId: inboxItem.accountId,
+        candidateName: inboxItem.candidateName,
+      }
+    }
+    const tgBinding = this.store.getTelegramTopicBinding(threadKey)
+    if (tgBinding) {
+      return {
+        threadKey: tgBinding.threadKey,
+        threadUrl: tgBinding.threadUrl,
+        accountId: tgBinding.accountId,
+        candidateName: tgBinding.candidateName,
+      }
+    }
+    return null
+  }
+
   async sendDirectReplyFromMobile(
     threadKey: string,
     replyText: string,
   ): Promise<{ success: boolean; error?: string }> {
+    if (this.stopping) return { success: false, error: 'Ứng dụng đang đóng lại.' }
     const cleanText = (replyText || '').trim()
     if (!cleanText) return { success: false, error: 'Nội dung tin nhắn không được để trống.' }
 
-    const item = this.store.getAiInboxItems().find((x) => x.threadKey === threadKey)
+    const item = this.resolveThreadTarget(threadKey)
     if (!item) return { success: false, error: 'Không tìm thấy cuộc trò chuyện này.' }
 
     const account = this.store.findAccountById(item.accountId)
@@ -1199,7 +1240,7 @@ export class AiMessengerService {
         const task = queue.shift()
 
         if (task) {
-          const item = this.store.getAiInboxItems().find((x) => x.threadKey === task.threadKey)
+          const item = this.resolveThreadTarget(task.threadKey)
           if (!item) {
             task.resolve({ success: false, error: 'Không tìm thấy cuộc trò chuyện này.' })
             continue
@@ -2020,6 +2061,10 @@ export class AiMessengerService {
   async getUnreadMessageCount(accountId: string): Promise<{ count: number; error?: string }> {
     const account = this.store.getAiAccounts().find((item) => item.id === accountId)
     if (!account) return { count: 0, error: 'Không tìm thấy tài khoản Facebook' }
+    if (account.status !== 'ACTIVE') return { count: 0 }
+    if (this.watchSessions.has(account.id) || this.isProfileBusy(account.id)) {
+      return { count: 0, error: 'Tài khoản đang được một tác vụ khác sử dụng' }
+    }
 
     const session = await this.createManagedSession(account.id)
     if (!session) return { count: 0, error: 'Tài khoản đang được một tác vụ khác sử dụng' }

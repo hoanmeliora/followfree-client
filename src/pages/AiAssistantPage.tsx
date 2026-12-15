@@ -442,17 +442,22 @@ export function AiAssistantPage() {
     void window.electronAPI?.aiGetVerdicts?.().then((list) => {
       if (Array.isArray(list)) setVerdicts(list)
     })
-    void refreshUnreadCounts()
-    const unreadTimer = window.setInterval(() => {
-      void refreshUnreadCounts()
-    }, 180_000)
+    let unreadTimer = 0
+    const scheduleUnreadRefresh = () => {
+      const delayMs = (25 + Math.floor(Math.random() * 6)) * 60_000 // 25–30 phút/lần
+      unreadTimer = window.setTimeout(async () => {
+        await refreshUnreadCounts()
+        if (!unreadCheckCancelled.current) scheduleUnreadRefresh()
+      }, delayMs)
+    }
+    scheduleUnreadRefresh()
     window.electronAPI?.on?.('ai:status', onAiStatus)
     window.electronAPI?.on?.('ai:log', onAiLog)
     window.electronAPI?.on?.('ai:data_updated', onAiDataUpdated)
     window.electronAPI?.on?.('ai:verdict', onAiVerdict)
     return () => {
       unreadCheckCancelled.current = true
-      window.clearInterval(unreadTimer)
+      window.clearTimeout(unreadTimer)
       window.electronAPI?.off?.('ai:status', onAiStatus)
       window.electronAPI?.off?.('ai:log', onAiLog)
       window.electronAPI?.off?.('ai:data_updated', onAiDataUpdated)

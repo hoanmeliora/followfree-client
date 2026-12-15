@@ -28,6 +28,21 @@ Nhiệm vụ của bạn là:
 export class AiService {
   constructor() {}
 
+  private quotaAlertHandler: ((message: string) => void) | null = null
+
+  /** Đăng ký hàm nhận cảnh báo khi toàn bộ API Key đều hết quota. */
+  setQuotaAlertHandler(handler: (message: string) => void): void {
+    this.quotaAlertHandler = handler
+  }
+
+  private notifyQuotaExhausted(provider: string): void {
+    try {
+      this.quotaAlertHandler?.(provider)
+    } catch {
+      // alert is best-effort
+    }
+  }
+
   /** Cache: "apiKey|requestedModel" -> model that actually worked (auto-fallback result). */
   private readonly resolvedGeminiModels = new Map<string, string>()
   private readonly quotaExhaustedKeys = new Map<string, number>()
@@ -271,6 +286,7 @@ export class AiService {
         return { success: false, error: 'Chưa nhập Gemini API Key trong tab "Tài khoản & Tự động"!' }
       }
       if (keys.length === 0) {
+        this.notifyQuotaExhausted('Gemini')
         return {
           success: false,
           quotaExhausted: true,
@@ -297,6 +313,7 @@ export class AiService {
         }
         allQuota = false
       }
+      if (allQuota) this.notifyQuotaExhausted('Gemini')
       return {
         success: false,
         quotaExhausted: allQuota,
@@ -319,6 +336,7 @@ export class AiService {
       return { success: false, error: 'Chưa nhập OpenAI API Key!' }
     }
     if (provider === 'openai' && keys.length === 0) {
+      this.notifyQuotaExhausted('OpenAI')
       return {
         success: false,
         quotaExhausted: true,
@@ -366,6 +384,7 @@ export class AiService {
         allQuota = false
       }
     }
+    if (allQuota && provider === 'openai') this.notifyQuotaExhausted('OpenAI')
     return { success: false, quotaExhausted: allQuota, error: lastErrMsg }
   }
 

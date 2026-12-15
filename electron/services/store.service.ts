@@ -209,6 +209,8 @@ export interface AiConfig {
   lastBackupAt?: number
 }
 
+export type CandidatePipelineStatus = 'new' | 'consulting' | 'interview' | 'hired' | 'rejected'
+
 export interface TelegramTopicBinding {
   threadKey: string
   chatId: string
@@ -217,6 +219,16 @@ export interface TelegramTopicBinding {
   threadUrl: string
   candidateName: string
   updatedAt: number
+  baseTitle?: string // Tên Topic gốc (chưa kèm emoji trạng thái)
+  pipelineStatus?: CandidatePipelineStatus
+  pipelineUpdatedAt?: number
+}
+
+export interface SystemAlert {
+  key: string // Khóa chống lặp cảnh báo (cùng key trong thời gian cooldown chỉ báo 1 lần)
+  text: string
+  accountId?: string // Nếu có, cảnh báo sẽ đổ về Group Telegram của nick này
+  cooldownMs?: number
 }
 
 export interface TelegramPendingLearn {
@@ -697,10 +709,41 @@ export class StoreService {
     }
   }
 
+  private readonly systemAlertListeners: Array<(alert: SystemAlert) => void> = []
+
+  onSystemAlert(listener: (alert: SystemAlert) => void): void {
+    this.systemAlertListeners.push(listener)
+  }
+
+  emitSystemAlert(alert: SystemAlert): void {
+    for (const listener of this.systemAlertListeners) {
+      try { listener(alert) } catch (err) { console.error('[Store] system alert listener failed:', err) }
+    }
+  }
+
+  private emitAccountStatusAlert(account: SocialAccount, prevStatus: string, nextStatus: string): void {
+    if (prevStatus === nextStatus) return
+    const label = account.displayName || account.username
+    if (nextStatus === 'CHECKPOINT') {
+      this.emitSystemAlert({
+        key: `status:${account.id}:CHECKPOINT`,
+        accountId: account.id,
+        text: `🚨 Nick "${label}" dính CHECKPOINT / hết phiên đăng nhập — cần đăng nhập lại trên máy tính. Nick này đã tạm dừng mọi tác vụ.`,
+      })
+    } else if (nextStatus === 'RESTRICTED') {
+      this.emitSystemAlert({
+        key: `status:${account.id}:RESTRICTED`,
+        accountId: account.id,
+        text: `⛔ Nick "${label}" bị Facebook hạn chế (RESTRICTED) — app tự cho nick nghỉ theo thời gian chờ trước khi thử lại.`,
+      })
+    }
+  }
+
   updateAccountStatus(id: string, status: string): void {
     const accounts = this.getAccounts()
     const index = accounts.findIndex(a => a.id === id)
     if (index !== -1) {
+      const prevStatus = accounts[index].status
       accounts[index].status = status
       if (status === 'RESTRICTED') {
         accounts[index].restrictedAt = Date.now()
@@ -710,6 +753,7 @@ export class StoreService {
         delete accounts[index].restrictCount
       }
       this.saveAccounts(accounts)
+      this.emitAccountStatusAlert(accounts[index], prevStatus, status)
       return
     }
     this.updateAiAccountStatus(id, status)
@@ -793,8 +837,10 @@ export class StoreService {
     const accounts = this.getAiAccounts()
     const index = accounts.findIndex((a) => a.id === id)
     if (index !== -1) {
+      const prevStatus = accounts[index].status
       accounts[index].status = status
       this.saveAiAccounts(accounts)
+      this.emitAccountStatusAlert(accounts[index], prevStatus, status)
     }
   }
 
@@ -808,6 +854,14 @@ export class StoreService {
         accounts[index].dmLimitedUntil = Date.now() + hours * 60 * 60 * 1000
       }
       this.saveAiAccounts(accounts)
+      if (hours > 0) {
+        const label = accounts[index].displayName || accounts[index].username
+        this.emitSystemAlert({
+          key: `dmlimit:${id}`,
+          accountId: id,
+          text: `📪 Nick "${label}" chạm giới hạn tin nhắn chờ — tạm nghỉ nhắn tin ứng viên ${hours} giờ (vẫn trực Messenger bình thường).`,
+        })
+      }
     }
   }
 
@@ -821,6 +875,14 @@ export class StoreService {
         accounts[index].friendRequestLimitedUntil = Date.now() + hours * 60 * 60 * 1000
       }
       this.saveAiAccounts(accounts)
+      if (hours > 0) {
+        const label = accounts[index].displayName || accounts[index].username
+        this.emitSystemAlert({
+          key: `friendlimit:${id}`,
+          accountId: id,
+          text: `🤝 Nick "${label}" bị Meta cảnh báo kết bạn đáng ngờ — tạm tắt nút Kết bạn ${hours} giờ (vẫn nhắn tin & trực Messenger).`,
+        })
+      }
     }
   }
 
@@ -1772,6 +1834,14 @@ export class StoreService {
     const existing = this.getTelegramSyncedSigs()
     const merged = Array.from(new Set([...existing, ...sigs])).slice(-2000)
     ;(this.store as any).set('telegramSyncedSigs', merged)
+  }
+
+  getTelegramLastReportDay(): string {
+    return String((this.store as any).get('telegramLastReportDay') || '')
+  }
+
+  setTelegramLastReportDay(dayKey: string): void {
+    ;(this.store as any).set('telegramLastReportDay', dayKey)
   }
 
   saveTelegramPendingLearn(item: TelegramPendingLearn): void {

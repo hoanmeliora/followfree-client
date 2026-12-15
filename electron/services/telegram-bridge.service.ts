@@ -1,6 +1,26 @@
 import { createHash } from 'crypto'
-import type { StoreService } from './store.service'
+import type { StoreService, CandidatePipelineStatus, TelegramTopicBinding, SystemAlert } from './store.service'
 import type { AiMessengerService } from './ai-messenger.service'
+
+const PIPELINE_LABELS: Record<CandidatePipelineStatus, { emoji: string; label: string; code: string }> = {
+  new: { emoji: '🆕', label: 'Mới', code: 'n' },
+  consulting: { emoji: '💬', label: 'Đang tư vấn', code: 'c' },
+  interview: { emoji: '📅', label: 'Hẹn PV', code: 'i' },
+  hired: { emoji: '✅', label: 'Đã đi làm', code: 'h' },
+  rejected: { emoji: '❌', label: 'Từ chối', code: 'r' },
+}
+
+const CLOSED_PIPELINE_STATUSES = new Set<CandidatePipelineStatus>(['hired', 'rejected'])
+
+function composeTopicTitle(baseTitle: string, status?: CandidatePipelineStatus): string {
+  const meta = PIPELINE_LABELS[status ?? 'new']
+  return `${meta.emoji} ${baseTitle}`.slice(0, 120)
+}
+
+function pipelineStatusFromCode(code: string): CandidatePipelineStatus | null {
+  const found = (Object.keys(PIPELINE_LABELS) as CandidatePipelineStatus[]).find((s) => PIPELINE_LABELS[s].code === code)
+  return found ?? null
+}
 
 interface TelegramMessage {
   message_id: number
@@ -34,11 +54,19 @@ export class TelegramBridgeService {
   private pollPromise: Promise<void> | null = null
   private lastError = ''
   private botUsername = ''
+  private readonly lastAlertAt = new Map<string, number>()
+  private reportTimer: NodeJS.Timeout | null = null
 
   constructor(
     private store: StoreService,
     private aiMessenger: AiMessengerService,
-  ) {}
+  ) {
+    this.store.onSystemAlert((alert) => {
+      void this.handleSystemAlert(alert).catch((err) =>
+        console.warn('[TelegramBridge] handleSystemAlert error:', err?.message || err),
+      )
+    })
+  }
 
   private getConfig() {
     const cfg = this.store.getAiConfig()
@@ -104,6 +132,7 @@ export class TelegramBridgeService {
     this.running = true
     this.lastError = ''
     void this.registerBotCommands(cfg.botToken)
+    this.startReportTimer()
     this.pollPromise = this.pollLoop().finally(() => {
       this.running = false
       this.pollPromise = null
@@ -116,6 +145,8 @@ export class TelegramBridgeService {
         { command: 'watch', description: '👁️ Mở / Đóng trực Messenger từng nick' },
         { command: 'unwatch', description: '⏹️ Đóng nhanh nick đang trực' },
         { command: 'check', description: '🔄 Kiểm tra tin nhắn mới ngay' },
+        { command: 'stats', description: '📊 Báo cáo nhanh hôm nay' },
+        { command: 'trangthai', description: '🏷️ Đổi trạng thái ứng viên (trong Topic)' },
         { command: 'hoc', description: '🧠 Reply câu đã gửi + /hoc để dạy AI' },
         { command: 'id', description: '🆔 Lấy Chat ID của nhóm hiện tại' },
         { command: 'help', description: 'ℹ️ Xem hướng dẫn các lệnh' },
@@ -123,8 +154,201 @@ export class TelegramBridgeService {
     }).catch(() => {})
   }
 
+  /** Chọn Group Telegram để đổ cảnh báo / báo cáo (ưu tiên Group riêng của nick, rồi Group mặc định). */
+  private resolveBroadcastChatId(accountId?: string): string {
+    const { defaultGroupId } = this.getConfig()
+    if (accountId) {
+      const own = this.store.findAccountById(accountId)?.telegramGroupId?.trim()
+      if (own) return own
+    }
+    if (defaultGroupId) return defaultGroupId
+    const anyAccountGroup = this.store.getAiAccounts().find((a) => a.telegramGroupId?.trim())
+    return anyAccountGroup?.telegramGroupId?.trim() || ''
+  }
+
+  private async handleSystemAlert(alert: SystemAlert): Promise<void> {
+    const { enabled, botToken } = this.getConfig()
+    if (!enabled || !botToken) return
+    const now = Date.now()
+    const cooldownMs = alert.cooldownMs ?? 30 * 60_000
+    if (now - (this.lastAlertAt.get(alert.key) ?? 0) < cooldownMs) return
+    const chatId = this.resolveBroadcastChatId(alert.accountId)
+    if (!chatId) return
+    this.lastAlertAt.set(alert.key, now)
+    await this.sendMessage(botToken, chatId, alert.text)
+  }
+
+  private startReportTimer(): void {
+    if (this.reportTimer) clearInterval(this.reportTimer)
+    this.reportTimer = setInterval(() => {
+      void this.maybeSendDailyReport().catch((err) =>
+        console.warn('[TelegramBridge] daily report error:', err?.message || err),
+      )
+    }, 5 * 60_000)
+  }
+
+  private static getVietnamNow(): { dayKey: string; hour: number; dayStartMs: number; displayDate: string } {
+    const now = new Date()
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hour12: false,
+    }).formatToParts(now)
+    const y = parts.find((p) => p.type === 'year')?.value || '2026'
+    const m = parts.find((p) => p.type === 'month')?.value || '01'
+    const d = parts.find((p) => p.type === 'day')?.value || '01'
+    const hour = Number(parts.find((p) => p.type === 'hour')?.value || 0) % 24
+    const dayKey = `${y}-${m}-${d}`
+    const dayStartMs = new Date(`${dayKey}T00:00:00+07:00`).getTime()
+    return { dayKey, hour, dayStartMs, displayDate: `${d}/${m}/${y}` }
+  }
+
+  private async maybeSendDailyReport(): Promise<void> {
+    const { enabled, botToken } = this.getConfig()
+    if (!enabled || !botToken) return
+    const cfg = this.store.getAiConfig()
+    const reportHour = Math.min(23, Math.max(0, Math.floor(cfg.activeEndHour ?? 21)))
+    const vn = TelegramBridgeService.getVietnamNow()
+    if (vn.hour < reportHour) return
+    if (this.store.getTelegramLastReportDay() === vn.dayKey) return
+    const chatId = this.resolveBroadcastChatId()
+    if (!chatId) return
+    this.store.setTelegramLastReportDay(vn.dayKey)
+    await this.sendMessage(botToken, chatId, this.buildStatsReport('🌙 Báo cáo cuối ngày'))
+  }
+
+  private buildStatsReport(title: string): string {
+    const now = Date.now()
+    const vn = TelegramBridgeService.getVietnamNow()
+    const startMs = vn.dayStartMs
+
+    const accounts = this.store.getAiAccounts().filter((a) => (a.platform || '').toUpperCase() === 'FACEBOOK')
+    const daily = this.store.getAllAccountDailyStats()
+    const outreachToday = accounts.reduce((sum, a) => sum + (daily[a.id]?.outreachToday ?? 0), 0)
+
+    const problemLines: string[] = []
+    let healthyCount = 0
+    for (const acc of accounts) {
+      const name = acc.displayName || acc.username
+      if (acc.status !== 'ACTIVE') {
+        problemLines.push(`• ${name}: ${acc.status}`)
+      } else if (acc.dmLimitedUntil && acc.dmLimitedUntil > now) {
+        const hoursLeft = Math.ceil((acc.dmLimitedUntil - now) / 3_600_000)
+        problemLines.push(`• ${name}: nghỉ nhắn tin còn ~${hoursLeft}h (giới hạn tin nhắn chờ)`)
+      } else {
+        healthyCount += 1
+      }
+    }
+
+    const inboxItems = this.store.getAiInboxItems()
+    const repliedToday = inboxItems.filter(
+      (i) => i.updatedAt >= startMs && (i.messages || []).some((m) => m.sender === 'them'),
+    ).length
+    const aiRepliedToday = inboxItems.filter((i) => i.status === 'ai_replied' && i.updatedAt >= startMs).length
+    const replyRateText =
+      outreachToday > 0 ? ` (≈ ${Math.min(100, Math.round((repliedToday / outreachToday) * 100))}%, ước tính)` : ''
+
+    const uniqueBindings = new Map<string, TelegramTopicBinding>()
+    for (const b of Object.values(this.store.getTelegramTopicBindings())) {
+      uniqueBindings.set(`${b.chatId}:${b.topicId}`, b)
+    }
+    const pipelineCount: Record<CandidatePipelineStatus, number> = { new: 0, consulting: 0, interview: 0, hired: 0, rejected: 0 }
+    const pipelineChangedToday: Record<CandidatePipelineStatus, number> = { new: 0, consulting: 0, interview: 0, hired: 0, rejected: 0 }
+    for (const b of uniqueBindings.values()) {
+      const status = b.pipelineStatus ?? 'new'
+      pipelineCount[status] += 1
+      if ((b.pipelineUpdatedAt ?? 0) >= startMs) pipelineChangedToday[status] += 1
+    }
+
+    const faqItems = this.store.getAiFaqItems()
+    const learnedTotal = faqItems.filter((f) => f.source === 'learned').length
+    const learnedToday = faqItems.filter((f) => f.source === 'learned' && f.createdAt >= startMs).length
+    const pendingQuestions = this.store.getAiPendingQuestions().filter((q) => q.status === 'pending').length
+    const watchedNames = this.aiMessenger
+      .getWatchedAccountIds()
+      .map((id) => this.store.findAccountById(id))
+      .map((a) => a?.displayName || a?.username || '')
+      .filter(Boolean)
+
+    const lines: string[] = [
+      `${title} — ${vn.displayDate}`,
+      '',
+      `👥 Nick chính: ${healthyCount}/${accounts.length} đang khỏe`,
+      ...(problemLines.length > 0 ? ['⚠️ Cần chú ý:', ...problemLines] : []),
+      '',
+      `📤 Đã nhắn ứng viên mới hôm nay: ${outreachToday}`,
+      `📥 Hội thoại có phản hồi hôm nay: ${repliedToday}${replyRateText}`,
+      `🤖 AI đã tự trả lời hôm nay: ${aiRepliedToday}`,
+      '',
+      '🏷️ Phễu ứng viên (tổng):',
+      `${PIPELINE_LABELS.new.emoji} Mới ${pipelineCount.new} · ${PIPELINE_LABELS.consulting.emoji} Đang tư vấn ${pipelineCount.consulting} · ${PIPELINE_LABELS.interview.emoji} Hẹn PV ${pipelineCount.interview}`,
+      `${PIPELINE_LABELS.hired.emoji} Đã đi làm ${pipelineCount.hired} · ${PIPELINE_LABELS.rejected.emoji} Từ chối ${pipelineCount.rejected}`,
+      `📈 Hôm nay: +${pipelineChangedToday.interview} hẹn PV, +${pipelineChangedToday.hired} đi làm, +${pipelineChangedToday.rejected} từ chối`,
+      '',
+      `🧠 AI đã học: ${learnedTotal} câu (hôm nay +${learnedToday}) · ❓ Chờ Chủ trả lời: ${pendingQuestions}`,
+      `👁️ Đang trực Messenger: ${watchedNames.length > 0 ? watchedNames.join(', ') : 'không có'}`,
+    ]
+    return lines.join('\n')
+  }
+
+  private buildPipelineKeyboard(topicId: number, current: CandidatePipelineStatus): Record<string, unknown> {
+    const makeButton = (status: CandidatePipelineStatus) => ({
+      text: `${status === current ? '● ' : ''}${PIPELINE_LABELS[status].emoji} ${PIPELINE_LABELS[status].label}`,
+      callback_data: `st:${PIPELINE_LABELS[status].code}:${topicId}`,
+    })
+    return {
+      inline_keyboard: [
+        (['new', 'consulting', 'interview'] as CandidatePipelineStatus[]).map(makeButton),
+        (['hired', 'rejected'] as CandidatePipelineStatus[]).map(makeButton),
+      ],
+    }
+  }
+
+  /** Đổi trạng thái ứng viên: lưu lại, đổi tên Topic theo emoji, đóng Topic khi xong (đi làm / từ chối), mở lại khi quay lại xử lý. */
+  private async applyPipelineStatus(
+    token: string,
+    binding: TelegramTopicBinding,
+    status: CandidatePipelineStatus,
+    closingNote?: string,
+  ): Promise<TelegramTopicBinding> {
+    const wasClosed = binding.pipelineStatus ? CLOSED_PIPELINE_STATUSES.has(binding.pipelineStatus) : false
+    const updated: TelegramTopicBinding = { ...binding, pipelineStatus: status, pipelineUpdatedAt: Date.now() }
+    for (const b of Object.values(this.store.getTelegramTopicBindings())) {
+      if (b.chatId === binding.chatId && b.topicId === binding.topicId) {
+        this.store.saveTelegramTopicBinding({ ...b, pipelineStatus: status, pipelineUpdatedAt: updated.pipelineUpdatedAt })
+      }
+    }
+    this.store.saveTelegramTopicBinding(updated)
+
+    if (updated.topicId > 0) {
+      const baseTitle = updated.baseTitle || updated.candidateName || 'Ứng viên'
+      if (wasClosed && !CLOSED_PIPELINE_STATUSES.has(status)) {
+        await this.callApi(token, 'reopenForumTopic', { chat_id: updated.chatId, message_thread_id: updated.topicId }).catch(() => {})
+      }
+      await this.callApi(token, 'editForumTopic', {
+        chat_id: updated.chatId,
+        message_thread_id: updated.topicId,
+        name: composeTopicTitle(baseTitle, status),
+      }).catch(() => {})
+      if (CLOSED_PIPELINE_STATUSES.has(status)) {
+        if (closingNote) {
+          await this.sendMessage(token, updated.chatId, closingNote, updated.topicId)
+        }
+        await this.callApi(token, 'closeForumTopic', { chat_id: updated.chatId, message_thread_id: updated.topicId }).catch(() => {})
+      }
+    }
+    return updated
+  }
+
   stop(): void {
     this.running = false
+    if (this.reportTimer) {
+      clearInterval(this.reportTimer)
+      this.reportTimer = null
+    }
     if (this.abortController) {
       this.abortController.abort()
       this.abortController = null
@@ -198,14 +422,14 @@ export class TelegramBridgeService {
   }) {
     const createRes = await this.callApi<{ message_thread_id: number }>(params.token, 'createForumTopic', {
       chat_id: params.chatId,
-      name: params.topicTitle,
+      name: composeTopicTitle(params.topicTitle, 'new'),
     }).catch((err: any) => ({ ok: false, result: undefined, description: err?.message }))
 
     const topicId = createRes.ok && createRes.result?.message_thread_id ? createRes.result.message_thread_id : 0
     if (!createRes.ok && createRes.description) {
       this.lastError = `Group ${params.chatId}: ${createRes.description}`
     }
-    const binding = {
+    const binding: TelegramTopicBinding = {
       threadKey: params.threadKey,
       chatId: params.chatId,
       topicId,
@@ -213,6 +437,9 @@ export class TelegramBridgeService {
       threadUrl: params.threadUrl,
       candidateName: params.candidateName,
       updatedAt: Date.now(),
+      baseTitle: params.topicTitle,
+      pipelineStatus: 'new',
+      pipelineUpdatedAt: Date.now(),
     }
     this.store.saveTelegramTopicBinding(binding)
 
@@ -223,7 +450,14 @@ export class TelegramBridgeService {
       topicId > 0
         ? `💬 Hội thoại với ${params.candidateName} (Nick: ${params.accountLabel})${statusLine}${profileLine}${messengerLine}\nTrả lời trực tiếp vào chủ đề này để máy tính gửi sang Messenger.`
         : `💬 [${params.candidateName} · Nick: ${params.accountLabel}]${statusLine}${profileLine}${messengerLine}\n(Hãy bật Topics/Chủ đề trong Group để tách riêng từng người)`
-    await this.sendMessageDetailed(params.token, params.chatId, intro, topicId)
+    await this.sendMessageDetailed(
+      params.token,
+      params.chatId,
+      intro,
+      topicId,
+      undefined,
+      topicId > 0 ? this.buildPipelineKeyboard(topicId, 'new') : undefined,
+    )
     return binding
   }
 
@@ -293,7 +527,7 @@ export class TelegramBridgeService {
       const editRes = await this.callApi(botToken, 'editForumTopic', {
         chat_id: chatId,
         message_thread_id: binding.topicId,
-        name: topicTitle,
+        name: composeTopicTitle(topicTitle, binding.pipelineStatus),
       }).catch((err: any) => ({ ok: false, description: err?.message }))
       if (!editRes.ok && /thread not found|topic.*deleted|topic_id_invalid/i.test(editRes.description || '')) {
         binding = await this.createTopicAndIntro({
@@ -310,6 +544,7 @@ export class TelegramBridgeService {
         })
       } else {
         binding.candidateName = params.candidateName
+        binding.baseTitle = topicTitle
         binding.updatedAt = Date.now()
         this.store.saveTelegramTopicBinding(binding)
       }
@@ -318,14 +553,27 @@ export class TelegramBridgeService {
     const syncedSet = new Set(this.store.getTelegramSyncedSigs())
     const newSigs: string[] = []
     const recentMsgs = params.messages.slice(-8)
+    const makeSig = (topicIdVal: number, sender: 'them' | 'me', text: string) =>
+      createHash('sha1')
+        .update(`${params.threadKey}|${chatId}|${topicIdVal}|${sender}|${text}`)
+        .digest('hex')
+        .slice(0, 16)
+
+    // Ứng viên đã đóng hồ sơ (đi làm / từ chối) mà nhắn lại -> mở lại Topic và đưa về trạng thái Mới
+    if (binding.topicId > 0 && binding.pipelineStatus && CLOSED_PIPELINE_STATUSES.has(binding.pipelineStatus)) {
+      const hasNewIncoming = recentMsgs.some((m) => {
+        const t = m.text.trim()
+        return m.sender === 'them' && t.length > 0 && !syncedSet.has(makeSig(binding!.topicId, m.sender, t))
+      })
+      if (hasNewIncoming) {
+        binding = await this.applyPipelineStatus(botToken, binding, 'new')
+      }
+    }
 
     for (const msg of recentMsgs) {
       const cleanText = msg.text.trim()
       if (!cleanText) continue
-      let sig = createHash('sha1')
-        .update(`${params.threadKey}|${chatId}|${binding.topicId}|${msg.sender}|${cleanText}`)
-        .digest('hex')
-        .slice(0, 16)
+      let sig = makeSig(binding.topicId, msg.sender, cleanText)
       if (syncedSet.has(sig)) continue
 
       const buildLine = (topicIdVal: number) => {
@@ -355,10 +603,7 @@ export class TelegramBridgeService {
           accountLabel: params.accountLabel,
           candidateName: params.candidateName,
         })
-        sig = createHash('sha1')
-          .update(`${params.threadKey}|${chatId}|${binding.topicId}|${msg.sender}|${cleanText}`)
-          .digest('hex')
-          .slice(0, 16)
+        sig = makeSig(binding.topicId, msg.sender, cleanText)
         sendRes = await this.sendMessageDetailed(botToken, chatId, buildLine(binding.topicId), binding.topicId)
       }
 
@@ -496,6 +741,11 @@ export class TelegramBridgeService {
       return
     }
 
+    if (text === '/stats' || text.startsWith('/stats@')) {
+      await this.sendMessage(token, chatId, this.buildStatsReport('📊 Báo cáo nhanh'), topicId, msg.message_id)
+      return
+    }
+
     if (text === '/help' || text.startsWith('/help@')) {
       await this.sendMessage(
         token,
@@ -505,6 +755,8 @@ export class TelegramBridgeService {
           '• /watch — Bấm nút Mở / Đóng trực Messenger liên tục cho từng nick',
           '• /unwatch — Đóng nhanh nick đang trực Messenger',
           '• /check — Kiểm tra tin nhắn chưa đọc trên các nick chính ngay lập tức',
+          '• /stats — Báo cáo nhanh hôm nay (tự gửi thêm 1 lần vào cuối ngày làm việc)',
+          '• /trangthai — (trong Topic) Đổi trạng thái ứng viên: Mới / Đang tư vấn / Hẹn PV / Đã đi làm / Từ chối',
           '• /hoc — Vuốt reply vào câu bạn vừa gửi trong Topic và gõ /hoc để dạy AI',
           '• /id — Xem Chat ID của nhóm hiện tại',
           '• Nhắn trực tiếp vào từng Topic ứng viên để trả lời sang Messenger',
@@ -527,6 +779,19 @@ export class TelegramBridgeService {
         '⚠️ Không tìm thấy hội thoại Messenger tương ứng với chủ đề này (có thể là dữ liệu trước khi kết nối Bot).',
         topicId,
         msg.message_id,
+      )
+      return
+    }
+
+    if (text === '/trangthai' || text.startsWith('/trangthai@')) {
+      const current = binding.pipelineStatus ?? 'new'
+      await this.sendMessage(
+        token,
+        chatId,
+        `🏷️ Trạng thái ứng viên ${binding.candidateName}: ${PIPELINE_LABELS[current].emoji} ${PIPELINE_LABELS[current].label}\nBấm nút để đổi:`,
+        topicId,
+        msg.message_id,
+        this.buildPipelineKeyboard(topicId, current),
       )
       return
     }
@@ -584,6 +849,11 @@ export class TelegramBridgeService {
       if (!reactRes.ok) {
         await this.sendMessage(token, chatId, '👍', topicId, msg.message_id)
       }
+
+      // Chủ đã bắt đầu tư vấn -> tự chuyển trạng thái "Mới" sang "Đang tư vấn"
+      if (!binding.pipelineStatus || binding.pipelineStatus === 'new') {
+        await this.applyPipelineStatus(token, binding, 'consulting')
+      }
     } else {
       await this.sendMessage(token, chatId, `❌ Gửi thất bại: ${sendRes.error || 'Lỗi không xác định'}`, topicId, msg.message_id)
     }
@@ -628,6 +898,25 @@ export class TelegramBridgeService {
         chat_id: chatId,
         message_id: messageId,
         text: `✅ Đã gửi cho ${item?.candidateName || 'ứng viên'} (AI không học câu này).`,
+      }).catch(() => {})
+      return
+    }
+
+    if (data.startsWith('st:')) {
+      const [, code, topicIdRaw] = data.split(':')
+      const nextStatus = pipelineStatusFromCode(code || '')
+      const topicIdNum = Number(topicIdRaw)
+      if (!nextStatus || !Number.isFinite(topicIdNum)) return
+      const target = this.store.findTelegramTopicByChatAndId(chatId, topicIdNum)
+      if (!target) return
+      const closingNote = CLOSED_PIPELINE_STATUSES.has(nextStatus)
+        ? `${PIPELINE_LABELS[nextStatus].emoji} ${target.candidateName}: ${PIPELINE_LABELS[nextStatus].label} — Topic đã được đóng gọn (sẽ tự mở lại nếu ứng viên nhắn lại).`
+        : undefined
+      await this.applyPipelineStatus(token, target, nextStatus, closingNote)
+      await this.callApi(token, 'editMessageReplyMarkup', {
+        chat_id: chatId,
+        message_id: messageId,
+        reply_markup: this.buildPipelineKeyboard(topicIdNum, nextStatus),
       }).catch(() => {})
       return
     }
