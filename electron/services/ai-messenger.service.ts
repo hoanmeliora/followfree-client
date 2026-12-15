@@ -266,12 +266,30 @@ export class AiMessengerService {
     if (this.watchSessions.has(accountId)) {
       return { success: true, accountName: label, alreadyWatching: true }
     }
+    if (this.watchSessions.size >= 1) {
+      const watchingId = Array.from(this.watchSessions.keys())[0]
+      const watchingAcc = this.store.findAccountById(watchingId)
+      const watchingName = watchingAcc?.displayName || watchingAcc?.username || watchingId
+      const msg = `Chỉ được mở trực tối đa 1 nick cùng lúc! Hiện đang trực "${watchingName}" — hãy bấm Đóng trước rồi mở "${label}".`
+      this.log(`⚠️ ${msg}`)
+      return { success: false, error: msg }
+    }
     if (this.isProfileBusy(accountId)) {
-      return { success: false, error: `Nick ${label} đang chạy tác vụ khác, đợi xong rồi mở trực nhé!` }
+      const msg = `Nick "${label}" đang hoạt động tác vụ khác trên màn hình (nhắn tin / đăng bài / quét). Vui lòng đợi lượt đó xong rồi mở trực!`
+      this.log(`⏳ ${msg}`)
+      return { success: false, error: msg }
     }
 
-    const session = await this.createManagedSession(accountId)
-    if (!session) return { success: false, error: `Không mở được trình duyệt cho ${label}.` }
+    const session = await this.createManagedSession(accountId).catch((err: any) => {
+      const reason = err?.message || 'Lỗi không xác định'
+      this.log(`❌ Không mở được trình duyệt trực "${label}": ${reason}`)
+      return null
+    })
+    if (!session) {
+      const msg = `Không mở được trình duyệt cho "${label}" (có thể đã đủ 4 luồng trình duyệt đang mở trên màn hình hoặc lỗi proxy/profile).`
+      this.log(`⚠️ ${msg}`)
+      return { success: false, error: msg }
+    }
     const { context, page } = session
 
     try {
