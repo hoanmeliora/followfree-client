@@ -107,8 +107,8 @@ export class WorkerService {
 
   private readonly executorRegistry: Map<string, IPlatformExecutor> = new Map<string, IPlatformExecutor>([
     ['FACEBOOK', new FacebookExecutor(this.automationService, this.selfHealingService, this.store)],
-    ['TIKTOK',   new TikTokExecutor(this.automationService, this.selfHealingService)],
-    ['THREADS',  new ThreadsExecutor(this.automationService, this.selfHealingService, this.store)],
+    ['TIKTOK', new TikTokExecutor(this.automationService, this.selfHealingService)],
+    ['THREADS', new ThreadsExecutor(this.automationService, this.selfHealingService, this.store)],
   ])
 
   private readonly nurturingService: NurturingService
@@ -130,13 +130,13 @@ export class WorkerService {
       this.executorRegistry,
       (channel, data) => this.pushEvent(channel, data),
       async (accountId, platform, proxyUrl) => {
-         const created = await this.createBrowserContext(accountId, proxyUrl)
-         const acc = this.store.getAccounts().find(a => a.id === accountId)
-         if (acc) {
-           const domain = platform === 'TIKTOK' ? '.tiktok.com' : (platform === 'THREADS' ? '.threads.net' : '.facebook.com')
-           await this.injectSessionCookies(created.context, acc, domain)
-         }
-         return created
+        const created = await this.createBrowserContext(accountId, proxyUrl)
+        const acc = this.store.getAccounts().find(a => a.id === accountId)
+        if (acc) {
+          const domain = platform === 'TIKTOK' ? '.tiktok.com' : (platform === 'THREADS' ? '.threads.net' : '.facebook.com')
+          await this.injectSessionCookies(created.context, acc, domain)
+        }
+        return created
       }
     )
 
@@ -160,7 +160,7 @@ export class WorkerService {
     if (fbExecutor && fbExecutor.setScannerService) {
       fbExecutor.setScannerService(this.scanner);
     }
-    
+
     this.store.onAccountsChanged(() => {
       this.reportCapacityUpdate()
     })
@@ -178,11 +178,11 @@ export class WorkerService {
 
   async start() {
     if (this.running) {
-       // Báo server quét task ngay lập tức để không phải chờ cronjob 10 giây
-       if (this.socket?.connected) {
-          this.socket.emit('request_tasks_now')
-       }
-       return
+      // Báo server quét task ngay lập tức để không phải chờ cronjob 10 giây
+      if (this.socket?.connected) {
+        this.socket.emit('request_tasks_now')
+      }
+      return
     }
     this.running = true
     this.localProxyService.start(8888)
@@ -204,7 +204,7 @@ export class WorkerService {
     if (!session?.token) return
     this.connect(session.token)
     this.pushEvent('worker:status', this.getStatus())
-    
+
     // Nếu đã có task sẵn trong hàng đợi thì mới xử lý ngay
     if (this.taskQueue.length > 0) {
       setTimeout(() => {
@@ -235,10 +235,10 @@ export class WorkerService {
       this.cancelledCampaignIds.add(this.currentCampaignId)
     }
     if (this.activeTaskContext) {
-      void this.activeTaskContext.close().catch(() => {})
+      void this.activeTaskContext.close().catch(() => { })
     }
     for (const context of this.activeGroupContexts) {
-      void context.close().catch(() => {})
+      void context.close().catch(() => { })
     }
     this.activeGroupContexts.clear()
     if (this.groupPool) this.groupPool.items.length = 0
@@ -322,9 +322,9 @@ export class WorkerService {
       }
       this.taskQueue.push(task)
       if (this.nurturingService.isRunning()) {
-         await this.nurturingService.stopNurturing()
-         // Đợi Chromium nhả file lock hoàn toàn để tránh crash khi mở lại profile
-         await new Promise(r => setTimeout(r, 3000))
+        await this.nurturingService.stopNurturing()
+        // Đợi Chromium nhả file lock hoàn toàn để tránh crash khi mở lại profile
+        await new Promise(r => setTimeout(r, 3000))
       }
       this.processNextTask()
     })
@@ -332,7 +332,7 @@ export class WorkerService {
     this.socket.on('sync_blacklist', (list: string[]) => {
       const current = this.store.getGroupBlacklist()
       const merged = Array.from(new Set([...current, ...list]))
-      ;(this.store as any).store.set('groupBlacklist', merged)
+        ; (this.store as any).store.set('groupBlacklist', merged)
       console.log(`[Worker] Đã đồng bộ Global Blacklist từ Server (${list.length} nhóm cấm)`)
     })
 
@@ -378,7 +378,7 @@ export class WorkerService {
       // 2. Dừng tính năng Săn Khách Facebook nếu đang chạy ngầm
       if (this.scanner.isRunning()) {
         console.log('[Worker] Tự động tạm dừng Facebook Scanner khi chạy chiến dịch Threads')
-        this.scanner.stop().catch(() => {})
+        this.scanner.stop().catch(() => { })
       }
       // 3. Huỷ timer auto post Facebook nếu có
       if (this.localTimers['local_autopost']) {
@@ -450,13 +450,13 @@ export class WorkerService {
 
     if (this.currentCampaignId === campaignId && this.activeTaskContext) {
       console.log(`[LocalScheduler] Đang đóng trình duyệt của tác vụ ${campaignId} đang chạy...`)
-      void this.activeTaskContext.close().catch(() => {})
+      void this.activeTaskContext.close().catch(() => { })
     }
     if (this.groupCampaignId === campaignId) {
       if (this.groupPool) this.groupPool.items.length = 0
       if (this.groupPumpTimer) clearTimeout(this.groupPumpTimer)
       for (const context of this.activeGroupContexts) {
-        void context.close().catch(() => {})
+        void context.close().catch(() => { })
       }
     }
 
@@ -764,20 +764,20 @@ export class WorkerService {
       const accounts = this.store.getAccounts()
       const doneIds = new Set(task.doneAccountIds || [])
       let matchingAccounts = accounts.filter((a) => {
-          if ((a.platform || '').toUpperCase() !== (task.campaign.platform || '').toUpperCase()) return false;
-          if (doneIds.has(a.id)) return false;
+        if ((a.platform || '').toUpperCase() !== (task.campaign.platform || '').toUpperCase()) return false;
+        if (doneIds.has(a.id)) return false;
 
-          if (a.status === 'ACTIVE') return true;
-          
-          if (a.status === 'RESTRICTED') {
-              // Thử lại sau cooldown tăng dần (24h -> 3 ngày -> 7 ngày)
-              const restrictedAt = a.restrictedAt || 0;
-              const cooldownMs = getRestrictionCooldownMs(a.restrictCount || 1);
-              if (Date.now() - restrictedAt > cooldownMs) {
-                  return true; // Cho phép dùng lại để thử
-              }
+        if (a.status === 'ACTIVE') return true;
+
+        if (a.status === 'RESTRICTED') {
+          // Thử lại sau cooldown tăng dần (24h -> 3 ngày -> 7 ngày)
+          const restrictedAt = a.restrictedAt || 0;
+          const cooldownMs = getRestrictionCooldownMs(a.restrictCount || 1);
+          if (Date.now() - restrictedAt > cooldownMs) {
+            return true; // Cho phép dùng lại để thử
           }
-          return false;
+        }
+        return false;
       })
 
       if (!this.ipv6Available) {
@@ -817,7 +817,7 @@ export class WorkerService {
         console.log(`[Worker] 🚨 Task ${task.id} bị từ chối do không có tài khoản phù hợp!`);
         console.log(`[Worker] Danh sách tài khoản hiện có:`, accounts.map((a: any) => ({ platform: a.platform, status: a.status })));
         console.log(`[Worker] Yêu cầu của task: platform=${task.campaign.platform}, doneIds=`, Array.from(doneIds));
-        
+
         this.reportTaskResult(task.id, '', false, 'All accounts already participated in this campaign')
         this.finishTask()
         return
@@ -865,7 +865,7 @@ export class WorkerService {
         account = idleMatchingAccounts.find((a) => a.id === chosenId) || idleMatchingAccounts[0]
         const slot = Math.max(1, roster.findIndex((a) => a.id === account.id) + 1)
         const scanFirst = slot % 2 === 1
-        ;(task as any).metadata = { ...((task as any).metadata || {}), accountSlot: slot }
+          ; (task as any).metadata = { ...((task as any).metadata || {}), accountSlot: slot }
         const accStats = this.store.getAccountDailyStats(account.id)
         console.log(
           `[Worker] 🔢 Nick #${slot} "${account.username}" (${scanFirst ? 'lẻ: quét 3 nhóm → đăng 2–5 nhóm' : 'chẵn: đăng 2–5 nhóm → quét 3 nhóm'}) · đã đăng ${accStats.postsToday}/${dailyLimit} bài hôm nay`,
@@ -917,29 +917,29 @@ export class WorkerService {
           } as TaskPayload)
         }
       }
-      
+
       if (result === 'ALREADY_DONE') {
-         this.reportTaskResult(task.id, account.id, false, 'ALREADY_DONE')
+        this.reportTaskResult(task.id, account.id, false, 'ALREADY_DONE')
       } else if (result === 'RESTRICTED') {
-         console.warn(`[Worker] Tài khoản ${account.username} bị giới hạn/cấm đăng. Cập nhật trạng thái -> RESTRICTED`);
-         this.store.updateAccountStatus(account.id, 'RESTRICTED');
-         this.reportTaskResult(task.id, account.id, false, 'RESTRICTED');
+        console.warn(`[Worker] Tài khoản ${account.username} bị giới hạn/cấm đăng. Cập nhật trạng thái -> RESTRICTED`);
+        this.store.updateAccountStatus(account.id, 'RESTRICTED');
+        this.reportTaskResult(task.id, account.id, false, 'RESTRICTED');
       } else {
-          const success = result === true;
-          if (success && account.status === 'RESTRICTED') {
-            console.log(`[Worker] Tài khoản ${account.username} đã hết hạn chế -> ACTIVE`);
-            this.store.updateAccountStatus(account.id, 'ACTIVE');
-          }
-          this.reportTaskResult(task.id, account.id, success)
-         if (success) {
-           const stats = this.store.getWorkerStats()
-           this.store.updateWorkerStats({
-             tasksCompleted: stats.tasksCompleted + 1,
-             totalPointsEarned: stats.totalPointsEarned + 1,
-             lastRunAt: new Date().toISOString(),
-           })
-           this.pushEvent('worker:task_completed', { taskId: task.id, accountName: account.username })
-         }
+        const success = result === true;
+        if (success && account.status === 'RESTRICTED') {
+          console.log(`[Worker] Tài khoản ${account.username} đã hết hạn chế -> ACTIVE`);
+          this.store.updateAccountStatus(account.id, 'ACTIVE');
+        }
+        this.reportTaskResult(task.id, account.id, success)
+        if (success) {
+          const stats = this.store.getWorkerStats()
+          this.store.updateWorkerStats({
+            tasksCompleted: stats.tasksCompleted + 1,
+            totalPointsEarned: stats.totalPointsEarned + 1,
+            lastRunAt: new Date().toISOString(),
+          })
+          this.pushEvent('worker:task_completed', { taskId: task.id, accountName: account.username })
+        }
       }
     } catch (err: any) {
       console.error('Task execution error:', err)
@@ -1017,7 +1017,7 @@ export class WorkerService {
 
     try {
       const created = await this.createBrowserContext(accountId, fallbackProxyUrl)
-      await this.injectSessionCookies(created.context, account, '.facebook.com').catch(() => {})
+      await this.injectSessionCookies(created.context, account, '.facebook.com').catch(() => { })
       return created
     } catch (error) {
       this.activeProfileIds.delete(accountId)
@@ -1075,7 +1075,7 @@ export class WorkerService {
     }
 
     const { context, page } = await this.createBrowserContext(accountId, fallbackProxyUrl, { forceHeadless: false })
-    await this.injectSessionCookies(context, account, target.cookieDomain).catch(() => {})
+    await this.injectSessionCookies(context, account, target.cookieDomain).catch(() => { })
 
     let latestCookies: any[] = []
     let syncTimer: NodeJS.Timeout | null = null
@@ -1086,7 +1086,7 @@ export class WorkerService {
         if (cookies && cookies.length > 0) {
           latestCookies = cookies
         }
-      } catch {}
+      } catch { }
     }
 
     syncTimer = setInterval(() => {
@@ -1116,7 +1116,7 @@ export class WorkerService {
 
     const destination = targetUrl || target.url
     if (!/^https:\/\/(?:www\.)?facebook\.com(?:\/|$)/i.test(destination) && platform === 'FACEBOOK') {
-      await context.close().catch(() => {})
+      await context.close().catch(() => { })
       return { success: false, error: 'Link Facebook không hợp lệ' }
     }
     try {
@@ -1159,16 +1159,16 @@ export class WorkerService {
       const inputs = dialog.locator('input:visible')
       const count = await inputs.count().catch(() => 0)
       if (count >= 6) {
-        for (let i = 0; i < 6; i += 1) await inputs.nth(i).fill('1').catch(() => {})
+        for (let i = 0; i < 6; i += 1) await inputs.nth(i).fill('1').catch(() => { })
       } else {
         if (count > 0) {
-          await inputs.first().click().catch(() => {})
-          await page.keyboard.type(pin.trim(), { delay: 80 }).catch(() => {})
+          await inputs.first().click().catch(() => { })
+          await page.keyboard.type(pin.trim(), { delay: 80 }).catch(() => { })
         }
       }
       const confirmButton = dialog.getByRole('button', { name: /tiếp tục|khôi phục|xác nhận|continue|restore|confirm|done/i }).last()
-      if (await confirmButton.isVisible().catch(() => false)) await confirmButton.click().catch(() => {})
-      else await page.keyboard.press('Enter').catch(() => {})
+      if (await confirmButton.isVisible().catch(() => false)) await confirmButton.click().catch(() => { })
+      else await page.keyboard.press('Enter').catch(() => { })
       await new Promise((resolve) => setTimeout(resolve, 4000))
       return
     }
@@ -1204,7 +1204,7 @@ export class WorkerService {
       for (const lf of lockFiles) {
         const lfPath = path.join(profilePath, lf)
         if (fs.existsSync(lfPath)) {
-          try { fs.unlinkSync(lfPath) } catch {}
+          try { fs.unlinkSync(lfPath) } catch { }
         }
       }
     }
@@ -1226,10 +1226,10 @@ export class WorkerService {
     const accountProxy = parseProxyConfig(account?.proxy)
     const effectiveProxy = accountProxy
       ? {
-          server: accountProxy.server,
-          ...(accountProxy.username ? { username: accountProxy.username } : {}),
-          ...(accountProxy.password ? { password: accountProxy.password } : {}),
-        }
+        server: accountProxy.server,
+        ...(accountProxy.username ? { username: accountProxy.username } : {}),
+        ...(accountProxy.password ? { password: accountProxy.password } : {}),
+      }
       : proxyUrl
         ? { server: proxyUrl }
         : undefined
@@ -1324,10 +1324,10 @@ export class WorkerService {
       const page = pages.length > 0 ? pages[0] : await context.newPage()
       if (pages.length > 1) {
         for (let i = 1; i < pages.length; i++) {
-          await pages[i].close().catch(() => {})
+          await pages[i].close().catch(() => { })
         }
       }
-      await page.bringToFront().catch(() => {})
+      await page.bringToFront().catch(() => { })
 
       return { context, page }
     } catch (err) {
@@ -1405,7 +1405,7 @@ export class WorkerService {
       for (const sc of sanitizedCookies) {
         try {
           await context.addCookies([sc])
-        } catch {}
+        } catch { }
       }
     }
   }
@@ -1439,7 +1439,7 @@ export class WorkerService {
       const platformDomain = task.campaign.platform === 'TIKTOK'
         ? '.tiktok.com'
         : (task.campaign.platform === 'THREADS' ? '.threads.net' : '.facebook.com')
-      
+
       try {
         await this.injectSessionCookies(context, account, platformDomain)
       } catch (cookieErr: any) {
@@ -1447,10 +1447,10 @@ export class WorkerService {
       }
 
       // Với SHARE_GROUP và POST_GROUP, không nên vào targetUrl trước vì kịch bản sẽ tự xử lý.
-      const initialUrl = (task.campaign.actionType === 'SHARE_GROUP' || task.campaign.actionType === 'POST_GROUP') 
-        ? 'https://www.facebook.com' 
+      const initialUrl = (task.campaign.actionType === 'SHARE_GROUP' || task.campaign.actionType === 'POST_GROUP')
+        ? 'https://www.facebook.com'
         : (task.campaign.targetUrl || (task.campaign.platform === 'THREADS' ? 'https://www.threads.net' : 'https://www.facebook.com'));
-      
+
       console.log(`[Worker] Đang điều hướng đến: ${initialUrl}...`)
       try {
         await page.goto(initialUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
@@ -1477,12 +1477,12 @@ export class WorkerService {
         isLoginScreen = await page.evaluate(() => {
           const hasLoginInputs = !!document.querySelector('input[name="email"], input[name="pass"]')
           const isLoginUrl = window.location.href.includes('login') || window.location.href.includes('checkpoint')
-          
+
           const textContent = document.body?.textContent?.toLowerCase() || ''
-          const hasCheckpointModal = textContent.includes('confirm your identity') || 
-                                     textContent.includes('certain actions have been restricted') ||
-                                     textContent.includes('xác nhận danh tính')
-                                     
+          const hasCheckpointModal = textContent.includes('confirm your identity') ||
+            textContent.includes('certain actions have been restricted') ||
+            textContent.includes('xác nhận danh tính')
+
           return hasLoginInputs || isLoginUrl || hasCheckpointModal
         }).catch(() => false)
       }
@@ -1499,13 +1499,13 @@ export class WorkerService {
       try {
         const cookies = await context.cookies()
         if (cookies.length > 0) {
-           this.store.updateAccountCookie(account.id, JSON.stringify(cookies))
+          this.store.updateAccountCookie(account.id, JSON.stringify(cookies))
         }
-      } catch {}
+      } catch { }
 
       const result = await (executor as any).performAction(page, task, account, shouldStop)
       if (!shouldStop()) {
-        await page.waitForTimeout(5000).catch(() => {})
+        await page.waitForTimeout(5000).catch(() => { })
       }
 
       return result
@@ -1516,7 +1516,7 @@ export class WorkerService {
       }
       // FIX #2: Với launchPersistentContext, context IS the browser → phải dùng context.close()
       // context.browser()?.close() sẽ trả về null và browser không bao giờ đóng gây memory leak
-      await context.close().catch(() => {})
+      await context.close().catch(() => { })
     }
   }
 
@@ -1573,7 +1573,7 @@ export class WorkerService {
           joinedGroups.add(`https://www.facebook.com/groups/${match[1]}`)
         }
         noNewCount = joinedGroups.size === before ? noNewCount + 1 : 0
-        await page.mouse.wheel(0, 1500).catch(() => {})
+        await page.mouse.wheel(0, 1500).catch(() => { })
         await new Promise((r) => setTimeout(r, 1500 + Math.random() * 900))
       }
 
@@ -1581,7 +1581,7 @@ export class WorkerService {
     } catch (err: any) {
       return { success: false, groups: [], error: err?.message || 'Lỗi khi quét danh sách nhóm đã tham gia' }
     } finally {
-      await context.close().catch(() => {})
+      await context.close().catch(() => { })
     }
   }
 
@@ -1649,7 +1649,7 @@ export class WorkerService {
           try {
             fs.unlinkSync(lfPath)
             touched = true
-          } catch {}
+          } catch { }
         }
       }
 
@@ -1665,6 +1665,6 @@ export class WorkerService {
   async cleanupOnShutdown(): Promise<void> {
     this.stop()
     this.localProxyService.stop()
-    await this.ipv6Service.cleanupAllBoundIps().catch(() => {})
+    await this.ipv6Service.cleanupAllBoundIps().catch(() => { })
   }
 }

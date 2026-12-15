@@ -28,8 +28,8 @@ export interface ParsedProxyConfig {
   display: string
 }
 
-const WINDOWS_CHROME_VERSIONS = [124, 126, 128, 129, 130, 131] as const
-const MAC_CHROME_VERSIONS = [124, 126, 128, 129, 130, 131] as const
+const WINDOWS_CHROME_VERSIONS = [131, 132, 133, 134, 135, 136] as const
+const MAC_CHROME_VERSIONS = [131, 132, 133, 134, 135, 136] as const
 
 const WINDOWS_VIEWPORTS: ReadonlyArray<{ width: number; height: number }> = [
   { width: 1366, height: 768 },
@@ -102,7 +102,8 @@ function extractChromeMajor(ua: string): number {
 export function createDeterministicFingerprint(accountId: string, existingUa?: string): AccountFingerprint {
   const seed = hashAccountSeed(accountId)
 
-  let osName: 'Windows' | 'macOS' = seed % 4 === 0 ? 'macOS' : 'Windows'
+  // Khớp hệ điều hành thật của máy chủ (tránh fake macOS trên máy Windows gây lệch font & TLS)
+  let osName: 'Windows' | 'macOS' = process.platform === 'darwin' ? 'macOS' : 'Windows'
   let chromeMajor: number = osName === 'macOS'
     ? MAC_CHROME_VERSIONS[seed % MAC_CHROME_VERSIONS.length]
     : WINDOWS_CHROME_VERSIONS[seed % WINDOWS_CHROME_VERSIONS.length]

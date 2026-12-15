@@ -168,6 +168,7 @@ export interface JobItem {
 export interface AiConfig {
   provider: 'gemini' | 'openai' | 'custom'
   apiKey: string
+  backupApiKeys?: string[]
   modelName: string
   customBaseUrl?: string
   systemPrompt?: string
@@ -1091,6 +1092,7 @@ export class StoreService {
     const defaults: AiConfig = {
       provider: 'gemini',
       apiKey: '',
+      backupApiKeys: [],
       modelName: 'gemini-3.5-flash-lite',
       customBaseUrl: '',
       systemPrompt: '',

@@ -23,6 +23,7 @@ export interface JobItem {
 export interface AiConfig {
   provider?: 'gemini' | 'openai' | 'custom'
   apiKey?: string
+  backupApiKeys?: string[]
   modelName?: string
   customBaseUrl?: string
   systemPrompt?: string
@@ -130,6 +131,7 @@ export function AiAssistantPage() {
   const [config, setConfig] = useState<AiConfig>({
     provider: 'gemini',
     apiKey: '',
+    backupApiKeys: [],
     modelName: 'gemini-3.5-flash-lite',
     customBaseUrl: '',
     systemPrompt: '',
@@ -302,6 +304,7 @@ export function AiAssistantPage() {
           const nextCfg: AiConfig = {
             provider: savedConfig.provider || 'gemini',
             apiKey: savedConfig.apiKey || '',
+            backupApiKeys: Array.isArray(savedConfig.backupApiKeys) ? savedConfig.backupApiKeys : [],
             modelName: savedConfig.modelName || 'gemini-3.5-flash-lite',
             customBaseUrl: savedConfig.customBaseUrl || '',
             systemPrompt: savedConfig.systemPrompt || '',
@@ -1665,6 +1668,36 @@ export function AiAssistantPage() {
                   {modelsStatus.text}
                 </div>
               )}
+            </div>
+
+            <div className="ai-form-group" style={{ marginTop: '12px', marginBottom: 0 }}>
+              <label>🔑 API Key dự phòng (tự động đổi sang key kế tiếp khi hết quota — mỗi dòng 1 Key)</label>
+              <textarea
+                rows={3}
+                disabled={aiAutoRunning}
+                placeholder={'AIzaSy... (Key dự phòng 1)\nAIzaSy... (Key dự phòng 2)'}
+                value={(config.backupApiKeys || []).join('\n')}
+                onChange={(e) =>
+                  setConfig({
+                    ...config,
+                    backupApiKeys: e.target.value
+                      .split(/\r?\n/)
+                      .map((k) => k.trim())
+                      .filter((k) => k.length > 0),
+                  })
+                }
+                style={{
+                  width: '100%',
+                  padding: '8px 10px',
+                  borderRadius: '6px',
+                  border: '1px solid #cbd5e1',
+                  background: '#ffffff',
+                  color: '#0f172a',
+                  fontSize: '12px',
+                  fontFamily: 'monospace',
+                  boxSizing: 'border-box',
+                }}
+              />
             </div>
           </div>
 

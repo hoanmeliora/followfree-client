@@ -1031,7 +1031,7 @@ export class AiMessengerService {
     maxVerifyAttempts = 10,
   ): Promise<
     | { status: 'ready'; lead: ReturnType<StoreService['getLeads']>[number]; message: string; pronoun: string; verdictId: string; rejectedCount: number }
-    | { status: 'empty' | 'error'; rejectedCount: number }
+    | { status: 'empty' | 'error' | 'quota_exhausted'; rejectedCount: number }
   > {
     let rejectedCount = 0
     for (let attempt = 0; attempt < maxVerifyAttempts; attempt++) {
@@ -1061,6 +1061,10 @@ export class AiMessengerService {
         if (!verdict.success) {
           this.claimedLeadIds.delete(lead.id)
           if (userKey) this.claimedUserKeys.delete(userKey)
+          if (verdict.quotaExhausted) {
+            this.log(`🚫 ${verdict.error || 'Tất cả API Key đã hết quota -> dừng AI Tìm & Nhắn UV!'}`)
+            return { status: 'quota_exhausted', rejectedCount }
+          }
           this.log(`⚠️ Lỗi AI thẩm định: ${verdict.error}`)
           return { status: 'error', rejectedCount }
         }
@@ -1162,6 +1166,10 @@ export class AiMessengerService {
     const firstCandidate = await this.claimAndVerifyNextLead(account, config)
     if (firstCandidate.status !== 'ready') {
       rejected += firstCandidate.rejectedCount
+      if (firstCandidate.status === 'quota_exhausted') {
+        this.stopOutreach()
+        return { sent, rejected, idle: false, error: 1 }
+      }
       if (firstCandidate.status === 'error') error += 1
       return { sent, rejected, idle: firstCandidate.status === 'empty' && rejected === 0, error }
     }
@@ -1226,6 +1234,10 @@ export class AiMessengerService {
             this.log(`🔄 [${account.username}] Tiếp tục nhắn ứng viên thứ ${sent + 1}/${OUTREACH_MESSAGES_PER_ACCOUNT_TURN} trong cùng phiên rồi đổi nick khác...`)
           } else {
             rejected += nextCandidate.rejectedCount
+            if (nextCandidate.status === 'quota_exhausted') {
+              this.stopOutreach()
+              break
+            }
             if (nextCandidate.status === 'error') error += 1
             break
           }

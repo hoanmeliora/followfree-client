@@ -3,6 +3,7 @@ import axios from 'axios'
 export interface AiConfig {
   provider?: 'gemini' | 'openai' | 'custom'
   apiKey?: string
+  backupApiKeys?: string[]
   modelName?: string
   customBaseUrl?: string
   jobList?: string[]
@@ -29,6 +30,29 @@ export class AiService {
 
   /** Cache: "apiKey|requestedModel" -> model that actually worked (auto-fallback result). */
   private readonly resolvedGeminiModels = new Map<string, string>()
+  private readonly quotaExhaustedKeys = new Map<string, number>()
+
+  private static isQuotaError(status?: number, message = ''): boolean {
+    if (status === 429) return true
+    const m = message.toLowerCase()
+    return (
+      m.includes('quota') ||
+      m.includes('resource_exhausted') ||
+      m.includes('insufficient_quota') ||
+      m.includes('rate limit') ||
+      m.includes('billing')
+    )
+  }
+
+  private getAvailableApiKeys(config: AiConfig): { keys: string[]; allConfigured: string[] } {
+    const raw = [config.apiKey || '', ...(config.backupApiKeys || [])]
+      .map((k) => k.trim())
+      .filter((k) => k.length > 0)
+    const allConfigured = Array.from(new Set(raw))
+    const now = Date.now()
+    const keys = allConfigured.filter((k) => (this.quotaExhaustedKeys.get(k) ?? 0) <= now)
+    return { keys, allConfigured }
+  }
 
   private static readonly NON_CHAT_MODEL_PATTERN =
     /(live|tts|embedding|transcribe|translate|computer-use|image|imagen|veo|lyria|robotics|aqa|native-audio|audio|vision-only|learnlm|gemma-.*-it-qat)/i
@@ -98,7 +122,8 @@ export class AiService {
       } catch (err: any) {
         lastStatus = err.response?.status
         lastError = err.response?.data?.error?.message || err.message || lastError
-        const retryable = lastStatus === 429 || lastStatus === 500 || lastStatus === 503 || !err.response
+        // Do NOT retry 429 quota errors on the same key — fail fast so we switch key or stop immediately
+        const retryable = lastStatus === 500 || lastStatus === 503 || !err.response
         if (!retryable || attempt === 2) break
         await sleepMs(1500 * (attempt + 1))
       }
@@ -112,12 +137,16 @@ export class AiService {
     systemInstruction: string,
     userPrompt: string,
     maxTokens: number
-  ): Promise<{ success: boolean; text?: string; usedModel?: string; error?: string }> {
+  ): Promise<{ success: boolean; text?: string; usedModel?: string; quotaExhausted?: boolean; error?: string }> {
     const cacheKey = `${apiKey}|${requestedModel}`
     const primary = this.resolvedGeminiModels.get(cacheKey) || requestedModel
 
     const first = await this.callGeminiOnce(apiKey, primary, systemInstruction, userPrompt, maxTokens)
     if (first.ok && first.text) return { success: true, text: first.text, usedModel: primary }
+
+    if (AiService.isQuotaError(first.status, first.error)) {
+      return { success: false, quotaExhausted: true, error: `Model ${primary}: ${first.error}` }
+    }
 
     if (!AiService.isModelUnavailableError(first.status, first.error || '')) {
       return { success: false, error: `Model ${primary}: ${first.error}` }
@@ -138,6 +167,9 @@ export class AiService {
         this.resolvedGeminiModels.set(cacheKey, candidate)
         console.warn(`[AI] Model "${primary}" không khả dụng, tự chuyển sang "${candidate}"`)
         return { success: true, text: attempt.text, usedModel: candidate }
+      }
+      if (AiService.isQuotaError(attempt.status, attempt.error)) {
+        return { success: false, quotaExhausted: true, error: `Model ${candidate}: ${attempt.error}` }
       }
     }
     return { success: false, error: `Model ${primary} không khả dụng và các model thay thế đều lỗi. Hãy bấm "Lấy danh sách Model" để chọn model khác.` }
@@ -229,25 +261,49 @@ export class AiService {
     systemInstruction: string,
     userPrompt: string,
     maxTokens = 250
-  ): Promise<{ success: boolean; text?: string; usedModel?: string; error?: string }> {
+  ): Promise<{ success: boolean; text?: string; usedModel?: string; quotaExhausted?: boolean; error?: string }> {
     const provider = config.provider || 'gemini'
-    const apiKey = (config.apiKey || '').trim()
     const model = (config.modelName || '').trim()
+    const { keys, allConfigured } = this.getAvailableApiKeys(config)
 
     if (provider === 'gemini') {
-      if (!apiKey) {
+      if (allConfigured.length === 0) {
         return { success: false, error: 'Chưa nhập Gemini API Key trong tab "Tài khoản & Tự động"!' }
       }
-      const geminiModel = model || 'gemini-3.5-flash-lite'
-      const result = await this.callGeminiWithFallback(apiKey, geminiModel, systemInstruction, userPrompt, maxTokens)
-      if (result.success && result.text) {
+      if (keys.length === 0) {
         return {
-          success: true,
-          text: result.text.replace(/^["'\s]+|["'\s]+$/g, '').trim(),
-          usedModel: result.usedModel,
+          success: false,
+          quotaExhausted: true,
+          error: 'Tất cả Gemini API Key đều đã hết quota! Đã dừng thử lại — hãy thêm API Key mới hoặc đợi qua ngày.',
         }
       }
-      return { success: false, error: result.error }
+      const geminiModel = model || 'gemini-3.5-flash-lite'
+      let lastError = 'Lỗi kết nối Gemini API'
+      let allQuota = true
+      for (const candidateKey of keys) {
+        const result = await this.callGeminiWithFallback(candidateKey, geminiModel, systemInstruction, userPrompt, maxTokens)
+        if (result.success && result.text) {
+          return {
+            success: true,
+            text: result.text.replace(/^["'\s]+|["'\s]+$/g, '').trim(),
+            usedModel: result.usedModel,
+          }
+        }
+        lastError = result.error || lastError
+        if (result.quotaExhausted) {
+          this.quotaExhaustedKeys.set(candidateKey, Date.now() + 60 * 60 * 1000)
+          console.warn(`[AI] ⚠️ API Key ...${candidateKey.slice(-6)} hết quota -> chuyển sang API Key dự phòng (nếu có).`)
+          continue
+        }
+        allQuota = false
+      }
+      return {
+        success: false,
+        quotaExhausted: allQuota,
+        error: allQuota
+          ? 'Tất cả Gemini API Key đều đã hết quota! Đã dừng thử lại — hãy thêm API Key mới.'
+          : lastError,
+      }
     }
 
     // OpenAI or Custom Self-Hosted (Ollama / vLLM / LM Studio / OpenAI-compatible server)
@@ -259,37 +315,58 @@ export class AiService {
     if (!baseUrl) {
       return { success: false, error: 'Chưa nhập URL Server AI tự host (vd: http://127.0.0.1:11434/v1)!' }
     }
-    if (provider === 'openai' && !apiKey) {
+    if (provider === 'openai' && allConfigured.length === 0) {
       return { success: false, error: 'Chưa nhập OpenAI API Key!' }
+    }
+    if (provider === 'openai' && keys.length === 0) {
+      return {
+        success: false,
+        quotaExhausted: true,
+        error: 'Tất cả OpenAI API Key đều đã hết quota! Đã dừng thử lại — hãy thêm API Key mới.',
+      }
     }
 
     const chatModel = model || (provider === 'openai' ? 'gpt-4o-mini' : 'qwen2.5:7b')
-    try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-      if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+    const keyLoop = keys.length > 0 ? keys : ['']
+    let lastErrMsg = 'Lỗi kết nối Server AI'
+    let allQuota = provider === 'openai'
 
-      const res = await axios.post(
-        `${baseUrl}/chat/completions`,
-        {
-          model: chatModel,
-          messages: [
-            { role: 'system', content: systemInstruction },
-            { role: 'user', content: userPrompt },
-          ],
-          temperature: 0.7,
-          max_tokens: maxTokens,
-        },
-        { headers, timeout: 45000 }
-      )
-      const answer = res.data?.choices?.[0]?.message?.content
-      if (answer && typeof answer === 'string') {
-        return { success: true, text: answer.replace(/^["'\s]+|["'\s]+$/g, '').trim() }
+    for (const candidateKey of keyLoop) {
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+        if (candidateKey) headers.Authorization = `Bearer ${candidateKey}`
+
+        const res = await axios.post(
+          `${baseUrl}/chat/completions`,
+          {
+            model: chatModel,
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: userPrompt },
+            ],
+            temperature: 0.7,
+            max_tokens: maxTokens,
+          },
+          { headers, timeout: 45000 }
+        )
+        const answer = res.data?.choices?.[0]?.message?.content
+        if (answer && typeof answer === 'string') {
+          return { success: true, text: answer.replace(/^["'\s]+|["'\s]+$/g, '').trim() }
+        }
+        allQuota = false
+        lastErrMsg = 'Server AI không trả về nội dung.'
+      } catch (err: any) {
+        const status = err.response?.status
+        const msg = err.response?.data?.error?.message || err.response?.data?.detail || err.message || 'Lỗi kết nối Server AI'
+        lastErrMsg = `Lỗi AI (${provider}): ${msg}`
+        if (candidateKey && AiService.isQuotaError(status, msg)) {
+          this.quotaExhaustedKeys.set(candidateKey, Date.now() + 60 * 60 * 1000)
+          continue
+        }
+        allQuota = false
       }
-      return { success: false, error: 'Server AI không trả về nội dung.' }
-    } catch (err: any) {
-      const msg = err.response?.data?.error?.message || err.response?.data?.detail || err.message || 'Lỗi kết nối Server AI'
-      return { success: false, error: `Lỗi AI (${provider}): ${msg}` }
     }
+    return { success: false, quotaExhausted: allQuota, error: lastErrMsg }
   }
 
   async generateLeadComment(
@@ -397,7 +474,7 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
     postContent: string,
     authorName: string,
     config: AiConfig
-  ): Promise<{ success: boolean; isJobSeeker: boolean; message?: string; reason?: string; pronoun?: 'anh' | 'chị' | 'anh/chị'; error?: string }> {
+  ): Promise<{ success: boolean; isJobSeeker: boolean; message?: string; reason?: string; pronoun?: 'anh' | 'chị' | 'anh/chị'; quotaExhausted?: boolean; error?: string }> {
     const cleanName = this.cleanAuthorName(authorName)
     const jobDatabaseText = this.buildJobDatabaseText(config)
     const introOnly = Boolean(config.outreachIntroOnly) || !jobDatabaseText
@@ -417,7 +494,7 @@ CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown 
 
       const res = await this.callLlm(config, systemInstruction, userPrompt, 200)
       if (!res.success || !res.text) {
-        return { success: false, isJobSeeker: false, error: res.error }
+        return { success: false, isJobSeeker: false, quotaExhausted: res.quotaExhausted, error: res.error }
       }
 
       try {
@@ -464,7 +541,7 @@ ${jobDatabaseText}
 
     const res = await this.callLlm(config, systemInstruction, userPrompt, 300)
     if (!res.success || !res.text) {
-      return { success: false, isJobSeeker: false, error: res.error }
+      return { success: false, isJobSeeker: false, quotaExhausted: res.quotaExhausted, error: res.error }
     }
 
     try {
