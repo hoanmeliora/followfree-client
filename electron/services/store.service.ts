@@ -2,6 +2,8 @@ import Store from 'electron-store'
 import fs from 'fs'
 import path from 'path'
 import { AccountFingerprint } from './browser-profile.service'
+import initialJobsSeed from '../data/initial-jobs.json'
+import initialFaqsSeed from '../data/initial-faqs.json'
 
 interface Session {
   token: string
@@ -205,6 +207,8 @@ export interface AiConfig {
   telegramEnabled?: boolean
   telegramBotToken?: string
   telegramDefaultGroupId?: string
+  telegramSuggestDrafts?: boolean
+  telegramAutoCheck?: boolean
   driveBackupDir?: string
   lastBackupAt?: number
 }
@@ -245,6 +249,14 @@ export interface AiFaqItem {
   answer: string
   createdAt: number
   source: 'manual' | 'learned'
+}
+
+export interface AiLearnedInsight {
+  id: string
+  kind: 'win' | 'avoid' | 'style'
+  rule: string
+  sourceCandidate?: string
+  createdAt: number
 }
 
 export interface AiPendingQuestion {
@@ -327,9 +339,11 @@ export interface AiVerdictRecord {
 export interface AiBackupPayload {
   version: 1
   exportedAt: number
-  aiConfig: AiConfig
-  aiFaqItems: AiFaqItem[]
-  aiPausedThreads: Record<string, AiPausedThread>
+  mergeJobs?: boolean
+  aiConfig: Partial<AiConfig>
+  aiFaqItems?: AiFaqItem[]
+  aiLearnedInsights?: AiLearnedInsight[]
+  aiPausedThreads?: Record<string, AiPausedThread>
   aiCareCandidates?: CandidateCareItem[]
   contactedFacebookUsers?: string[]
 }
@@ -559,6 +573,69 @@ export class StoreService {
       encryptionKey: 'followfree-local-encryption-key', // Mã hóa file lưu trữ
       schema: schema as any,
     })
+    this.ensureInitialJobsSeeded()
+    this.ensureInitialFaqsSeeded()
+  }
+
+  /**
+   * One-time seed of initial editable jobs from external JSON when the store
+   * has never been seeded and currently has 0 jobs. Once seeded, user edits
+   * and deletions (including deleting all jobs) are strictly preserved.
+   */
+  private ensureInitialJobsSeeded(): void {
+    try {
+      if ((this.store as any).get('initialJobsSeeded') === true) return
+      const current = this.getAiConfig()
+      const hasExistingJobs =
+        (Array.isArray(current.jobs) && current.jobs.length > 0) ||
+        (Array.isArray(current.jobList) && current.jobList.some((j) => j.trim().length > 0)) ||
+        Boolean(current.jobsText?.trim())
+      if (!hasExistingJobs && Array.isArray(initialJobsSeed) && initialJobsSeed.length > 0) {
+        const seededJobs: JobItem[] = (initialJobsSeed as JobItem[]).map((j) => ({
+          ...j,
+          status: j.status === 'paused' ? 'paused' : 'active',
+        }))
+        const seededJobList = seededJobs
+          .filter((j) => j.status !== 'paused')
+          .map((j) => StoreService.formatJobItemToText(j))
+          .filter((t) => t.trim().length > 0)
+        ;(this.store as any).set('aiConfig', {
+          ...current,
+          jobs: seededJobs,
+          jobList: seededJobList,
+        })
+      }
+      ;(this.store as any).set('initialJobsSeeded', true)
+    } catch (err) {
+      console.warn('[Store] Failed to seed initial jobs:', err)
+    }
+  }
+
+  /**
+   * One-time seed of baseline expert KCN recruitment FAQs when the FAQ store is empty.
+   * Owners can freely edit or delete any seeded FAQ item from the UI afterward.
+   */
+  private ensureInitialFaqsSeeded(): void {
+    try {
+      if ((this.store as any).get('initialFaqsSeeded') === true) return
+      const existing = this.getAiFaqItems()
+      if (existing.length === 0 && Array.isArray(initialFaqsSeed) && initialFaqsSeed.length > 0) {
+        const now = Date.now()
+        const seeded: AiFaqItem[] = (initialFaqsSeed as Array<Omit<AiFaqItem, 'createdAt'>>).map((item, idx) => ({
+          id: item.id || `faq_seed_${idx}_${now}`,
+          question: String(item.question || '').trim(),
+          answer: String(item.answer || '').trim(),
+          source: (item.source === 'learned' ? 'learned' : 'manual') as 'manual' | 'learned',
+          createdAt: now - idx * 1000,
+        })).filter((item) => item.question.length > 0 && item.answer.length > 0)
+        if (seeded.length > 0) {
+          ;(this.store as any).set('aiFaqItems', seeded)
+        }
+      }
+      ;(this.store as any).set('initialFaqsSeeded', true)
+    } catch (err) {
+      console.warn('[Store] Failed to seed initial FAQs:', err)
+    }
   }
 
   getSession(): Session | null {
@@ -1266,6 +1343,8 @@ export class StoreService {
       telegramEnabled: false,
       telegramBotToken: '',
       telegramDefaultGroupId: '',
+      telegramSuggestDrafts: true,
+      telegramAutoCheck: false,
       activeHoursEnabled: true,
       activeStartHour: 8,
       activeEndHour: 21,
@@ -1316,6 +1395,46 @@ export class StoreService {
     const list = this.getAiFaqItems().filter((i) => i.id !== id)
     ;(this.store as any).set('aiFaqItems', list)
     this.scheduleDriveBackup()
+  }
+
+  // --- AI Self-Evolving Strategy Insights (learned automatically from wins, losses & owner edits) ---
+  getAiLearnedInsights(): AiLearnedInsight[] {
+    return ((this.store as any).get('aiLearnedInsights') as AiLearnedInsight[]) ?? []
+  }
+
+  addAiLearnedInsight(input: {
+    kind: 'win' | 'avoid' | 'style'
+    rule: string
+    sourceCandidate?: string
+  }): AiLearnedInsight | null {
+    const cleanRule = (input.rule || '').replace(/\s+/g, ' ').trim().slice(0, 220)
+    if (cleanRule.length < 12) return null
+    const list = this.getAiLearnedInsights()
+    const normNew = cleanRule.toLowerCase()
+    if (list.some((item) => item.rule.toLowerCase() === normNew)) {
+      return null
+    }
+    const created: AiLearnedInsight = {
+      id: `ins_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: input.kind,
+      rule: cleanRule,
+      sourceCandidate: input.sourceCandidate?.trim() || undefined,
+      createdAt: Date.now(),
+    }
+    list.unshift(created)
+    ;(this.store as any).set('aiLearnedInsights', list.slice(0, 25))
+    this.scheduleDriveBackup()
+    return created
+  }
+
+  removeAiLearnedInsightByIndex(oneBasedIndex: number): AiLearnedInsight | null {
+    const list = this.getAiLearnedInsights()
+    const idx = oneBasedIndex - 1
+    if (idx < 0 || idx >= list.length) return null
+    const [removed] = list.splice(idx, 1)
+    ;(this.store as any).set('aiLearnedInsights', list)
+    this.scheduleDriveBackup()
+    return removed || null
   }
 
   // --- AI Verdict History (let the owner audit every AI decision on screen) ---
@@ -1452,10 +1571,30 @@ export class StoreService {
       exportedAt: Date.now(),
       aiConfig: this.getAiConfig(),
       aiFaqItems: this.getAiFaqItems(),
+      aiLearnedInsights: this.getAiLearnedInsights(),
       aiPausedThreads: this.getAiPausedThreads(),
       aiCareCandidates: this.getAiCareCandidates(),
       contactedFacebookUsers: this.getContactedFacebookLinks(),
     }
+  }
+
+  private static formatJobItemToText(job: JobItem): string {
+    const lines: string[] = []
+    if (job.title?.trim()) lines.push(`- Vị trí / Nhà máy: ${job.title.trim()}`)
+    if (job.location?.trim()) lines.push(`- Khu vực / Địa chỉ: ${job.location.trim()}`)
+    if (job.salary?.trim()) lines.push(`- Mức lương & Phụ cấp: ${job.salary.trim()}`)
+    if (job.bonus?.trim()) lines.push(`- Tiền thưởng & Điều kiện nhận: ${job.bonus.trim()}`)
+    if (job.paydayPolicy?.trim()) lines.push(`- Ngày trả lương & Ứng lương: ${job.paydayPolicy.trim()}`)
+    if (job.workingHours?.trim()) lines.push(`- Ca làm & Tăng ca: ${job.workingHours.trim()}`)
+    if (job.meals?.trim()) lines.push(`- Ăn ca: ${job.meals.trim()}`)
+    if (job.housing?.trim()) lines.push(`- Nhà trọ / Ký túc xá: ${job.housing.trim()}`)
+    if (job.shuttle?.trim()) lines.push(`- Xe đưa đón: ${job.shuttle.trim()}`)
+    if (job.ageGender?.trim()) lines.push(`- Độ tuổi & Giới tính: ${job.ageGender.trim()}`)
+    if (job.requirements?.trim()) lines.push(`- Hồ sơ, Bằng cấp, Xăm & Sức khoẻ: ${job.requirements.trim()}`)
+    if (job.interviewSchedule?.trim()) lines.push(`- Lịch phỏng vấn & Nhận việc: ${job.interviewSchedule.trim()}`)
+    if (job.description?.trim()) lines.push(`- Mô tả thêm & Lưu ý: ${job.description.trim()}`)
+    if (job.contactInfo?.trim()) lines.push(`- Hotline / Zalo liên hệ: ${job.contactInfo.trim()}`)
+    return lines.join('\n')
   }
 
   importAiBackupPayload(payload: Partial<AiBackupPayload>): { success: boolean; error?: string } {
@@ -1464,14 +1603,40 @@ export class StoreService {
     }
     if (payload.aiConfig && typeof payload.aiConfig === 'object') {
       const current = this.getAiConfig()
+      const incoming = payload.aiConfig
+      let nextJobs = incoming.jobs
+      let nextJobList = incoming.jobList
+
+      if (payload.mergeJobs && Array.isArray(incoming.jobs)) {
+        const existingJobs = Array.isArray(current.jobs) ? current.jobs : []
+        const incomingKeySet = new Set(
+          incoming.jobs.map((j) => (j.id || j.title || '').trim().toLowerCase()).filter(Boolean)
+        )
+        const preservedOld = existingJobs.filter((oldJob) => {
+          const idKey = (oldJob.id || '').trim().toLowerCase()
+          const titleKey = (oldJob.title || '').trim().toLowerCase()
+          return !incomingKeySet.has(idKey) && !incomingKeySet.has(titleKey)
+        })
+        nextJobs = [...incoming.jobs, ...preservedOld]
+        nextJobList = nextJobs
+          .filter((j) => j.status !== 'paused')
+          .map((j) => StoreService.formatJobItemToText(j))
+          .filter((t) => t.trim().length > 0)
+      }
+
       ;(this.store as any).set('aiConfig', {
         ...current,
-        ...payload.aiConfig,
-        driveBackupDir: current.driveBackupDir || payload.aiConfig.driveBackupDir,
+        ...incoming,
+        ...(nextJobs !== undefined ? { jobs: nextJobs } : {}),
+        ...(nextJobList !== undefined ? { jobList: nextJobList } : {}),
+        driveBackupDir: current.driveBackupDir || incoming.driveBackupDir,
       })
     }
     if (Array.isArray(payload.aiFaqItems)) {
       ;(this.store as any).set('aiFaqItems', payload.aiFaqItems)
+    }
+    if (Array.isArray(payload.aiLearnedInsights)) {
+      ;(this.store as any).set('aiLearnedInsights', payload.aiLearnedInsights.slice(0, 25))
     }
     if (payload.aiPausedThreads && typeof payload.aiPausedThreads === 'object') {
       ;(this.store as any).set('aiPausedThreads', payload.aiPausedThreads)

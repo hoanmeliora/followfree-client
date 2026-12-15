@@ -73,6 +73,41 @@ const _origLog = console.log.bind(console)
 const _origWarn = console.warn.bind(console)
 const _origError = console.error.bind(console)
 
+let logDirReady = false
+let resolvedLogDir = ''
+let storeServiceRef: StoreService | null = null
+
+function getLogFilePath(): string | null {
+  try {
+    if (!logDirReady) {
+      resolvedLogDir = path.join(app.getPath('userData'), 'logs')
+      fs.mkdirSync(resolvedLogDir, { recursive: true })
+      logDirReady = true
+      // Keep only the last 7 daily log files so disk usage stays bounded on 24/7 machines
+      const files = fs
+        .readdirSync(resolvedLogDir)
+        .filter((f) => /^app-\d{4}-\d{2}-\d{2}\.log$/.test(f))
+        .sort()
+      if (files.length > 7) {
+        for (const stale of files.slice(0, files.length - 7)) {
+          fs.unlink(path.join(resolvedLogDir, stale), () => {})
+        }
+      }
+    }
+    const dayKey = new Date().toISOString().slice(0, 10)
+    return path.join(resolvedLogDir, `app-${dayKey}.log`)
+  } catch {
+    return null
+  }
+}
+
+function appendDiskLog(level: 'info' | 'warning' | 'error', message: string): void {
+  const filePath = getLogFilePath()
+  if (!filePath) return
+  const line = `[${new Date().toISOString()}] [${level.toUpperCase()}] ${message.replace(/\r?\n/g, ' | ')}\n`
+  fs.appendFile(filePath, line, () => {})
+}
+
 const logBuffer: { time: string, message: string, level: string }[] = []
 function sendLogToUI(level: 'info' | 'warning' | 'error', ...args: any[]) {
   try {
@@ -82,11 +117,29 @@ function sendLogToUI(level: 'info' | 'warning' | 'error', ...args: any[]) {
     const time = new Date().toLocaleTimeString('vi-VN')
     logBuffer.push({ time, message, level })
     if (logBuffer.length > 500) logBuffer.shift()
+    appendDiskLog(level, message)
 
     if (!mainWindow || mainWindow.isDestroyed()) return
     mainWindow.webContents.send('worker:log', { message, level, time })
   } catch (_) {}
 }
+
+process.on('uncaughtException', (err) => {
+  const msg = err?.stack || err?.message || String(err)
+  _origError('[Process] uncaughtException:', msg)
+  appendDiskLog('error', `[uncaughtException] ${msg}`)
+  storeServiceRef?.emitSystemAlert({
+    key: 'process-uncaught',
+    cooldownMs: 15 * 60_000,
+    text: `⚠️ FollowFree vừa bắt được lỗi hệ thống ngoài dự kiến (app vẫn tiếp tục chạy): ${(err?.message || String(err)).slice(0, 180)}`,
+  })
+})
+
+process.on('unhandledRejection', (reason: any) => {
+  const msg = reason?.stack || reason?.message || String(reason)
+  _origError('[Process] unhandledRejection:', msg)
+  appendDiskLog('error', `[unhandledRejection] ${msg}`)
+})
 
 ipcMain.handle('app:getRecentLogs', () => {
   return logBuffer
@@ -988,7 +1041,8 @@ function setupIpcHandlers(
     (channel, data) => mainWindow?.webContents.send(channel, data),
   )
   aiMessengerServiceRef = aiMessengerService
-  const telegramBridgeService = new TelegramBridgeService(storeService, aiMessengerService)
+  storeServiceRef = storeService
+  const telegramBridgeService = new TelegramBridgeService(storeService, aiMessengerService, aiService)
   telegramBridgeServiceRef = telegramBridgeService
   aiMessengerService.setTelegramBridge(telegramBridgeService)
   aiService.setQuotaAlertHandler((provider) => {

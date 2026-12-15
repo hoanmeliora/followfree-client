@@ -1,0 +1,56 @@
+[
+  {
+    "id": "job_dongvan_qisda_chinh_thuc",
+    "title": "[ƯU TIÊN] Công ty QISDA HÀ NAM – Chính thức (Thưởng tới 16,55 triệu)",
+    "location": "KCN Đồng Văn – Hà Nam",
+    "salary": "Lương cơ bản: 5.600.000đ | Tổng phụ cấp: 1.600.000đ | Đóng BHXH, BHYT, BHTN đầy đủ | Sau 3 tháng vào làm, cứ tại chức 1 tháng thưởng thêm 300.000đ vào lương cho đến khi nghỉ việc",
+    "bonus": "Tổng thưởng lên tới 16.550.000đ (Nhà máy thưởng 5.500.000đ + Nhà thầu thưởng 11.050.000đ):\n- Làm đủ 26 ngày công: Nhà máy thưởng 2.000.000đ\n- Làm đủ 52 ngày công: Nhà máy thưởng 2.000.000đ\n- Thưởng nóng theo ngày (Nhà thầu): áp dụng từ ngày nhận việc đến 27 Tết âm lịch, trả thưởng ngày 5-15-25 hàng tháng (điều kiện > 7 công)\n- Hỗ trợ tiền xe về quê ăn Tết (trả ngày 31/1): đạt 20 công trở lên 200.000đ; đạt 30 công trở lên 500.000đ\n- Đạt 30 / 60 / 90 công cộng dồn (mỗi mốc 1.000.000đ): Nhà máy 1.500.000đ + Nhà thầu 1.500.000đ\n- Hỗ trợ xe quay lại làm việc sau Tết (còn tại chức): 500.000đ\n- Làm đủ 78 ngày công: Nhà thầu thưởng 1.000.000đ\n- Đạt 104 công hành chính liên tiếp: Nhà thầu thưởng 2.000.000đ\n- Thưởng giới thiệu người mới: 3.000.000đ (chuyên cần tháng 1/2/3 mỗi tháng 1.000.000đ)\nĐiều kiện: NLĐ còn tại chức tại thời điểm xét thưởng, trong tháng không nghỉ vô phép, thưởng tính từ ngày hợp đồng có hiệu lực.",
+    "workingHours": "Từ Thứ 2 đến Thứ 7, nghỉ Chủ nhật",
+    "housing": "Hỗ trợ KTX MIỄN PHÍ (có tủ đồ, điều hòa, nóng lạnh, vệ sinh khép kín…)",
+    "shuttle": "Hỗ trợ xe đưa đón đi làm MIỄN PHÍ",
+    "ageGender": "Nam / Nữ từ 18 đến 48 tuổi",
+    "description": "Công việc: Sản xuất linh kiện sản phẩm máy tính, máy tính bảng. Đây là công ty CHỦ LỰC ưu tiên tuyển nhất nhờ tổng thưởng rất cao và miễn phí KTX + xe đưa đón.",
+    "status": "active"
+  },
+  {
+    "id": "job_dongvan_wnc_wistron_chinh_thuc",
+    "title": "[ƯU TIÊN] Công ty WNC / WISTRON – Chính thức DL (Thưởng 9 triệu + Chuyên cần tới 3,5 triệu)",
+    "location": "KCN Đồng Văn 3 – Hà Nam",
+    "salary": "Lương cơ bản: 5.600.000đ | Phụ cấp: 1.300.000đ / 26 công",
+    "bonus": "1. Thưởng lao động mới chính thức DL (thời gian áp dụng 12/12 – 19/12): Tổng 9.000.000đ/ứng viên (Làm đủ 1 tháng: 4.000.000đ | Làm đủ 3 tháng: 2.000.000đ | Làm đủ 6 tháng: 3.000.000đ). Tiền thưởng chi trả cùng lương tháng, áp dụng cho NLĐ còn làm việc tới ngày trả lương.\n2. Thưởng chuyên cần mùa cao điểm (phát thưởng 03/02/2027): Tổng lên tới 3.500.000đ/người (T12/2026: 500.000đ nếu chuyên cần >= 95% và nhận việc từ 26/11 trở về trước | T01/2027: 500.000đ nếu chuyên cần >= 90% và nhận việc từ 26/12 trở về trước | Thưởng khuyến khích đặc biệt: 2.500.000đ khi đạt chuyên cần cả 2 tháng; còn làm việc đến hết 30/01/2027).\nLưu ý: Thưởng lao động mới không áp dụng cho NLĐ đã nghỉ việc sau tháng 08/2026 hoặc thông qua trường học giới thiệu.",
+    "workingHours": "1 tháng ngày, 1 tháng đêm (xoay ca)",
+    "housing": "Hỗ trợ chỗ ở cho ứng viên ở xa",
+    "shuttle": "Hỗ trợ xe đưa đón đi làm",
+    "ageGender": "Nam / Nữ (lao động chính thức DL mới)",
+    "interviewSchedule": "Phỏng vấn 8h00 sáng & 13h30 chiều",
+    "description": "Công việc: Sản xuất máy tính, bàn phím, linh kiện điện tử & phụ kiện máy tính. Công ty CHỦ LỰC ưu tiên tuyển thứ 2 nhờ chính sách thưởng rất cao.",
+    "status": "active"
+  },
+  {
+    "id": "job_dongvan_chinh_thuc_khac",
+    "title": "Nhóm công ty CHÍNH THỨC khác tại KCN Đồng Văn 1–4 (8 công ty)",
+    "location": "KCN Đồng Văn 1, 1 mở rộng, 2, 3, 4 – Hà Nam",
+    "salary": "LCB 5.000.000đ – 6.010.000đ + Phụ cấp 1.000.000đ – 3.000.000đ (có công ty thưởng sản lượng 4–12 triệu/tháng)",
+    "bonus": "SRE (Đồng Văn 2): Thưởng sản lượng 4.000.000đ – 12.000.000đ/tháng",
+    "workingHours": "Đa dạng: Hành chính tăng ca hoặc xoay ca 1 tháng ngày 1 tháng đêm tùy công ty",
+    "housing": "Hỗ trợ chỗ ở cho ứng viên ở xa",
+    "shuttle": "Hỗ trợ xe đưa đón đi làm",
+    "ageGender": "Nam / Nữ đa dạng (Cơ khí VV nhận Nam 30–50 tuổi; Harim nhận Nữ; SRE & Dynacast nhận Nam)",
+    "interviewSchedule": "Phỏng vấn sáng (8h00 / 8h30 / 9h00) & chiều (13h30 / 14h00 / 15h00) tùy công ty",
+    "description": "Danh sách các công ty CHÍNH THỨC khác tại KCN Đồng Văn (có thể sửa/xóa từng dòng khi đổi lịch):\n1. SRE (Đồng Văn 2 | Nam): LCB 5.115.016đ/23-24 công 8 tiếng + Thưởng sản lượng 4-12tr/tháng | Đúc | Hành chính | PV 8h30\n2. AVC Chính thức (Đồng Văn 3 | Nam/Nữ): LCB 5,6tr + PC 1,3tr/26c | Sản xuất vỏ máy tính | 1 tháng ngày 1 tháng đêm | PV 14h00\n3. KAZIN-HITECH (Đồng Văn 1 mở rộng | Nam/Nữ): LCB 5,6tr + PC 1tr/26c | Linh kiện máy lọc nước | Hành chính tăng ca (đứng) | PV 8h30\n4. YFY Chính thức (Đồng Văn 1 | Nam/Nữ): LCB 6,01tr + PC 1,2tr/26c | Cơ khí | Hành chính tăng ca | PV 8h00\n5. CƠ KHÍ VV - tầng 1 Freeport (Đồng Văn 1 | Nam 30-50 tuổi): LCB 5,25tr + PC 3tr/26c | Cơ khí | Hành chính tăng ca | PV 8h00\n6. DYNACAST Chính thức (Đồng Văn 2 | Nam): LCB 5,9tr + PC 2,5tr/24c | Cơ khí phụ kiện xe máy ô tô (không điều hòa) | Hành chính + tăng ca | PV 8h30\n7. AUTONICS Chính thức (Đồng Văn 4 | Nam/Nữ): LCB + PC 7,1tr/24 công | Dây điện | Hành chính tăng ca | PV 9h00 & 15h00\n8. HARIM Chính thức (Đồng Văn 1 | Nữ): SX LCB 5tr + PC 1,4tr; Soi kính LCB 5tr + PC 1,7tr; QLSX LCB 5tr + PC 1,95tr | Linh kiện điện tử | Hành chính tăng ca | PV 8h00 & 13h30",
+    "status": "active"
+  },
+  {
+    "id": "job_dongvan_thoi_vu_khac",
+    "title": "Nhóm công ty THỜI VỤ tại KCN Đồng Văn 1–4 (15 công ty – có làm ngồi / hành chính / lương giờ)",
+    "location": "KCN Đồng Văn 1, 1 mở rộng, 2, 3, 4 – Hà Nam",
+    "salary": "LCB 5.100.000đ – 6.300.000đ + PC 1.000.000đ – 2.140.000đ (hoặc lương công nhật 35.000đ/giờ tại Autonics)",
+    "workingHours": "Đa dạng: Làm ngồi hành chính tăng ca, Ca 1–Ca 2 (6h–14h / 14h–22h), ca gãy, hoặc xoay ca 2 tuần / 1 tháng ngày đêm",
+    "housing": "Hỗ trợ chỗ ở cho ứng viên ở xa",
+    "shuttle": "Hỗ trợ xe đưa đón đi làm",
+    "ageGender": "Nam / Nữ từ 18 tuổi trở lên (nhiều vị trí riêng cho Nữ làm ngồi hành chính hoặc Nam cơ khí)",
+    "interviewSchedule": "Phỏng vấn hằng ngày 8h00 / 8h30 / 13h30 / 14h00 tùy công ty",
+    "description": "Danh sách các công ty THỜI VỤ tại KCN Đồng Văn (có thể sửa/xóa từng dòng khi đổi lịch):\n1. QUNXIN Bao bì (ĐV1 mở rộng | Nam/Nữ): LCB 5,6tr + PC 1tr/26c | Bao bì bìa | Hành chính tăng ca | PV 8h00\n2. AVC Thời vụ (ĐV3 | Nam/Nữ, photo + đi giày): LCB 5,6tr + PC 1tr/26c | Linh kiện máy tính | 2 tuần ngày 2 tuần đêm | PV 8h30\n3. WISTRON Thời vụ (ĐV3 | Nam/Nữ): LCB 5,6tr + PC 1tr/26c | Linh kiện điện tử | 1 tháng ngày 1 tháng đêm | PV 8h00 & 13h30\n4. SMC (ĐV3 | Nam/Nữ): LCB 5,5tr + PC 1tr/26c | Test hàng | Hành chính tăng ca 8h-20h | PV 8h00\n5. VP TECH (ĐV3 | Nam từ 18t): LCB 6tr + PC 1tr/26c | Cơ khí phụ kiện thang máy (không điều hòa) | Hành chính + tăng ca | PV 8h30\n6. DYNACAST Thời vụ (ĐV2 | Nam): LCB 5,9tr + PC 1tr/24c | Cơ khí phụ kiện xe máy ô tô (không điều hòa) | Ca 1 - Ca 2 | PV 14h00\n7. FREEPORT (ĐV1 | Nam/Nữ): LCB 5,2tr + PC 1tr/26c | Linh kiện điện tử | Làm ngồi, hành chính tăng ca | PV 8h00\n8. HARIM Thời vụ (ĐV1 | Nữ, thêm ca gãy): Lắp chân pin bé LCB 5,5tr + PC 1,3tr; SX LCB 5,5tr + PC 1tr | Linh kiện điện tử | Làm ngồi, hành chính tăng ca | PV 8h00 & 13h30\n9. YFY Bao bì (ĐV2 | Nam/Nữ): LCB 5,6tr + PC 1tr/26c | Bìa carton | Hành chính + tăng ca | PV 8h00\n10. SMAC (ĐV1 | Nam/Nữ đủ 18t): LCB 5,8tr + PC 1tr/26c | Đèn LED ô tô | 2 tuần ngày 2 tuần đêm | PV 8h00\n11. TONG HE (ĐV2 | Nam/Nữ): LCB 5,3tr + PC 1tr/26c | Linh kiện điện tử | Hành chính tăng ca / 2 tuần ngày 2 tuần đêm | PV 8h00\n12. WATANABE (ĐV3 | Nữ): LCB 5,1tr/24c + PC 2,14tr (600k chuyên cần + 700k xăng xe + 840k tiền ăn 35k/bữa) | Kiểm tra lỗi gioăng cao su ô tô | Làm ngồi, hành chính tăng ca | PV 14h00\n13. GENTHERM (ĐV2 | Nữ): LCB 6,3tr + PC 1tr/24c | Lắp ráp tấm sưởi nhiệt trên xe ô tô | Ca 1: 6h-14h, Ca 2: 14h-22h | PV 8h30 & 13h30\n14. T.RAD (ĐV2 | Nam): LCB 5,6tr + PC 1tr/26c | Bộ tản nhiệt động cơ xe | 2 tuần ngày 2 tuần đêm | PV 8h30\n15. AUTONICS Thời vụ (ĐV4 | Nam/Nữ): Lương công nhật 35k/giờ | Dây điện | Hành chính tăng ca | PV 8h30 & 13h30",
+    "status": "active"
+  }
+]

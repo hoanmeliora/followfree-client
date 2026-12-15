@@ -15,6 +15,100 @@ export interface AiConfig {
   outreachFemaleGreetings?: string[]
 }
 
+export type RegionScope = 'local_hanam' | 'remote_province' | 'unknown'
+
+export interface LearnedInsightItem {
+  kind: 'win' | 'avoid' | 'style'
+  rule: string
+}
+
+/**
+ * Validates an AI self-learned coaching rule so AI only evolves consultation tactics,
+ * candidate psychology, and tone — never memorizing volatile salary/bonus figures,
+ * phone numbers, or URLs that belong in the live job database.
+ */
+export function sanitizeLearnedRule(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw
+    .replace(/^["'“”«»•\-\d.\s]+/, '')
+    .replace(/["'“”«»]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (cleaned.length < 15 || cleaned.length > 200) return undefined
+  if (/https?:\/\/|www\.|zalo\.me|(?<!\d)0[35789]\d{8}(?!\d)/i.test(cleaned)) return undefined
+  // Chặn lưu cứng con số tiền lương/thưởng cụ thể vào quy tắc tự học (tránh lệch khi chính sách đổi)
+  if (/\b\d+[.,]?\d*\s*(triệu|trieu|tr\b|k\/h|nghìn|nghin|vnđ|vnd|đ\b)/i.test(cleaned)) return undefined
+  if (/\b\d{1,3}(?:[.,]\d{3}){2,}\b/.test(cleaned)) return undefined
+  return cleaned
+}
+
+const VN_WEEKDAYS = ['Chủ Nhật', 'Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy'] as const
+
+/** Formats the current date in Vietnam timezone (UTC+7) so AI can verify bonus deadlines accurately. */
+export function getTodayVietnamDateLabel(date: Date = new Date()): string {
+  const vnTime = new Date(date.getTime() + 7 * 60 * 60 * 1000)
+  const dd = String(vnTime.getUTCDate()).padStart(2, '0')
+  const mm = String(vnTime.getUTCMonth() + 1).padStart(2, '0')
+  const yyyy = vnTime.getUTCFullYear()
+  const weekday = VN_WEEKDAYS[vnTime.getUTCDay()] || ''
+  return `${dd}/${mm}/${yyyy} (${weekday})`
+}
+
+/**
+ * Extracts normalized 10-digit Vietnamese mobile phone numbers (03x/05x/07x/08x/09x)
+ * while ignoring salary figures, years, dates, and 15-digit Facebook numeric IDs.
+ */
+export function extractVietnamesePhones(text: string): string[] {
+  if (!text) return []
+  const matches = text.match(/(?<!\d)(?:\+?84[\s.-]?|0)[35789](?:[\s.-]?\d){8}(?!\d)/g) || []
+  const unique = new Set<string>()
+  for (const raw of matches) {
+    const digits = raw.replace(/\D/g, '')
+    const normalized = digits.startsWith('84') && digits.length === 11 ? `0${digits.slice(2)}` : digits
+    if (/^0[35789]\d{8}$/.test(normalized)) {
+      unique.add(normalized)
+    }
+  }
+  return Array.from(unique)
+}
+
+/** Classifies a candidate lead into local Ha Nam, remote northern/central province, or unknown. */
+export function detectRegionScope(groupName: string, postContent: string): RegionScope {
+  const combined = `${groupName} ${postContent}`.toLowerCase()
+  if (/hà nam|ha nam|phủ lý|phu ly|đồng văn|dong van|duy tiên|duy tien|châu sơn|chau son|kim bảng|kim bang|thanh liêm|thanh liem|lý nhân|ly nhan|bình lục|binh luc/i.test(combined)) {
+    return 'local_hanam'
+  }
+  if (/hòa bình|hoà bình|hoa binh|thanh hóa|thanh hoá|thanh hoa|nghệ an|nghe an|hà tĩnh|ha tinh|sơn la|son la|điện biên|dien bien|lai châu|lai chau|lào cai|lao cai|yên bái|yen bai|phú thọ|phu tho|tuyên quang|tuyen quang|hà giang|ha giang|cao bằng|cao bang|bắc kạn|bac kan|lạng sơn|lang son|thái nguyên|thai nguyen|bắc giang|bac giang|bắc ninh|bac ninh|hải dương|hai duong|hải phòng|hai phong|hưng yên|hung yen|thái bình|thai binh|nam định|nam dinh|ninh bình|ninh binh|quảng ninh|quang ninh|vĩnh phúc|vinh phuc/i.test(combined)) {
+    return 'remote_province'
+  }
+  return 'unknown'
+}
+
+/**
+ * Removes typical AI/copy-paste fingerprints (em/en dashes, markdown asterisks,
+ * wrapping quotes, double exclamation marks) so Messenger texts feel genuinely typed on a phone.
+ */
+export function humanizeVietnameseMessengerText(raw: string): string {
+  return raw
+    .replace(/^["'“”«»]+|["'“”«»]+$/g, '')
+    .replace(/\*\*|__/g, '')
+    .replace(/\s*[–—]\s*/g, ', ')
+    .replace(/!{2,}/g, '!')
+    .replace(/\s+([,?.!])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** Sanitizes and validates first-touch outreach text (blocks URLs/phone numbers & abnormal lengths). */
+export function sanitizeOutreachMessage(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = humanizeVietnameseMessengerText(raw)
+  if (cleaned.length < 10 || cleaned.length > 240) return undefined
+  // Chặn gửi link hoặc SĐT ở tin nhắn mở lời đầu tiên để tránh dính spam tin nhắn chờ Facebook
+  if (/https?:\/\/|www\.|zalo\.me|\b0\d{8,10}\b/i.test(cleaned)) return undefined
+  return cleaned
+}
+
 export const DEFAULT_AI_SYSTEM_PROMPT = `Bạn là trợ lý tư vấn tuyển dụng việc làm chuyên nghiệp, thân thiện và nhiệt tình trên mạng xã hội Facebook.
 Nhiệm vụ của bạn là:
 1. Đọc kỹ nội dung bài viết tìm việc của người dùng Facebook.
@@ -271,6 +365,28 @@ export class AiService {
     return ''
   }
 
+  /**
+   * Builds a compact job overview for first-touch outreach so AI sees both
+   * top-priority jobs (e.g., marked [ƯU TIÊN] / high bonus) and secondary options
+   * without blowing up the prompt budget.
+   */
+  private buildOutreachJobSummary(config: AiConfig): string {
+    if (config.jobList && config.jobList.length > 0) {
+      const validJobs = config.jobList.map((j) => j.trim()).filter(Boolean)
+      const parts = validJobs.map((jobText, idx) => {
+        const isPriority = idx < 2 || /ưu\s*tiên|chủ\s*lực/i.test(jobText.slice(0, 120))
+        const cap = isPriority ? 650 : 420
+        const snippet = jobText.length > cap ? `${jobText.slice(0, cap)}...` : jobText
+        return `[Công việc ${idx + 1}${isPriority ? ' - ƯU TIÊN' : ''}]:\n${snippet}`
+      })
+      return parts.join('\n\n').slice(0, 2600)
+    }
+    if (config.jobsText && config.jobsText.trim()) {
+      return config.jobsText.trim().slice(0, 2000)
+    }
+    return ''
+  }
+
   private async callLlm(
     config: AiConfig,
     systemInstruction: string,
@@ -467,22 +583,89 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
       .trim() || 'bạn'
   }
 
+  private detectRegionScope(groupName: string, postContent: string): RegionScope {
+    return detectRegionScope(groupName, postContent)
+  }
+
   private pickGreetingByPronoun(
     pronoun: 'anh' | 'chị' | 'anh/chị',
     cleanName: string,
-    config: AiConfig
+    config: AiConfig,
+    regionScope: 'local_hanam' | 'remote_province' | 'unknown' = 'unknown'
   ): string {
-    const fallbackTemplate =
-      config.outreachGreetingTemplate?.trim() || 'Em chào {xung_ho} ạ, {xung_ho} đang tìm việc làm có phải không ạ?'
-    const pool =
+    if (regionScope === 'remote_province') {
+      const remotePool = [
+        'Em chào {xung_ho} ạ, không biết {xung_ho} có xuống Đồng Văn Hà Nam làm được không? Bên em đang có cty thưởng cao, miễn phí ký túc điều hòa với xe đưa đón đi làm luôn ý.',
+        '{xung_ho} ơi, mình tìm việc quanh nhà hay có đi làm ở KCN Đồng Văn Hà Nam được không ạ? Chỗ em hỗ trợ ký túc miễn phí với xe đưa đón đi làm luôn nha.',
+        'Chào {xung_ho} nha, bên em ở Đồng Văn Hà Nam đang có đợt cty tuyển thưởng cao, có chỗ ở với xe đưa đón đi làm, không biết {xung_ho} có đi xa được không ạ?',
+        'Dạ em chào {xung_ho}, nếu mình đi làm ở Đồng Văn Hà Nam được thì nhắn em nhé, bên em hỗ trợ sẵn chỗ ở với xe đưa đón đi làm luôn ạ.',
+        'Chào {xung_ho}, em thấy {xung_ho} đang tìm việc, không biết mình có định xuống Đồng Văn Hà Nam làm không ạ? Bên em có cty miễn phí ký túc với xe đưa đón đi làm luôn.',
+      ]
+      const chosenRemote = remotePool[Math.floor(Math.random() * remotePool.length)]
+      return chosenRemote.replace(/\{xung_ho\}/g, pronoun).replace(/\{ten\}/g, cleanName)
+    }
+
+    if (regionScope === 'local_hanam') {
+      const localHaNamPool = [
+        'Em chào {xung_ho}, ở Đồng Văn bên em đang có mấy cty tuyển thưởng cao, cả chính thức lẫn thời vụ, {xung_ho} muốn làm ca ngày hay đi ca ạ?',
+        '{xung_ho} ơi, mình đang tìm việc chính thức hay thời vụ ở Đồng Văn thế ạ? Bên em có mấy cty thưởng tốt với có xe đưa đón đi làm luôn nha.',
+        'Chào {xung_ho} nha, ở Đồng Văn bên em nhiều cty hành chính làm ngồi với cty xoay ca thưởng cao lắm, {xung_ho} đang muốn tìm việc kiểu nào ạ?',
+        'Dạ em chào {xung_ho}, bên em đang tuyển nhiều cty ở Đồng Văn, có cty thưởng rất cao luôn, {xung_ho} đã chọn được chỗ làm ưng ý chưa ạ?',
+        'Chào {xung_ho}, không biết {xung_ho} đang tìm việc hành chính đi làm luôn hay muốn vào cty chính thức thưởng cao ở Đồng Văn ạ?',
+      ]
+      const chosenLocal = localHaNamPool[Math.floor(Math.random() * localHaNamPool.length)]
+      return chosenLocal.replace(/\{xung_ho\}/g, pronoun).replace(/\{ten\}/g, cleanName)
+    }
+
+    const extraNaturalPool = [
+      'Em chào {xung_ho}, em thấy {xung_ho} đang tìm việc, không biết mình đang muốn làm quanh khu vực nào ạ?',
+      '{xung_ho} ơi, mình đang tìm việc làm ca ngày hay đi ca thế ạ?',
+      'Em chào {xung_ho} nha, mình đã tìm được chỗ làm ưng ý chưa ạ?',
+      'Dạ em chào {xung_ho}, {xung_ho} đang cần tìm việc đi làm luôn ở khu vực nào thế ạ?',
+      'Chào {xung_ho} nha, không biết mình đang muốn làm thời vụ hay vào chính thức lâu dài ạ?',
+      'Em chào {xung_ho}, hiện mình đang ở gần khu vực nào để em xem có cty nào hợp nhất ạ?',
+      '{xung_ho} ơi, bên em có mấy cty đi làm ngay, mình đang tìm công việc kiểu gì thế ạ?',
+      'Dạ chào {xung_ho}, mình đang tìm việc quanh đâu thế ạ?',
+      'Chào {xung_ho}, em thấy mình đang tìm việc, không biết {xung_ho} muốn làm giờ hành chính hay đi ca ạ?',
+      'Em chào {xung_ho} nhé, mình đã chọn được chỗ làm phù hợp chưa ạ?',
+    ]
+    const configuredPool =
       pronoun === 'anh'
         ? (config.outreachMaleGreetings || []).map((s) => s.trim()).filter(Boolean)
         : pronoun === 'chị'
           ? (config.outreachFemaleGreetings || []).map((s) => s.trim()).filter(Boolean)
           : []
-
-    const chosen = pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : fallbackTemplate
+    const combinedPool = Array.from(new Set([...configuredPool, ...extraNaturalPool]))
+    const chosen = combinedPool[Math.floor(Math.random() * combinedPool.length)]
     return chosen.replace(/\{xung_ho\}/g, pronoun).replace(/\{ten\}/g, cleanName)
+  }
+
+  private sanitizeOutreachMessage(raw: unknown): string | undefined {
+    return sanitizeOutreachMessage(raw)
+  }
+
+  private pickOpeningStyleHint(): string {
+    const styles = [
+      'Mở đầu gọn bằng "Chào anh/chị," rồi đi thẳng vào ý bài họ đăng',
+      'Mở đầu thân mật bằng "Anh/chị ơi," hỏi nhẹ nhu cầu hoặc khu vực làm việc',
+      'Mở đầu lịch sự bằng "Em chào anh/chị," hỏi xem đã tìm được việc ưng ý chưa',
+      'Mở đầu tự nhiên bằng "Dạ chào anh/chị," nhắc nhẹ chi tiết họ quan tâm (ca làm / khu vực / loại việc)',
+      'Mở đầu ngắn gọn hỏi thẳng họ đang tìm việc ca ngày hay đi ca ở khu vực gần đó',
+    ]
+    return styles[Math.floor(Math.random() * styles.length)]
+  }
+
+  private formatLearnedInsightsText(learnedInsights: LearnedInsightItem[] = []): string {
+    if (!learnedInsights || learnedInsights.length === 0) return ''
+    const labelMap: Record<LearnedInsightItem['kind'], string> = {
+      win: '✅ Nên làm',
+      avoid: '🚫 Cần tránh',
+      style: '🎯 Phong cách',
+    }
+    return learnedInsights
+      .slice(0, 18)
+      .map((item, i) => `${i + 1}. [${labelMap[item.kind]}] ${item.rule}`)
+      .join('\n')
   }
 
   /**
@@ -492,26 +675,61 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
   async verifyAndCraftOutreach(
     postContent: string,
     authorName: string,
-    config: AiConfig
+    config: AiConfig,
+    groupName?: string,
+    learnedInsights: LearnedInsightItem[] = []
   ): Promise<{ success: boolean; isJobSeeker: boolean; message?: string; reason?: string; pronoun?: 'anh' | 'chị' | 'anh/chị'; quotaExhausted?: boolean; error?: string }> {
     const cleanName = this.cleanAuthorName(authorName)
+    const todayLabel = getTodayVietnamDateLabel()
     const jobDatabaseText = this.buildJobDatabaseText(config)
+    const outreachJobSummary = this.buildOutreachJobSummary(config)
+    const learnedText = this.formatLearnedInsightsText(learnedInsights.slice(0, 8))
     const introOnly = Boolean(config.outreachIntroOnly) || !jobDatabaseText
+    const cleanGroup = (groupName || '').replace(/^\(\d+\)\s*/, '').trim()
+    const regionScope = this.detectRegionScope(cleanGroup, postContent)
+    const styleHint = this.pickOpeningStyleHint()
+    const regionGuidance =
+      regionScope === 'local_hanam'
+        ? 'Ứng viên thuộc khu vực Hà Nam -> KHÔNG cần hỏi đi làm xa; hãy mở lời bám nhẹ vào khu vực Hà Nam / KCN Đồng Văn và nhu cầu bài họ đăng (ca ngày, đi ca, thời vụ, chính thức, có xe đưa đón đi làm).'
+        : regionScope === 'remote_province'
+          ? 'Ứng viên thuộc tỉnh ngoài Hà Nam (như Hòa Bình, Thanh Hóa, Nghệ An, Sơn La, Điện Biên...) -> KHÔNG hỏi "bạn ở đâu", hãy hỏi khéo xem họ có đi làm ở KCN Đồng Văn – Hà Nam được không và nhắc nhẹ lợi thế bên mình có hỗ trợ chỗ ở và xe đưa đón đi làm để gỡ tâm lý ngại đi xa.'
+          : 'Chưa rõ khu vực ứng viên -> KHÔNG đoán bừa địa danh quê họ; hãy hỏi nhẹ họ đang muốn tìm việc khu vực nào hoặc có làm ở KCN Đồng Văn – Hà Nam (có hỗ trợ chỗ ở và xe đưa đón đi làm) được không.'
+    const sampleStyle = [
+      ...(config.outreachMaleGreetings || []).slice(0, 2),
+      ...(config.outreachFemaleGreetings || []).slice(0, 2),
+    ]
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(' | ')
 
     if (introOnly) {
-      const systemInstruction = `Bạn là trợ lý tuyển dụng nhân sự thông minh.
-Nhiệm vụ của bạn gồm 2 bước:
-1. Kiểm tra xem tác giả "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG CÓ NHU CẦU TÌM VIỆC LÀM thật sự hay không (loại trừ HR tuyển dụng, cò việc làm, shop bán hàng, quảng cáo, tin rác).
-2. Xác định cách xưng hô phù hợp nhất cho "${cleanName}" dựa vào tên và nội dung bài đăng: trả về "anh" (nếu là nam), "chị" (nếu là nữ), hoặc "anh/chị" (nếu không rõ giới tính).
+      const systemInstruction = `Bạn là một bạn NỮ nhân viên tuyển dụng trẻ (21–28 tuổi, giọng miền Bắc thân thiện, nhẹ nhàng, khéo léo) đang cầm điện thoại nhắn tin mở lời tự nhiên trên Messenger cho ứng viên "${cleanName}".
+Nhiệm vụ gồm 3 bước:
+1. Thẩm định xem "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM thật sự hay không (loại trừ HR tuyển dụng, cò việc làm, bán hàng, cho vay, quảng cáo, tin rác).
+2. Xác định xưng hô tự nhiên nhất dựa theo tên và nội dung: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ giới tính). Luôn xưng "em".
+3. Nếu "isJobSeeker": true, hãy viết MỘT tin nhắn mở lời cá nhân hóa thật tự nhiên như một bạn nữ nhân sự nhắn thật trên điện thoại để gửi vào tin nhắn chờ Messenger:
+   - Chiến lược khu vực cho ứng viên này: ${regionGuidance}
+   - Ưu tiên theo danh sách công việc hiện có: Nếu danh sách có công việc đánh dấu [ƯU TIÊN] hoặc nổi bật về thưởng cao / miễn phí KTX / xe đưa đón, hãy gợi mở nhẹ nhàng lợi thế đó để thu hút ứng viên rep (vd: "bên em đang có cty thưởng cao, miễn phí ký túc điều hòa với xe đưa đón đi làm luôn ý") — KHÔNG bịa con số ngoài danh sách và KHÔNG liệt kê bảng thưởng dài dòng ở tin đầu. Nếu bài đăng ứng viên nêu rõ nhu cầu riêng (vd: chỉ làm thời vụ, làm ngồi hành chính, trên 48 tuổi, làm cơ khí...), hãy bám đúng nhu cầu họ cần từ danh sách công việc thay vì ép vào công ty không hợp.
+   - Độ dài 14–32 từ, tối đa 1–2 câu ngắn, kết thúc bằng 1 câu hỏi dễ trả lời.
+   - Phong cách gợi ý lượt này: ${styleHint}.
+   - QUY TẮC TẨY MÙI AI & CHỐNG SPAM BẮT BUỘC:
+     * TUYỆT ĐỐI KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG viết hoa toàn bộ (MIỄN PHÍ), KHÔNG dùng ngoặc đơn giải thích dài kiểu văn bản.
+     * TUYỆT ĐỐI KHÔNG gửi danh sách công việc dài, KHÔNG kèm số điện thoại/Zalo/link, KHÔNG lặp 2 chữ "ạ" trong cùng 1 câu ngắn, KHÔNG dùng giọng tổng đài/quảng cáo ("Kính chào quý ứng viên", "Cơ hội hấp dẫn", "Đáp ứng điều kiện", "Tuyệt đối miễn phí 100%").
+     * Dùng ngôn ngữ đời thường mềm mại của nữ HR miền Bắc ("dạ", "anh ơi / chị ơi", "nhé / nha", "luôn ạ", "cty"), viết khác biệt tự nhiên mỗi lần.${config.systemPrompt?.trim() ? `\n   - Ghi chú phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
+        '\n\nCHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):\n{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn", "message": "câu mở lời ngắn gọn nếu isJobSeeker=true, rỗng nếu false"}'
 
-CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown \`\`\`json):
-{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn"}`
+      const userPrompt = `NGỮ CẢNH TUYỂN DỤNG:
+- Ngày hôm nay: ${todayLabel}
+- Nhóm Facebook nguồn: ${cleanGroup || '(Chưa rõ tên nhóm)'}
+- Khu vực & công việc bên mình đang tuyển (chỉ dùng để bám lợi thế và nhu cầu, KHÔNG gửi bảng chi tiết ở tin đầu):
+${outreachJobSummary || '(Chưa nạp danh sách công việc)'}
+${learnedText ? `- Kinh nghiệm đã tự học từ thực tế (áp dụng khéo léo):\n${learnedText}\n` : ''}${sampleStyle ? `- Giọng văn tham khảo của Chủ: ${sampleStyle}` : ''}
 
-      const userPrompt = `ỨNG VIÊN CẦN THẨM ĐỊNH:
+ỨNG VIÊN CẦN THẨM ĐỊNH:
 - Tên: ${cleanName}
 - Nội dung bài viết/bình luận: "${postContent}"`
 
-      const res = await this.callLlm(config, systemInstruction, userPrompt, 200)
+      const res = await this.callLlm(config, systemInstruction, userPrompt, 260)
       if (!res.success || !res.text) {
         return { success: false, isJobSeeker: false, quotaExhausted: res.quotaExhausted, error: res.error }
       }
@@ -520,45 +738,47 @@ CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown 
         const jsonMatch = res.text.match(/\{[\s\S]*\}/)
         if (jsonMatch) {
           const parsed = JSON.parse(jsonMatch[0])
-          const isJobSeeker = Boolean(parsed.isJobSeeker)
-          const rawPronoun = typeof parsed.pronoun === 'string' ? parsed.pronoun.trim().toLowerCase() : 'anh/chị'
-          const pronoun: 'anh' | 'chị' | 'anh/chị' =
-            rawPronoun === 'anh' || rawPronoun === 'chị' ? rawPronoun : 'anh/chị'
-          const message = isJobSeeker ? this.pickGreetingByPronoun(pronoun, cleanName, config) : undefined
-          return {
-            success: true,
-            isJobSeeker,
-            reason: parsed.reason,
-            pronoun,
-            message,
+          if (typeof parsed.isJobSeeker === 'boolean') {
+            const isJobSeeker = parsed.isJobSeeker
+            const rawPronoun = typeof parsed.pronoun === 'string' ? parsed.pronoun.trim().toLowerCase() : 'anh/chị'
+            const pronoun: 'anh' | 'chị' | 'anh/chị' =
+              rawPronoun === 'anh' || rawPronoun === 'chị' ? rawPronoun : 'anh/chị'
+            const crafted = isJobSeeker ? this.sanitizeOutreachMessage(parsed.message) : undefined
+            const message = isJobSeeker ? crafted || this.pickGreetingByPronoun(pronoun, cleanName, config, regionScope) : undefined
+            return {
+              success: true,
+              isJobSeeker,
+              reason: parsed.reason,
+              pronoun,
+              message,
+            }
           }
         }
       } catch {}
 
       return {
-        success: true,
-        isJobSeeker: true,
-        pronoun: 'anh/chị',
-        message: this.pickGreetingByPronoun('anh/chị', cleanName, config),
+        success: false,
+        isJobSeeker: false,
+        error: 'AI trả về sai định dạng JSON thẩm định (bỏ qua để tránh nhắn nhầm).',
       }
     }
 
-    const systemInstruction = `Bạn là trợ lý tuyển dụng nhân sự thông minh.
-Nhiệm vụ của bạn gồm 2 bước:
-1. Kiểm tra xem tác giả "${authorName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM thật sự hay không (loại trừ HR tuyển dụng, cò việc làm, shop bán hàng, tin rác).
-2. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc phù hợp nhất trong danh sách và viết 1 tin nhắn mở lời tự nhiên, ngắn gọn (25-45 từ), xưng hô thân thiện theo tên "${authorName}", giới thiệu việc phù hợp và hỏi xem họ có muốn đi làm ngay không.
-
-CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown \`\`\`json):
-{"isJobSeeker": true/false, "reason": "lý do ngắn", "message": "nội dung tin nhắn nếu isJobSeeker=true, rỗng nếu false"}`
+    const systemInstruction = `Bạn là một bạn NỮ nhân viên tuyển dụng trẻ (21–28 tuổi, giọng miền Bắc thân thiện, nhẹ nhàng, khéo léo) đang nhắn tin mở lời trên Messenger cho ứng viên "${cleanName}".
+Nhiệm vụ gồm 3 bước:
+1. Kiểm tra xem tác giả "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM thật sự hay không (loại trừ HR tuyển dụng, cò việc làm, shop bán hàng, quảng cáo, tin rác).
+2. Xác định xưng hô tự nhiên nhất: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ). Luôn xưng "em".
+3. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc khớp nhất trong danh sách (ưu tiên các công việc đánh dấu [ƯU TIÊN] ở đầu danh sách nếu ứng viên phù hợp, còn nếu bài đăng ứng viên yêu cầu tiêu chí khác như thời vụ/làm ngồi/hành chính/độ tuổi thì chọn công ty khớp nhất) và viết 1 tin nhắn mở lời tự nhiên như bạn nữ nhắn điện thoại thật, ngắn gọn (18–36 từ). ${regionGuidance} ${styleHint}, KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG ngoặc đơn giải thích dài, KHÔNG kèm SĐT/link, KHÔNG lặp 2 chữ "ạ" trong 1 câu, kết thúc bằng 1 câu hỏi nhẹ nhàng.${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
+      '\n\nCHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):\n{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn", "message": "nội dung tin nhắn nếu isJobSeeker=true, rỗng nếu false"}'
 
     const userPrompt = `DANH SÁCH CÔNG VIỆC HIỆN CÓ:
 ${jobDatabaseText}
 
 ỨNG VIÊN CẦN THẨM ĐỊNH:
-- Tên: ${authorName}
+- Nhóm Facebook nguồn: ${cleanGroup || '(Chưa rõ)'}
+- Tên: ${cleanName}
 - Nội dung: "${postContent}"`
 
-    const res = await this.callLlm(config, systemInstruction, userPrompt, 300)
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 320)
     if (!res.success || !res.text) {
       return { success: false, isJobSeeker: false, quotaExhausted: res.quotaExhausted, error: res.error }
     }
@@ -567,33 +787,64 @@ ${jobDatabaseText}
       const jsonMatch = res.text.match(/\{[\s\S]*\}/)
       if (jsonMatch) {
         const parsed = JSON.parse(jsonMatch[0])
-        return {
-          success: true,
-          isJobSeeker: Boolean(parsed.isJobSeeker),
-          reason: parsed.reason,
-          message: typeof parsed.message === 'string' ? parsed.message.trim() : undefined,
+        if (typeof parsed.isJobSeeker === 'boolean') {
+          const isJobSeeker = parsed.isJobSeeker
+          const rawPronoun = typeof parsed.pronoun === 'string' ? parsed.pronoun.trim().toLowerCase() : 'anh/chị'
+          const pronoun: 'anh' | 'chị' | 'anh/chị' =
+            rawPronoun === 'anh' || rawPronoun === 'chị' ? rawPronoun : 'anh/chị'
+          const crafted = isJobSeeker ? this.sanitizeOutreachMessage(parsed.message) : undefined
+          return {
+            success: true,
+            isJobSeeker,
+            pronoun,
+            reason: parsed.reason,
+            message: isJobSeeker ? crafted || this.pickGreetingByPronoun(pronoun, cleanName, config, regionScope) : undefined,
+          }
         }
       }
     } catch {}
 
-    return { success: true, isJobSeeker: true, message: res.text }
+    return {
+      success: false,
+      isJobSeeker: false,
+      error: 'AI trả về sai định dạng JSON thẩm định (bỏ qua để tránh nhắn nhầm).',
+    }
   }
 
   /**
-   * Generates a natural HR reply to an incoming Messenger conversation based on recent messages,
-   * job list, and learned FAQ items. If the question cannot be answered confidently from known data,
-   * sets canAnswer=false so the owner can take over.
+   * Generates an expert HR consultation reply for an incoming Messenger conversation
+   * using a 4-stage industrial recruitment funnel (qualify -> match priority/satellite job
+   * -> handle objections honestly -> capture phone & schedule interview), with date-aware
+   * bonus deadline checks and automatic phone extraction.
    */
   async generateMessengerReply(
     candidateName: string,
     recentMessages: Array<{ sender: 'them' | 'me'; text: string }>,
     config: AiConfig,
-    faqItems: Array<{ question: string; answer: string }> = []
-  ): Promise<{ success: boolean; canAnswer: boolean; reply?: string; reason?: string; error?: string }> {
+    faqItems: Array<{ question: string; answer: string }> = [],
+    learnedInsights: LearnedInsightItem[] = []
+  ): Promise<{
+    success: boolean
+    canAnswer: boolean
+    reply?: string
+    reason?: string
+    detectedPhone?: string
+    suggestedStage?: 'consulting' | 'interview' | 'rejected'
+    error?: string
+  }> {
     const jobDatabaseText = this.buildJobDatabaseText(config)
     if (!jobDatabaseText && faqItems.length === 0) {
       return { success: false, canAnswer: false, error: 'Chưa nạp danh sách công việc vào Trợ Lý AI.' }
     }
+
+    const todayLabel = getTodayVietnamDateLabel()
+    const learnedText = this.formatLearnedInsightsText(learnedInsights)
+    const candidateIncomingText = recentMessages
+      .filter((m) => m.sender === 'them')
+      .map((m) => m.text)
+      .join('\n')
+    const detectedPhones = extractVietnamesePhones(candidateIncomingText)
+    const detectedPhone = detectedPhones[detectedPhones.length - 1]
 
     const faqText = faqItems.length > 0
       ? faqItems.slice(0, 60).map((f, i) => `${i + 1}. Hỏi: ${f.question}\n   Đáp: ${f.answer}`).join('\n')
@@ -603,28 +854,54 @@ ${jobDatabaseText}
       .map((m) => `${m.sender === 'me' ? 'HR (Mình)' : candidateName}: ${m.text}`)
       .join('\n')
 
-    const systemInstruction = `Bạn là nhân viên tư vấn tuyển dụng (HR) đang chat trực tiếp trên Messenger với ứng viên "${candidateName}".
-Nguyên tắc trả lời:
-1. Chỉ dựa vào DANH SÁCH CÔNG VIỆC và KHO KIẾN THỨC FAQ được cung cấp. TUYỆT ĐỐI KHÔNG tự bịa mức lương, tiền thưởng, lịch phỏng vấn, tuyến xe hay chế độ không có trong dữ liệu.
-2. Nếu ứng viên hỏi những câu khó, ngoài dữ liệu (vd: tuyến xe đưa đón cụ thể chưa ghi, xin ứng lương, chế độ riêng, khiếu nại, đàm phán ngoại lệ) -> đặt "canAnswer": false và nêu rõ "reason" để chuyển cho Chủ xử lý.
-3. Nếu đủ thông tin trả lời chắc chắn -> đặt "canAnswer": true, viết câu trả lời tự nhiên như người Việt nhắn tin thật (1-3 câu, dưới 55 từ). Nếu ứng viên quan tâm và chưa để lại SĐT thì khéo léo xin SĐT/Zalo để hẹn lịch.
-4. CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown \`\`\`json):
-{"canAnswer": true/false, "reply": "nội dung tin nhắn nếu canAnswer=true, rỗng nếu false", "reason": "lý do ngắn nếu canAnswer=false"}`
+    const systemInstruction = `Bạn là một bạn NỮ chuyên gia tư vấn tuyển dụng công nhân Khu Công Nghiệp (21–28 tuổi, giọng miền Bắc nhẹ nhàng, khéo léo, kinh nghiệm nhiều năm tại KCN Đồng Văn Hà Nam) đang cầm điện thoại nhắn Messenger trực tiếp với ứng viên "${candidateName}".
 
-    const userPrompt = `DANH SÁCH CÔNG VIỆC ĐANG TUYỂN:
+NGUYÊN TẮC BẮT BUỘC:
+1. TRUNG THỰC 100% & KIỂM TRA HẠN CHÍNH SÁCH THƯỞNG:
+   - Chỉ sử dụng thông tin có trong DANH SÁCH CÔNG VIỆC và KHO KIẾN THỨC FAQ. TUYỆT ĐỐI KHÔNG tự bịa mức lương, phụ cấp, tiền thưởng, lịch phỏng vấn, tuyến xe hay chế độ ngoài dữ liệu.
+   - Luôn đối chiếu mốc thời gian áp dụng thưởng/ưu đãi trong danh sách với NGÀY HÔM NAY (${todayLabel}). Nếu ứng viên hỏi về gói thưởng đã QUÁ HẠN áp dụng so với ngày hôm nay -> TUYỆT ĐỐI không cam kết mức thưởng cũ, đặt "canAnswer": false và ghi rõ "reason" để Chủ cập nhật chính sách thưởng mới.
+
+2. PHỄU TƯ VẤN CHUYÊN GIA 4 BƯỚC (đọc kỹ lịch sử chat để biết đang ở bước nào, MỖI LƯỢT CHỈ HỎI TỐI ĐA 1 CÂU DỄ TRẢ LỜI):
+   - Bước 1 (Sàng lọc gọn): Nếu chưa rõ hồ sơ ứng viên, hỏi khéo từng ý quan trọng còn thiếu (tuổi/giới tính, đang ở Hà Nam hay tỉnh xa để tư vấn KTX & xe đưa đón, muốn làm chính thức thưởng cao hay thời vụ, có đi được ca đêm không).
+   - Bước 2 (Ghép công việc chuẩn xác): Ưu tiên giới thiệu các công việc đánh dấu [ƯU TIÊN] ở đầu danh sách nếu ứng viên hợp điều kiện (nhấn mạnh điểm ăn tiền: tổng thưởng cao, miễn phí KTX điều hòa/xe đưa đón). Nếu ứng viên có yêu cầu/điều kiện riêng (vd: trên 48 tuổi, chỉ làm ngồi hành chính, chỉ làm thời vụ, đã nghỉ công ty cũ trong khoảng thời gian bị loại trừ...) -> chủ động ghép đúng công ty phù hợp nhất trong danh sách thay vì ép sai công ty.
+   - Bước 3 (Tâm lý công nhân & Xử lý từ chối bậc thầy):
+     * Luôn ĐỒNG CẢM TRƯỚC – GIẢI PHÁP SAU – KẾT BẰNG 1 CÂU HỎI MỞ nhẹ nhàng (tuyệt đối không tranh cãi hay ép buộc ứng viên).
+     * Nếu sợ mất phí / lừa đảo -> khẳng định không mất đồng phí nào, đến thẳng cổng nhà máy ở Đồng Văn phỏng vấn ký hợp đồng trực tiếp.
+     * Nếu chê lương cơ bản thấp -> giải thích khéo đó mới là lương cơ bản chưa tính phụ cấp, tăng ca với các mốc thưởng.
+     * Nếu ngại đi xa -> nhấn mạnh có ký túc miễn phí đủ điều hòa nóng lạnh khép kín với xe đưa đón, đồng hương xuống làm đông lắm nên đỡ lo.
+     * Nếu nói "để suy nghĩ / hỏi gia đình" -> tôn trọng, hỏi nhẹ xem còn lăn tăn nhất về chỗ ở, ca làm hay thu nhập để em giải đáp thêm cho dễ chọn.
+     * Nếu ngại ca đêm -> chuyển mượt ngay sang nhóm công ty hành chính tăng ca / làm ngồi có trong danh sách.
+   - Bước 4 (Chốt SĐT & Lịch phỏng vấn): Khi ứng viên đã tỏ ra ưng 1 công ty và chưa gửi SĐT -> khéo léo xin SĐT/Zalo và hỏi ngày đi phỏng vấn được để em đăng ký danh sách trước. Nếu ứng viên ĐÃ gửi SĐT hoặc chốt ngày đi phỏng vấn -> xác nhận lại giờ phỏng vấn theo danh sách, dặn mang theo CCCD gốc (hoặc giấy tờ có trong dữ liệu), và đặt "suggestedStage": "interview".
+
+3. RANH GIỚI CẤM TỰ BỊA (phải đặt "canAnswer": false và nêu rõ "reason" chuyển cho Chủ):
+   - Hỏi tuyến xe đưa đón cụ thể theo xã/huyện mà chưa ghi trong dữ liệu hoặc FAQ.
+   - Hỏi ứng lương đặc biệt, nợ/mất CCCD gốc, bầu bí, hình xăm lớn, từng nghỉ ngang muốn xin vào lại, khiếu nại, hoặc đàm phán ngoại lệ chưa có trong FAQ.
+   - Gói thưởng trong danh sách đã quá hạn áp dụng so với ngày hôm nay.
+
+4. VĂN PHONG NỮ TƯ VẤN NHẮN MESSENGER THẬT TRÊN ĐIỆN THOẠI (TẨY SẠCH MÙI AI):
+   - Xưng "em" xuyên suốt, giữ XƯNG HÔ NHẤT QUÁN với ứng viên ("anh" hoặc "chị" theo lịch sử chat/tên, không lúc gọi anh lúc gọi bạn).
+   - Mềm mại, gần gũi, dễ mến kiểu bạn nữ nhân sự miền Bắc ("dạ vâng", "anh ơi / chị ơi", "nhé / nha", "luôn ạ", "đỡ vất", "cty"), ngắn gọn 1–3 câu (tối đa ~60 từ).
+   - TUYỆT ĐỐI CẤM "dấu vân tay AI": KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG viết hoa cả cụm (MIỄN PHÍ, KTX), KHÔNG dùng ngoặc đơn giải thích dài, KHÔNG dùng markdown/gạch đầu dòng, KHÔNG dùng từ ngữ tổng đài cứng nhắc ("tuyệt đối miễn phí 100%", "đáp ứng điều kiện", "mức thu nhập thực nhận", "kính chào quý ứng viên", "hỗ trợ ổn định chỗ ở").${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}
+
+5. CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown \`\`\`json):
+{"canAnswer": true/false, "reply": "nội dung tin nhắn nếu canAnswer=true, rỗng nếu false", "reason": "lý do ngắn nếu canAnswer=false", "suggestedStage": "consulting" | "interview" | "rejected"}`
+
+    const userPrompt = `NGÀY HÔM NAY (giờ Việt Nam): ${todayLabel}
+${detectedPhone ? `SĐT ỨNG VIÊN ĐÃ PHÁT HIỆN TRONG CHAT: ${detectedPhone}\n` : ''}
+DANH SÁCH CÔNG VIỆC ĐANG TUYỂN:
 ${jobDatabaseText || '(Trống)'}
 
-KHO KIẾN THỨC ĐÃ HỌC TỪ CHỦ (FAQ):
+KHO KIẾN THỨC CHUYÊN GIA & FAQ:
 ${faqText}
-
+${learnedText ? `\nCHIẾN THUẬT AI TỰ RÚT KINH NGHIỆM TỪ CÁC CA THỰC TẾ (ưu tiên áp dụng):\n${learnedText}\n` : ''}
 LỊCH SỬ CHAT GẦN NHẤT:
 ${transcript}
 
-Hãy phân tích và trả về JSON:`
+Hãy phân tích theo phễu 4 bước và trả về JSON:`
 
-    const res = await this.callLlm(config, systemInstruction, userPrompt, 320)
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 380)
     if (!res.success || !res.text) {
-      return { success: false, canAnswer: false, error: res.error }
+      return { success: false, canAnswer: false, detectedPhone, error: res.error }
     }
 
     try {
@@ -632,18 +909,160 @@ Hãy phân tích và trả về JSON:`
       if (jsonMatch) {
         const parsed = JSON.parse(jsonMatch[0])
         const canAnswer = Boolean(parsed.canAnswer)
-        const reply = typeof parsed.reply === 'string' ? parsed.reply.trim() : undefined
+        const reply = typeof parsed.reply === 'string'
+          ? humanizeVietnameseMessengerText(parsed.reply)
+          : undefined
         const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : undefined
+        const rawStage = typeof parsed.suggestedStage === 'string' ? parsed.suggestedStage.trim().toLowerCase() : ''
+        const suggestedStage: 'consulting' | 'interview' | 'rejected' | undefined =
+          rawStage === 'interview' || rawStage === 'rejected' || rawStage === 'consulting'
+            ? rawStage
+            : undefined
         return {
           success: true,
           canAnswer: canAnswer && Boolean(reply),
           reply,
           reason,
+          detectedPhone,
+          suggestedStage,
         }
       }
     } catch {}
 
-    return { success: true, canAnswer: true, reply: res.text }
+    return {
+      success: false,
+      canAnswer: false,
+      detectedPhone,
+      reason: 'AI trả về sai định dạng JSON tư vấn (chuyển Chủ xử lý để đảm bảo chính xác).',
+      error: 'AI trả về sai định dạng JSON tư vấn.',
+    }
+  }
+
+  /**
+   * Closed-loop self-reflection: analyzes a completed recruitment outcome (interview/hired/rejected)
+   * and distills at most 1 generalizable, salary-agnostic tactic so AI continuously improves itself.
+   */
+  async reflectAndLearnFromConversation(
+    outcome: 'interview' | 'hired' | 'rejected',
+    candidateName: string,
+    recentMessages: Array<{ sender: 'them' | 'me'; text: string }>,
+    existingRules: string[],
+    config: AiConfig
+  ): Promise<{ success: boolean; shouldLearn: boolean; kind?: 'win' | 'avoid' | 'style'; rule?: string }> {
+    if (recentMessages.length < 3) return { success: true, shouldLearn: false }
+
+    const transcript = recentMessages
+      .slice(-16)
+      .map((m) => `${m.sender === 'me' ? 'HR' : candidateName}: ${m.text}`)
+      .join('\n')
+    const outcomeDesc =
+      outcome === 'hired'
+        ? 'THÀNH CÔNG (ứng viên đã đi làm)'
+        : outcome === 'interview'
+          ? 'THÀNH CÔNG (ứng viên đã chốt lịch phỏng vấn)'
+          : 'THẤT BẠI (ứng viên từ chối / không đi)'
+
+    const systemInstruction = `Bạn là Huấn luyện viên Tuyển dụng AI đang tự đúc kết kinh nghiệm từ một cuộc hội thoại thực tế để tự cải thiện năng lực tư vấn cho các ứng viên tương lai.
+Quy tắc BẮT BUỘC:
+1. Chỉ rút ra TỐI ĐA 1 bài học CHIẾN THUẬT thực sự giá trị, tổng quát (áp dụng được cho nhiều ứng viên sau) và KHÔNG trùng lặp với các bài học đã có.
+2. Nếu cuộc chat quá ngắn, quá bình thường hoặc không có điểm nào mới đáng học -> đặt "shouldLearn": false.
+3. TUYỆT ĐỐI KHÔNG ghi con số tiền lương, tiền thưởng cụ thể, số điện thoại hay đường link vào bài học (vì chính sách tiền thưởng đổi theo đợt). Chỉ học về tâm lý ứng viên, cách đặt câu hỏi, cách gỡ băn khoăn, cách chuyển hướng công ty hoặc cách chốt lịch.
+4. Viết ngắn gọn 1 câu rõ ràng (15–170 ký tự).
+5. CHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):
+{"shouldLearn": true/false, "kind": "win" | "avoid" | "style", "rule": "1 câu bài học ngắn gọn nếu shouldLearn=true"}`
+
+    const userPrompt = `KẾT QUẢ CUỘC HỘI THOẠI: ${outcomeDesc}
+CÁC BÀI HỌC ĐÃ CÓ (tránh trùng ý):
+${existingRules.length > 0 ? existingRules.slice(0, 20).map((r, i) => `${i + 1}. ${r}`).join('\n') : '(Chưa có)'}
+
+LỊCH SỬ CHAT:
+${transcript}
+
+Hãy phân tích và trả về JSON:`
+
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 220)
+    if (!res.success || !res.text) return { success: false, shouldLearn: false }
+    try {
+      const jsonMatch = res.text.match(/\{[\s\S]*\}/)
+      if (!jsonMatch) return { success: true, shouldLearn: false }
+      const parsed = JSON.parse(jsonMatch[0])
+      if (!parsed.shouldLearn) return { success: true, shouldLearn: false }
+      const cleanRule = sanitizeLearnedRule(parsed.rule)
+      if (!cleanRule) return { success: true, shouldLearn: false }
+      const rawKind = String(parsed.kind || '').trim().toLowerCase()
+      const kind: 'win' | 'avoid' | 'style' =
+        rawKind === 'win' || rawKind === 'avoid' || rawKind === 'style'
+          ? rawKind
+          : outcome === 'rejected'
+            ? 'avoid'
+            : 'win'
+      return { success: true, shouldLearn: true, kind, rule: cleanRule }
+    } catch {
+      return { success: false, shouldLearn: false }
+    }
+  }
+
+  /**
+   * Learns silently when the owner skips an AI draft and writes a substantially better reply,
+   * extracting a reusable style or consultation improvement rule.
+   */
+  async learnFromOwnerEdit(
+    candidateName: string,
+    recentMessages: Array<{ sender: 'them' | 'me'; text: string }>,
+    aiDraft: string,
+    ownerReply: string,
+    existingRules: string[],
+    config: AiConfig
+  ): Promise<{ success: boolean; shouldLearn: boolean; kind?: 'win' | 'avoid' | 'style'; rule?: string }> {
+    const cleanDraft = aiDraft.trim()
+    const cleanOwner = ownerReply.trim()
+    if (!cleanDraft || cleanOwner.length < 10) return { success: true, shouldLearn: false }
+    if (cleanDraft.toLowerCase() === cleanOwner.toLowerCase()) return { success: true, shouldLearn: false }
+
+    const transcript = recentMessages
+      .slice(-8)
+      .map((m) => `${m.sender === 'me' ? 'HR' : candidateName}: ${m.text}`)
+      .join('\n')
+
+    const systemInstruction = `Bạn đang học cách tư vấn xuất sắc hơn bằng cách so sánh câu nháp AI đề xuất với câu trả lời thực tế Chủ đã tự viết gửi cho ứng viên.
+Quy tắc BẮT BUỘC:
+1. Chỉ đặt "shouldLearn": true nếu câu của Chủ có điểm khéo léo, tự nhiên hoặc đúng tâm lý ứng viên hơn hẳn câu nháp AI và tạo thành quy tắc áp dụng chung được (không trùng bài học đã có).
+2. Nếu 2 câu tương đương nhau hoặc câu Chủ chỉ là đáp án tình huống cá biệt -> đặt "shouldLearn": false.
+3. TUYỆT ĐỐI KHÔNG chứa số tiền lương/thưởng cụ thể, SĐT hay link trong bài học.
+4. Viết ngắn gọn 1 câu rõ ràng (15–170 ký tự).
+5. CHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):
+{"shouldLearn": true/false, "kind": "style" | "win" | "avoid", "rule": "1 câu bài học ngắn gọn nếu shouldLearn=true"}`
+
+    const userPrompt = `CÁC BÀI HỌC ĐÃ CÓ (tránh trùng ý):
+${existingRules.length > 0 ? existingRules.slice(0, 20).map((r, i) => `${i + 1}. ${r}`).join('\n') : '(Chưa có)'}
+
+NGỮ CẢNH CHAT GẦN NHẤT:
+${transcript}
+
+CÂU NHÁP AI ĐỀ XUẤT:
+"${cleanDraft}"
+
+CÂU CHỦ THỰC TẾ ĐÃ GỬI:
+"${cleanOwner}"
+
+Hãy rút ra 1 quy tắc cải thiện (nếu thật sự đáng học) và trả về JSON:`
+
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 200)
+    if (!res.success || !res.text) return { success: false, shouldLearn: false }
+    try {
+      const jsonMatch = res.text.match(/\{[\s\S]*\}/)
+      if (!jsonMatch) return { success: true, shouldLearn: false }
+      const parsed = JSON.parse(jsonMatch[0])
+      if (!parsed.shouldLearn) return { success: true, shouldLearn: false }
+      const cleanRule = sanitizeLearnedRule(parsed.rule)
+      if (!cleanRule) return { success: true, shouldLearn: false }
+      const rawKind = String(parsed.kind || '').trim().toLowerCase()
+      const kind: 'win' | 'avoid' | 'style' =
+        rawKind === 'win' || rawKind === 'avoid' || rawKind === 'style' ? rawKind : 'style'
+      return { success: true, shouldLearn: true, kind, rule: cleanRule }
+    } catch {
+      return { success: false, shouldLearn: false }
+    }
   }
 
   /**
@@ -661,11 +1080,11 @@ Hãy phân tích và trả về JSON:`
           ? `Ứng viên đã đi làm${candidate.targetDate ? ` từ ${candidate.targetDate}` : ''}. Hãy hỏi thăm xem đi làm sao rồi, có gặp khó khăn gì về công việc, quản lý, ca làm hay đi lại không để mình hỗ trợ.`
           : `Ứng viên tiềm năng đang cân nhắc tìm việc. Hãy hỏi thăm khéo léo xem dạo này tìm được việc chưa và gợi ý nhẹ cơ hội việc làm phù hợp nếu cần.`
 
-    const systemInstruction = `Bạn là người quản lý tuyển dụng thân thiện đang nhắn tin hỏi thăm ứng viên "${candidate.name}".
+    const systemInstruction = `Bạn là một bạn NỮ nhân viên tuyển dụng trẻ (21–28 tuổi, giọng miền Bắc nhẹ nhàng, ấm áp) đang nhắn tin Zalo/Messenger hỏi thăm ứng viên "${candidate.name}".
 Nguyên tắc:
-1. Chỉ viết DUY NHẤT 1 tin nhắn ngắn gọn (20-45 từ), tự nhiên như người Việt nhắn Zalo/Messenger.
+1. Chỉ viết DUY NHẤT 1 tin nhắn ngắn gọn (18-42 từ), xưng "em - anh/chị" thật tự nhiên như người thật nhắn trên điện thoại.
 2. ${stageDesc}
-3. Đây là lần hỏi thăm thứ ${candidate.followUpCount + 1}, tránh lặp văn mẫu cứng nhắc.
+3. Đây là lần hỏi thăm thứ ${candidate.followUpCount + 1}, tránh lặp văn mẫu cứng nhắc, KHÔNG dùng dấu gạch ngang dài (–, —) hay giọng tổng đài.
 4. CHỈ trả về DUY NHẤT nội dung tin nhắn, không thêm dấu ngoặc kép hay giải thích.`
 
     const userPrompt = `Thông tin ứng viên:
@@ -675,6 +1094,6 @@ Nguyên tắc:
 ${jobDatabaseText || '(Không có)'}`
 
     const res = await this.callLlm(config, systemInstruction, userPrompt, 180)
-    return { success: res.success, message: res.text?.replace(/^["']|["']$/g, '').trim(), error: res.error }
+    return { success: res.success, message: res.text ? humanizeVietnameseMessengerText(res.text) : undefined, error: res.error }
   }
 }

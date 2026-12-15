@@ -1,6 +1,7 @@
 import { createHash } from 'crypto'
 import type { StoreService, CandidatePipelineStatus, TelegramTopicBinding, SystemAlert } from './store.service'
 import type { AiMessengerService } from './ai-messenger.service'
+import { extractVietnamesePhones, type AiService } from './ai.service'
 
 const PIPELINE_LABELS: Record<CandidatePipelineStatus, { emoji: string; label: string; code: string }> = {
   new: { emoji: '🆕', label: 'Mới', code: 'n' },
@@ -48,6 +49,16 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+interface PendingDraftSuggestion {
+  id: string
+  threadKey: string
+  candidateName: string
+  chatId: string
+  topicId: number
+  replyText: string
+  createdAt: number
+}
+
 export class TelegramBridgeService {
   private running = false
   private abortController: AbortController | null = null
@@ -55,11 +66,17 @@ export class TelegramBridgeService {
   private lastError = ''
   private botUsername = ''
   private readonly lastAlertAt = new Map<string, number>()
+  private readonly pendingDrafts = new Map<string, PendingDraftSuggestion>()
+  private readonly latestDraftByThread = new Map<string, { replyText: string; createdAt: number }>()
+  private readonly reflectedOutcomes = new Set<string>()
+  private readonly announcedPhones = new Set<string>()
+  private readonly inFlightDraftThreads = new Set<string>()
   private reportTimer: NodeJS.Timeout | null = null
 
   constructor(
     private store: StoreService,
     private aiMessenger: AiMessengerService,
+    private aiService?: AiService,
   ) {
     this.store.onSystemAlert((alert) => {
       void this.handleSystemAlert(alert).catch((err) =>
@@ -74,6 +91,8 @@ export class TelegramBridgeService {
       enabled: Boolean(cfg.telegramEnabled),
       botToken: (cfg.telegramBotToken || '').trim(),
       defaultGroupId: (cfg.telegramDefaultGroupId || '').trim(),
+      suggestDrafts: cfg.telegramSuggestDrafts !== false,
+      autoCheck: Boolean(cfg.telegramAutoCheck),
     }
   }
 
@@ -133,6 +152,9 @@ export class TelegramBridgeService {
     this.lastError = ''
     void this.registerBotCommands(cfg.botToken)
     this.startReportTimer()
+    if (cfg.autoCheck) {
+      this.aiMessenger.startNotifyOnlyCheck()
+    }
     this.pollPromise = this.pollLoop().finally(() => {
       this.running = false
       this.pollPromise = null
@@ -145,6 +167,9 @@ export class TelegramBridgeService {
         { command: 'watch', description: '👁️ Mở / Đóng trực Messenger từng nick' },
         { command: 'unwatch', description: '⏹️ Đóng nhanh nick đang trực' },
         { command: 'check', description: '🔄 Kiểm tra tin nhắn mới ngay' },
+        { command: 'autocheck', description: '🔔 Bật/tắt tự báo tin mỗi ~30p (không tự rep)' },
+        { command: 'goiy', description: '💡 Bật/tắt AI chuyên gia soạn nháp + nút Gửi' },
+        { command: 'tuhoc', description: '🧬 Xem / xóa chiến thuật AI đã tự rút kinh nghiệm' },
         { command: 'stats', description: '📊 Báo cáo nhanh hôm nay' },
         { command: 'trangthai', description: '🏷️ Đổi trạng thái ứng viên (trong Topic)' },
         { command: 'hoc', description: '🧠 Reply câu đã gửi + /hoc để dạy AI' },
@@ -314,7 +339,8 @@ export class TelegramBridgeService {
     status: CandidatePipelineStatus,
     closingNote?: string,
   ): Promise<TelegramTopicBinding> {
-    const wasClosed = binding.pipelineStatus ? CLOSED_PIPELINE_STATUSES.has(binding.pipelineStatus) : false
+    const prevStatus = binding.pipelineStatus
+    const wasClosed = prevStatus ? CLOSED_PIPELINE_STATUSES.has(prevStatus) : false
     const updated: TelegramTopicBinding = { ...binding, pipelineStatus: status, pipelineUpdatedAt: Date.now() }
     for (const b of Object.values(this.store.getTelegramTopicBindings())) {
       if (b.chatId === binding.chatId && b.topicId === binding.topicId) {
@@ -340,11 +366,113 @@ export class TelegramBridgeService {
         await this.callApi(token, 'closeForumTopic', { chat_id: updated.chatId, message_thread_id: updated.topicId }).catch(() => {})
       }
     }
+    if (
+      prevStatus !== status &&
+      (status === 'interview' || status === 'hired' || status === 'rejected')
+    ) {
+      void this.triggerOutcomeReflection(token, updated, status).catch((err) =>
+        console.warn('[TelegramBridge] Outcome reflection error:', err?.message || err),
+      )
+    }
     return updated
+  }
+
+  private async triggerOutcomeReflection(
+    token: string,
+    binding: TelegramTopicBinding,
+    outcome: 'interview' | 'hired' | 'rejected',
+  ): Promise<void> {
+    if (!this.aiService) return
+    const dedupKey = `${binding.threadKey}|${outcome}`
+    if (this.reflectedOutcomes.has(dedupKey)) return
+    const config = this.store.getAiConfig()
+    const provider = config.provider || 'gemini'
+    const hasCreds = provider === 'custom' ? Boolean(config.customBaseUrl?.trim()) : Boolean(config.apiKey?.trim())
+    if (!hasCreds) return
+
+    const inbox = this.store.getAiInboxItems().find((x) => x.threadKey === binding.threadKey)
+    const messages = (inbox?.messages || [])
+      .filter((m) => m.text && m.text.trim().length > 0 && !m.text.startsWith('['))
+      .map((m) => ({ sender: m.sender, text: m.text.trim() }))
+    if (messages.length < 3) return
+
+    this.reflectedOutcomes.add(dedupKey)
+    if (this.reflectedOutcomes.size > 400) {
+      const oldest = this.reflectedOutcomes.values().next().value
+      if (oldest) this.reflectedOutcomes.delete(oldest)
+    }
+
+    const existingRules = this.store.getAiLearnedInsights().map((i) => i.rule)
+    const reflection = await this.aiService.reflectAndLearnFromConversation(
+      outcome,
+      binding.candidateName,
+      messages,
+      existingRules,
+      config,
+    )
+    if (!reflection.success || !reflection.shouldLearn || !reflection.rule || !reflection.kind) return
+
+    const saved = this.store.addAiLearnedInsight({
+      kind: reflection.kind,
+      rule: reflection.rule,
+      sourceCandidate: binding.candidateName,
+    })
+    if (!saved) return
+
+    const chatId = this.resolveBroadcastChatId(binding.accountId) || binding.chatId
+    const badge = PIPELINE_LABELS[outcome]
+    await this.sendMessage(
+      token,
+      chatId,
+      `🧬 AI vừa tự rút kinh nghiệm từ ca ${binding.candidateName} (${badge.emoji} ${badge.label}):\n"${saved.rule}"\n(Gõ /tuhoc để xem hoặc xóa bài học AI)`,
+    )
+  }
+
+  private async triggerOwnerEditLearning(
+    token: string,
+    binding: TelegramTopicBinding,
+    aiDraft: string,
+    ownerReply: string,
+  ): Promise<void> {
+    if (!this.aiService) return
+    const config = this.store.getAiConfig()
+    const provider = config.provider || 'gemini'
+    const hasCreds = provider === 'custom' ? Boolean(config.customBaseUrl?.trim()) : Boolean(config.apiKey?.trim())
+    if (!hasCreds) return
+
+    const inbox = this.store.getAiInboxItems().find((x) => x.threadKey === binding.threadKey)
+    const messages = (inbox?.messages || [])
+      .filter((m) => m.text && m.text.trim().length > 0)
+      .map((m) => ({ sender: m.sender, text: m.text.trim() }))
+    const existingRules = this.store.getAiLearnedInsights().map((i) => i.rule)
+    const learned = await this.aiService.learnFromOwnerEdit(
+      binding.candidateName,
+      messages,
+      aiDraft,
+      ownerReply,
+      existingRules,
+      config,
+    )
+    if (!learned.success || !learned.shouldLearn || !learned.rule || !learned.kind) return
+
+    const saved = this.store.addAiLearnedInsight({
+      kind: learned.kind,
+      rule: learned.rule,
+      sourceCandidate: binding.candidateName,
+    })
+    if (!saved) return
+
+    const chatId = this.resolveBroadcastChatId(binding.accountId) || binding.chatId
+    await this.sendMessage(
+      token,
+      chatId,
+      `🧬 AI tự nâng cấp từ cách bạn trả lời ${binding.candidateName}:\n"${saved.rule}"\n(Gõ /tuhoc để xem hoặc xóa bài học AI)`,
+    )
   }
 
   stop(): void {
     this.running = false
+    this.aiMessenger.stopNotifyOnlyCheck()
     if (this.reportTimer) {
       clearInterval(this.reportTimer)
       this.reportTimer = null
@@ -570,6 +698,7 @@ export class TelegramBridgeService {
       }
     }
 
+    const newIncomingTexts: string[] = []
     for (const msg of recentMsgs) {
       const cleanText = msg.text.trim()
       if (!cleanText) continue
@@ -610,6 +739,9 @@ export class TelegramBridgeService {
       if (sendRes.ok) {
         syncedSet.add(sig)
         newSigs.push(sig)
+        if (msg.sender === 'them') {
+          newIncomingTexts.push(cleanText)
+        }
       }
     }
 
@@ -619,6 +751,135 @@ export class TelegramBridgeService {
 
     if (newSigs.length > 0) {
       this.store.addTelegramSyncedSigs(newSigs)
+    }
+
+    if (newIncomingTexts.length > 0) {
+      const phones = extractVietnamesePhones(newIncomingTexts.join('\n'))
+      for (const phone of phones) {
+        const phoneKey = `${params.threadKey}|${phone}`
+        if (this.announcedPhones.has(phoneKey)) continue
+        this.announcedPhones.add(phoneKey)
+        if (this.announcedPhones.size > 500) {
+          const oldest = this.announcedPhones.values().next().value
+          if (oldest) this.announcedPhones.delete(oldest)
+        }
+        const alreadySaved = this.store
+          .getAiCareCandidates()
+          .some((c) => c.phone && c.phone.replace(/\D/g, '') === phone)
+        if (!alreadySaved) {
+          this.store.addAiCareCandidate({
+            name: params.candidateName || binding.candidateName,
+            phone,
+            facebookUrl: params.candidateProfileUrl || params.threadUrl,
+            channel: 'messenger',
+            stage: 'considering',
+            notes: 'Tự bắt SĐT từ hội thoại Messenger/Telegram',
+          })
+        }
+        await this.sendMessage(
+          botToken,
+          chatId,
+          `📞 Phát hiện SĐT ứng viên: ${phone}${alreadySaved ? '' : ' (đã tự lưu vào mục Chăm sóc UV)'}`,
+          binding.topicId,
+        )
+      }
+
+      const aiCfg = this.store.getAiConfig()
+      if (this.aiService && aiCfg.telegramSuggestDrafts !== false && !aiCfg.autoReplyMessages && !params.extraNote) {
+        const snapshotBinding = binding
+        void this.generateAndSendExpertDraft({
+          token: botToken,
+          binding: snapshotBinding,
+          candidateName: params.candidateName || snapshotBinding.candidateName,
+          messages: params.messages.slice(-12),
+        }).catch((err) => console.warn('[TelegramBridge] Expert draft error:', err?.message || err))
+      }
+    }
+  }
+
+  private async generateAndSendExpertDraft(params: {
+    token: string
+    binding: TelegramTopicBinding
+    candidateName: string
+    messages: Array<{ sender: 'them' | 'me'; text: string }>
+  }): Promise<void> {
+    if (!this.aiService) return
+    const { token, binding, candidateName, messages } = params
+    if (this.inFlightDraftThreads.has(binding.threadKey)) return
+    const latest = messages[messages.length - 1]
+    if (!latest || latest.sender !== 'them') return
+
+    const config = this.store.getAiConfig()
+    const provider = config.provider || 'gemini'
+    const hasCreds =
+      provider === 'custom'
+        ? Boolean(config.customBaseUrl?.trim())
+        : Boolean(config.apiKey?.trim())
+    const hasKnowledge =
+      (config.jobList || []).some((j) => j.trim().length > 0) ||
+      Boolean(config.jobsText?.trim()) ||
+      this.store.getAiFaqItems().length > 0
+    if (!hasCreds || !hasKnowledge) return
+
+    this.inFlightDraftThreads.add(binding.threadKey)
+    try {
+      const faqItems = this.store.getAiFaqItems()
+      const learnedInsights = this.store.getAiLearnedInsights()
+      const res = await this.aiService.generateMessengerReply(candidateName, messages, config, faqItems, learnedInsights)
+      if (!res.success) return
+
+      if (
+        res.suggestedStage === 'interview' &&
+        (!binding.pipelineStatus || binding.pipelineStatus === 'new' || binding.pipelineStatus === 'consulting')
+      ) {
+        await this.applyPipelineStatus(token, binding, 'interview')
+      }
+
+      if (res.canAnswer && res.reply) {
+        const draftId = `d_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`
+        this.pendingDrafts.set(draftId, {
+          id: draftId,
+          threadKey: binding.threadKey,
+          candidateName,
+          chatId: binding.chatId,
+          topicId: binding.topicId,
+          replyText: res.reply,
+          createdAt: Date.now(),
+        })
+        this.latestDraftByThread.set(binding.threadKey, { replyText: res.reply, createdAt: Date.now() })
+        if (this.latestDraftByThread.size > 200) {
+          const oldestThread = this.latestDraftByThread.keys().next().value
+          if (oldestThread) this.latestDraftByThread.delete(oldestThread)
+        }
+        if (this.pendingDrafts.size > 200) {
+          const oldestKey = this.pendingDrafts.keys().next().value
+          if (oldestKey) this.pendingDrafts.delete(oldestKey)
+        }
+        await this.sendMessage(
+          token,
+          binding.chatId,
+          `💡 Gợi ý AI Chuyên Gia:\n${res.reply}`,
+          binding.topicId,
+          undefined,
+          {
+            inline_keyboard: [
+              [
+                { text: '✅ Gửi câu này', callback_data: `dr:send:${draftId}` },
+                { text: '⏭️ Bỏ qua', callback_data: `dr:skip:${draftId}` },
+              ],
+            ],
+          },
+        )
+      } else if (res.reason) {
+        await this.sendMessage(
+          token,
+          binding.chatId,
+          `⚠️ AI chuyển Chủ xử lý: ${res.reason}\n(Hãy trả lời trực tiếp vào chủ đề này, rồi vuốt reply + /hoc để AI học nhé!)`,
+          binding.topicId,
+        )
+      }
+    } finally {
+      this.inFlightDraftThreads.delete(binding.threadKey)
     }
   }
 
@@ -746,6 +1007,88 @@ export class TelegramBridgeService {
       return
     }
 
+    if (text === '/goiy' || text.startsWith('/goiy@')) {
+      const current = this.store.getAiConfig().telegramSuggestDrafts !== false
+      const next = !current
+      this.store.updateAiConfig({ telegramSuggestDrafts: next })
+      await this.sendMessage(
+        token,
+        chatId,
+        next
+          ? '💡 Đã BẬT chế độ AI Chuyên Gia Soạn Nháp! Khi có tin nhắn mới từ ứng viên, AI sẽ soạn sẵn câu trả lời kèm nút [✅ Gửi câu này] để bạn duyệt trong 1 chạm.'
+          : '⚪ Đã TẮT chế độ AI Soạn Nháp trên Telegram (bạn tự gõ trả lời hoàn toàn).',
+        topicId,
+        msg.message_id,
+      )
+      return
+    }
+
+    if (text === '/autocheck' || text.startsWith('/autocheck@')) {
+      const current = Boolean(this.store.getAiConfig().telegramAutoCheck)
+      const next = !current
+      this.store.updateAiConfig({ telegramAutoCheck: next })
+      if (next) {
+        this.aiMessenger.startNotifyOnlyCheck()
+      } else {
+        this.aiMessenger.stopNotifyOnlyCheck()
+      }
+      await this.sendMessage(
+        token,
+        chatId,
+        next
+          ? '🔔 Đã BẬT tự động kiểm tra tin nhắn mới định kỳ (~25–30 phút/lần trong khung giờ hoạt động). Chỉ báo về Telegram cho bạn rep tay/duyệt nháp, KHÔNG cho AI tự gửi!'
+          : '⚪ Đã TẮT tự động kiểm tra tin nhắn định kỳ.',
+        topicId,
+        msg.message_id,
+      )
+      return
+    }
+
+    if (text === '/tuhoc' || text.startsWith('/tuhoc ') || text.startsWith('/tuhoc@')) {
+      const deleteMatch = text.match(/^\/tuhoc(?:@\S+)?\s+(?:xoa|del|delete)\s+(\d+)/i)
+      if (deleteMatch) {
+        const idx = parseInt(deleteMatch[1], 10)
+        const removed = this.store.removeAiLearnedInsightByIndex(idx)
+        await this.sendMessage(
+          token,
+          chatId,
+          removed
+            ? `🗑️ Đã xóa bài học #${idx}:\n"${removed.rule}"`
+            : `⚠️ Không tìm thấy bài học số ${idx}. Gõ /tuhoc để xem danh sách.`,
+          topicId,
+          msg.message_id,
+        )
+        return
+      }
+      const insights = this.store.getAiLearnedInsights()
+      if (insights.length === 0) {
+        await this.sendMessage(
+          token,
+          chatId,
+          '🧬 AI hiện đang dùng sẵn Bộ Bí Kíp Chuyên Gia KCN (10 tình huống nền) và sẽ tự rút thêm chiến thuật mới sau mỗi ca Hẹn PV / Đã đi làm / Từ chối hoặc khi bạn sửa nháp AI.',
+          topicId,
+          msg.message_id,
+        )
+        return
+      }
+      const kindEmoji: Record<'win' | 'avoid' | 'style', string> = {
+        win: '✅',
+        avoid: '🚫',
+        style: '🎯',
+      }
+      const lines = insights.map(
+        (item, i) => `${i + 1}. ${kindEmoji[item.kind]} ${item.rule}${item.sourceCandidate ? ` (${item.sourceCandidate})` : ''}`,
+      )
+      await this.sendMessage(
+        token,
+        chatId,
+        `🧬 Chiến thuật AI đã tự rút kinh nghiệm (${insights.length}/25):\n\n${lines.join('\n')}\n\nĐể xóa bài học không ưng, gõ: /tuhoc xoa <số>`,
+        topicId,
+        msg.message_id,
+      )
+      return
+    }
+
     if (text === '/help' || text.startsWith('/help@')) {
       await this.sendMessage(
         token,
@@ -755,6 +1098,9 @@ export class TelegramBridgeService {
           '• /watch — Bấm nút Mở / Đóng trực Messenger liên tục cho từng nick',
           '• /unwatch — Đóng nhanh nick đang trực Messenger',
           '• /check — Kiểm tra tin nhắn chưa đọc trên các nick chính ngay lập tức',
+          '• /autocheck — Bật/tắt tự kiểm tra tin mới mỗi ~30p (chỉ báo Telegram, không tự rep)',
+          '• /goiy — Bật/tắt AI Chuyên Gia soạn nháp + nút [✅ Gửi câu này] trong Topic',
+          '• /tuhoc — Xem các chiến thuật AI tự rút kinh nghiệm (/tuhoc xoa <số> để xóa)',
           '• /stats — Báo cáo nhanh hôm nay (tự gửi thêm 1 lần vào cuối ngày làm việc)',
           '• /trangthai — (trong Topic) Đổi trạng thái ứng viên: Mới / Đang tư vấn / Hẹn PV / Đã đi làm / Từ chối',
           '• /hoc — Vuốt reply vào câu bạn vừa gửi trong Topic và gõ /hoc để dạy AI',
@@ -854,6 +1200,17 @@ export class TelegramBridgeService {
       if (!binding.pipelineStatus || binding.pipelineStatus === 'new') {
         await this.applyPipelineStatus(token, binding, 'consulting')
       }
+
+      // Nếu Chủ bỏ qua nháp AI vừa gợi ý và tự gõ câu khác -> AI tự so sánh để cải thiện
+      const recentDraft = this.latestDraftByThread.get(binding.threadKey)
+      if (recentDraft) {
+        this.latestDraftByThread.delete(binding.threadKey)
+        if (Date.now() - recentDraft.createdAt <= 30 * 60_000) {
+          void this.triggerOwnerEditLearning(token, binding, recentDraft.replyText, text).catch((err) =>
+            console.warn('[TelegramBridge] Owner edit learning error:', err?.message || err),
+          )
+        }
+      }
     } else {
       await this.sendMessage(token, chatId, `❌ Gửi thất bại: ${sendRes.error || 'Lỗi không xác định'}`, topicId, msg.message_id)
     }
@@ -866,6 +1223,69 @@ export class TelegramBridgeService {
 
     const chatId = String(query.message.chat.id)
     const messageId = query.message.message_id
+
+    if (data.startsWith('dr:send:') || data.startsWith('dr:skip:')) {
+      const isSend = data.startsWith('dr:send:')
+      const draftId = data.slice(isSend ? 'dr:send:'.length : 'dr:skip:'.length)
+      const draft = this.pendingDrafts.get(draftId)
+      if (!draft) {
+        await this.callApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: 'ℹ️ Gợi ý này đã được xử lý hoặc hết hạn.',
+        }).catch(() => {})
+        return
+      }
+      if (!isSend) {
+        this.pendingDrafts.delete(draftId)
+        await this.callApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: '⏭️ Đã bỏ qua gợi ý AI — hãy nhắn câu trả lời của bạn vào chủ đề này nhé.',
+        }).catch(() => {})
+        return
+      }
+      this.pendingDrafts.delete(draftId)
+      this.latestDraftByThread.delete(draft.threadKey)
+      await this.callApi(token, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: `⏳ Đang gửi câu gợi ý sang Messenger cho ${draft.candidateName}...`,
+      }).catch(() => {})
+      const sendRes = await this.aiMessenger.sendDirectReplyFromMobile(draft.threadKey, draft.replyText)
+      if (sendRes.success) {
+        const sig = createHash('sha1')
+          .update(`${draft.threadKey}|${draft.chatId}|${draft.topicId}|me|${draft.replyText}`)
+          .digest('hex')
+          .slice(0, 16)
+        this.store.addTelegramSyncedSigs([sig])
+        const binding = this.store.findTelegramTopicByChatAndId(draft.chatId, draft.topicId)
+        if (binding && (!binding.pipelineStatus || binding.pipelineStatus === 'new')) {
+          await this.applyPipelineStatus(token, binding, 'consulting')
+        }
+        await this.callApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: `✅ Đã gửi sang Messenger cho ${draft.candidateName}:\n${draft.replyText}`,
+        }).catch(() => {})
+      } else {
+        this.pendingDrafts.set(draftId, draft)
+        await this.callApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: `❌ Gửi thất bại (${sendRes.error || 'Lỗi không xác định'}).\n\n💡 Gợi ý AI Chuyên Gia:\n${draft.replyText}`,
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: '🔄 Thử gửi lại', callback_data: `dr:send:${draftId}` },
+                { text: '⏭️ Bỏ qua', callback_data: `dr:skip:${draftId}` },
+              ],
+            ],
+          },
+        }).catch(() => {})
+      }
+      return
+    }
 
     if (data.startsWith('learn:')) {
       const learnId = data.slice('learn:'.length)

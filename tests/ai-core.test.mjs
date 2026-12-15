@@ -1,0 +1,117 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+const {
+  detectRegionScope,
+  humanizeVietnameseMessengerText,
+  sanitizeOutreachMessage,
+  sanitizeLearnedRule,
+  extractVietnamesePhones,
+  getTodayVietnamDateLabel,
+} = require('../dist-electron/services/ai.service.js')
+const { normalizeThreadKey } = require('../dist-electron/services/messenger/human-browser.utils.js')
+const { normalizeFacebookProfileLink } = require('../dist-electron/services/store.service.js')
+
+test('detectRegionScope classifies Ha Nam, remote provinces, and unknown regions accurately', () => {
+  assert.equal(detectRegionScope('Việc làm Hà Nam 24h', 'Em cần tìm việc hành chính ạ'), 'local_hanam')
+  assert.equal(detectRegionScope('Tuyển dụng KCN Đồng Văn', 'Nam 24t xin việc'), 'local_hanam')
+  assert.equal(detectRegionScope('Việc làm Thanh Hóa', 'Em nam 25t tìm việc làm ngay ạ'), 'remote_province')
+  assert.equal(detectRegionScope('Hội tìm việc Nghệ An - Hà Tĩnh', 'Cần tìm việc công nhân'), 'remote_province')
+  assert.equal(detectRegionScope('Việc làm Hòa Bình - Sơn La - Điện Biên', 'Tìm việc đi làm luôn'), 'remote_province')
+  // Remote group, but candidate explicitly asks for Dong Van - Ha Nam -> treat as local_hanam
+  assert.equal(
+    detectRegionScope('Việc làm Nghệ An', 'Em muốn tìm công ty ở KCN Đồng Văn Hà Nam ạ'),
+    'local_hanam',
+  )
+  assert.equal(detectRegionScope('Tìm việc làm phổ thông toàn quốc', 'Em đang cần tìm việc gấp'), 'unknown')
+})
+
+test('humanizeVietnameseMessengerText removes AI fingerprints cleanly', () => {
+  assert.equal(
+    humanizeVietnameseMessengerText('"**Chào anh** – bên em ở Đồng Văn — miễn phí KTX!!"'),
+    'Chào anh, bên em ở Đồng Văn, miễn phí KTX!',
+  )
+})
+
+test('sanitizeOutreachMessage blocks links/phones and enforces clean length bounds', () => {
+  assert.equal(sanitizeOutreachMessage('Chào anh'), undefined)
+  assert.equal(sanitizeOutreachMessage('Inbox Zalo 0987654321 nhé anh ơi'), undefined)
+  assert.equal(sanitizeOutreachMessage('Xem việc tại https://example.com nhé'), undefined)
+  assert.equal(sanitizeOutreachMessage('Nhắn qua zalo.me/0912345678 nhé chị'), undefined)
+
+  const longRemoteGreeting =
+    'Em chào anh ạ, bên em ở KCN Đồng Văn Hà Nam đang có cty thưởng cao, miễn phí ký túc điều hòa với xe đưa đón đi làm, không biết anh có đi xa được không ạ?'
+  assert.equal(sanitizeOutreachMessage(`"${longRemoteGreeting}"`), longRemoteGreeting)
+  assert.equal(
+    sanitizeOutreachMessage('Chào anh – bên em ở Đồng Văn — đang tuyển ạ'),
+    'Chào anh, bên em ở Đồng Văn, đang tuyển ạ',
+  )
+  assert.equal(sanitizeOutreachMessage('a'.repeat(245)), undefined)
+})
+
+test('extractVietnamesePhones extracts mobile numbers and ignores salaries, years, dates, and FB IDs', () => {
+  assert.deepEqual(
+    extractVietnamesePhones('SĐT em là 0987.654.321, hoặc số phụ +84 38-123-4567 và 0987654321 ạ'),
+    ['0987654321', '0381234567'],
+  )
+  assert.deepEqual(
+    extractVietnamesePhones('Lương 5.600.000đ thưởng 16.550.000đ sinh năm 1998 ngày 15/12/2026 ID 61593080375248'),
+    [],
+  )
+})
+
+test('getTodayVietnamDateLabel converts UTC timestamp to Vietnam UTC+7 date accurately', () => {
+  // 2026-12-15T18:30:00Z is 2026-12-16 01:30 in UTC+7 (Wednesday = Thứ Tư)
+  const label = getTodayVietnamDateLabel(new Date('2026-12-15T18:30:00Z'))
+  assert.equal(label, '16/12/2026 (Thứ Tư)')
+})
+
+test('normalizeThreadKey and normalizeFacebookProfileLink produce canonical keys', () => {
+  assert.equal(
+    normalizeThreadKey('https://web.facebook.com/messages/e2ee/t/904866952559583/?ref=notif'),
+    'https://www.facebook.com/messages/e2ee/t/904866952559583',
+  )
+  assert.equal(
+    normalizeFacebookProfileLink('https://www.facebook.com/groups/12345/user/61593228383840/?__cft__=abc'),
+    'https://www.facebook.com/profile.php?id=61593228383840',
+  )
+})
+
+test('initial-jobs.json seed file is valid and prioritizes Qisda and WNC', () => {
+  const seedPath = path.resolve('dist-electron/data/initial-jobs.json')
+  const jobs = JSON.parse(fs.readFileSync(seedPath, 'utf8'))
+  assert.equal(Array.isArray(jobs), true)
+  assert.equal(jobs.length, 4)
+  assert.match(jobs[0].title, /\[ƯU TIÊN\].*QISDA/i)
+  assert.match(jobs[1].title, /\[ƯU TIÊN\].*WNC/i)
+  for (const job of jobs) {
+    assert.ok(job.id && job.title && job.status === 'active')
+  }
+})
+
+test('sanitizeLearnedRule keeps tactical advice and rejects volatile money/phone/URL rules', () => {
+  const validRule =
+    'Khi ứng viên tỉnh xa băn khoăn về chi phí, nhấn mạnh KTX điều hòa miễn phí và xe đưa đón trước khi chốt lịch phỏng vấn.'
+  assert.equal(sanitizeLearnedRule(`- "${validRule}"`), validRule)
+  assert.equal(sanitizeLearnedRule('Luôn hứa thưởng 16.550.000đ cho mọi ứng viên mới'), undefined)
+  assert.equal(sanitizeLearnedRule('Cam kết thưởng 9 triệu khi làm đủ 6 tháng'), undefined)
+  assert.equal(sanitizeLearnedRule('Nhắn khách gọi số 0987654321 để đăng ký'), undefined)
+  assert.equal(sanitizeLearnedRule('Gửi link https://zalo.me/g/abc cho ứng viên'), undefined)
+  assert.equal(sanitizeLearnedRule('Quá ngắn'), undefined)
+})
+
+test('initial-faqs.json seed file is emitted and contains 10 expert KCN recruitment scenarios', () => {
+  const faqSeedPath = path.resolve('dist-electron/data/initial-faqs.json')
+  const faqs = JSON.parse(fs.readFileSync(faqSeedPath, 'utf8'))
+  assert.equal(Array.isArray(faqs), true)
+  assert.equal(faqs.length, 10)
+  for (const item of faqs) {
+    assert.ok(item.id && item.question && item.answer)
+    assert.equal(/[–—]/.test(item.answer), false)
+    assert.equal(/tuyệt đối miễn phí 100%|thu nhập thực nhận|quý ứng viên/i.test(item.answer), false)
+  }
+})
