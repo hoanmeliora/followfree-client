@@ -8,6 +8,7 @@ interface TelegramMessage {
   from?: { id: number; is_bot?: boolean; first_name?: string; username?: string }
   chat: { id: number; type: string; title?: string; is_forum?: boolean }
   text?: string
+  reply_to_message?: { message_id: number; text?: string }
 }
 
 interface TelegramCallbackQuery {
@@ -113,7 +114,9 @@ export class TelegramBridgeService {
     await this.callApi(token, 'setMyCommands', {
       commands: [
         { command: 'watch', description: '👁️ Mở / Đóng trực Messenger từng nick' },
+        { command: 'unwatch', description: '⏹️ Đóng nhanh nick đang trực' },
         { command: 'check', description: '🔄 Kiểm tra tin nhắn mới ngay' },
+        { command: 'hoc', description: '🧠 Reply câu đã gửi + /hoc để dạy AI' },
         { command: 'id', description: '🆔 Lấy Chat ID của nhóm hiện tại' },
         { command: 'help', description: 'ℹ️ Xem hướng dẫn các lệnh' },
       ],
@@ -499,8 +502,10 @@ export class TelegramBridgeService {
         chatId,
         [
           '📋 Danh sách lệnh FollowFree Bot:',
-          '• /watch — Bấm nút Mở / Đóng trực Messenger liên tục cho từng nick (báo tin mới tức thì, rep nhanh 2 giây)',
+          '• /watch — Bấm nút Mở / Đóng trực Messenger liên tục cho từng nick',
+          '• /unwatch — Đóng nhanh nick đang trực Messenger',
           '• /check — Kiểm tra tin nhắn chưa đọc trên các nick chính ngay lập tức',
+          '• /hoc — Vuốt reply vào câu bạn vừa gửi trong Topic và gõ /hoc để dạy AI',
           '• /id — Xem Chat ID của nhóm hiện tại',
           '• Nhắn trực tiếp vào từng Topic ứng viên để trả lời sang Messenger',
         ].join('\n'),
@@ -526,47 +531,58 @@ export class TelegramBridgeService {
       return
     }
 
+    if (text === '/hoc' || text.startsWith('/hoc@') || text === '/learn' || text.startsWith('/learn@')) {
+      const targetAnswer = (msg.reply_to_message?.text || '').trim()
+      if (!targetAnswer) {
+        await this.sendMessage(
+          token,
+          chatId,
+          '💡 Hãy vuốt trả lời (Reply) vào đúng câu bạn vừa nhắn cho ứng viên rồi gõ /hoc để AI học câu đó nhé!',
+          topicId,
+          msg.message_id,
+        )
+        return
+      }
+      const inboxItem = this.store.getAiInboxItems().find((x) => x.threadKey === binding.threadKey)
+      const recentCandidateQuestion =
+        (inboxItem?.messages || [])
+          .filter((m) => m.sender === 'them' && m.text.trim().length > 0 && !m.text.startsWith('['))
+          .slice(-2)
+          .map((m) => m.text.trim())
+          .join(' | ') ||
+        inboxItem?.lastMessage ||
+        `Câu hỏi từ ${binding.candidateName}`
+
+      this.store.addAiFaqItem({
+        question: recentCandidateQuestion.slice(0, 500),
+        answer: targetAnswer.slice(0, 1500),
+        source: 'learned',
+      })
+      await this.sendMessage(
+        token,
+        chatId,
+        `🧠 AI đã học vào Kho FAQ!\n• Hỏi: "${recentCandidateQuestion.slice(0, 100)}"\n• Đáp: "${targetAnswer.slice(0, 120)}"`,
+        topicId,
+        msg.message_id,
+      )
+      return
+    }
+
     const sendRes = await this.aiMessenger.sendDirectReplyFromMobile(binding.threadKey, text)
     if (sendRes.success) {
       const sig = createHash('sha1')
-        .update(`${binding.threadKey}|${chatId}|me|${text}`)
+        .update(`${binding.threadKey}|${chatId}|${topicId}|me|${text}`)
         .digest('hex')
         .slice(0, 16)
       this.store.addTelegramSyncedSigs([sig])
 
-      const inboxItem = this.store.getAiInboxItems().find((x) => x.threadKey === binding.threadKey)
-      const recentCandidateQuestion = (inboxItem?.messages || [])
-        .filter((m) => m.sender === 'them' && m.text.trim().length > 0 && !m.text.startsWith('['))
-        .slice(-2)
-        .map((m) => m.text.trim())
-        .join(' | ') || inboxItem?.lastMessage || ''
-
-      if (recentCandidateQuestion && text.length >= 4) {
-        const learnId = Math.random().toString(36).slice(2, 10)
-        this.store.saveTelegramPendingLearn({
-          id: learnId,
-          question: recentCandidateQuestion.slice(0, 500),
-          answer: text.slice(0, 1500),
-          candidateName: binding.candidateName,
-          createdAt: Date.now(),
-        })
-        await this.sendMessage(
-          token,
-          chatId,
-          `✅ Đã gửi sang Messenger cho ${binding.candidateName}.`,
-          topicId,
-          msg.message_id,
-          {
-            inline_keyboard: [
-              [
-                { text: '🧠 Cho AI học câu này', callback_data: `learn:${learnId}` },
-                { text: '⏭️ Bỏ qua', callback_data: `skip:${learnId}` },
-              ],
-            ],
-          },
-        )
-      } else {
-        await this.sendMessage(token, chatId, `✅ Đã gửi sang Messenger cho ${binding.candidateName}.`, topicId, msg.message_id)
+      const reactRes = await this.callApi(token, 'setMessageReaction', {
+        chat_id: chatId,
+        message_id: msg.message_id,
+        reaction: [{ type: 'emoji', emoji: '👍' }],
+      }).catch(() => ({ ok: false }))
+      if (!reactRes.ok) {
+        await this.sendMessage(token, chatId, '👍', topicId, msg.message_id)
       }
     } else {
       await this.sendMessage(token, chatId, `❌ Gửi thất bại: ${sendRes.error || 'Lỗi không xác định'}`, topicId, msg.message_id)
