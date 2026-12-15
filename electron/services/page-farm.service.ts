@@ -96,7 +96,6 @@ export class PageFarmService {
                     '--no-sandbox',
                     '--disable-setuid-sandbox',
                     '--disable-dev-shm-usage',
-                    '--disable-web-security',
                     ...(virtualIp ? [`--bind-address=${virtualIp}`] : [])
                 ],
                 viewport: { width: 1280, height: 720 }

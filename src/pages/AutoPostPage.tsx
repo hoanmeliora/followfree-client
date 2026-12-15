@@ -24,6 +24,10 @@ export default function AutoPostPage({ addLog, session }: Props) {
   const [isLoading, setIsLoading] = useState(false);
   const [isScheduleActive, setIsScheduleActive] = useState(false);
   const [isStopping, setIsStopping] = useState(false);
+  const [policyDraft, setPolicyDraft] = useState('');
+  const [policyType, setPolicyType] = useState<'post' | 'comment' | 'ad'>('post');
+  const [policyLoading, setPolicyLoading] = useState(false);
+  const [policyResult, setPolicyResult] = useState<any>(null);
 
   useEffect(() => {
     (window as any).electronAPI?.getAutoPostConfig().then((config: any) => {
@@ -163,6 +167,30 @@ export default function AutoPostPage({ addLog, session }: Props) {
     }
   };
 
+  const handlePolicyCheck = async () => {
+    if (!policyDraft.trim()) {
+      setPolicyResult({ error: 'Hãy nhập nội dung cần rà soát.' });
+      return;
+    }
+    setPolicyLoading(true);
+    setPolicyResult(null);
+    try {
+      const result = await window.electronAPI?.aiReviewFacebookPolicyContent?.({ content: policyDraft, contentType: policyType });
+      setPolicyResult(result?.success ? result : { error: result?.error || 'Không nhận được kết quả từ AI.' });
+    } catch (error: any) {
+      setPolicyResult({ error: error?.message || 'Không thể kết nối AI.' });
+    } finally {
+      setPolicyLoading(false);
+    }
+  };
+
+  const loadPostDraftForCheck = () => {
+    const draft = [content1, content2, content3].map((content) => content.trim()).filter(Boolean).join('\n\n--- Nội dung biến thể ---\n\n');
+    setPolicyDraft(draft);
+    setPolicyType('post');
+    setPolicyResult(null);
+  };
+
   const handleJoinListedGroups = async () => {
     const groups = groupIds.split('\n').map((g) => g.trim()).filter((g) => g && g !== '[NHÓM_ĐÃ_THAM_GIA]')
     if (!groups.length) {
@@ -203,6 +231,48 @@ export default function AutoPostPage({ addLog, session }: Props) {
         background: 'var(--bg-card)', padding: '30px', borderRadius: 'var(--radius)', 
         border: '1px solid var(--border)', boxShadow: '0 10px 30px rgba(0,0,0,0.5)'
       }}>
+
+        <section style={{ display: 'flex', flexDirection: 'column', gap: '10px', padding: '16px', borderRadius: '10px', border: '1px solid rgba(99, 102, 241, 0.35)', background: 'rgba(99, 102, 241, 0.08)' }}>
+          <div>
+            <strong style={{ color: 'var(--text-primary)' }}>🛡️ AI kiểm tra vi phạm chính sách</strong>
+            <div style={{ marginTop: '4px', color: 'var(--text-muted)', fontSize: '12px' }}>Rà soát văn bản theo hướng dẫn Meta và nhận cảnh báo/gợi ý chỉnh sửa trước khi sử dụng.</div>
+          </div>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <select value={policyType} onChange={(e) => setPolicyType(e.target.value as 'post' | 'comment' | 'ad')} style={{ padding: '9px 10px', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)' }}>
+              <option value="post">Bài viết</option>
+              <option value="comment">Bình luận</option>
+              <option value="ad">Nội dung quảng cáo</option>
+            </select>
+            <button type="button" onClick={loadPostDraftForCheck} disabled={!content1.trim() && !content2.trim() && !content3.trim()} style={{ padding: '9px 12px', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)', cursor: 'pointer' }}>
+              Lấy nội dung bài đăng
+            </button>
+            <button type="button" onClick={() => { setPolicyDraft(''); setPolicyResult(null); }} style={{ padding: '9px 12px', borderRadius: '6px', border: '1px solid var(--border)', background: 'var(--bg-primary)', color: 'var(--text-primary)', cursor: 'pointer' }}>
+              Xóa nội dung
+            </button>
+          </div>
+          <textarea rows={4} maxLength={12000} value={policyDraft} onChange={(e) => { setPolicyDraft(e.target.value); setPolicyResult(null); }} placeholder="Dán bài viết, bình luận hoặc nội dung quảng cáo cần kiểm tra…" style={{ width: '100%', padding: '12px 14px', background: 'var(--bg-primary)', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', color: 'var(--text-primary)', fontSize: '14px', outline: 'none', resize: 'vertical' }} />
+          <button type="button" onClick={() => void handlePolicyCheck()} disabled={policyLoading || !policyDraft.trim()} className="ai-btn-secondary" style={{ alignSelf: 'flex-start', opacity: policyLoading || !policyDraft.trim() ? 0.6 : 1 }}>
+            {policyLoading ? 'AI đang rà soát…' : '🤖 AI kiểm tra nội dung'}
+          </button>
+          {policyResult?.error && <div role="alert" style={{ color: '#fca5a5', fontSize: '13px' }}>{policyResult.error}</div>}
+          {policyResult?.success && (
+            <div style={{ borderRadius: '8px', padding: '12px', background: 'var(--bg-primary)', border: `1px solid ${policyResult.risk === 'high' ? 'rgba(239,68,68,.6)' : policyResult.risk === 'medium' ? 'rgba(245,158,11,.6)' : 'rgba(34,211,160,.45)'}` }}>
+              <strong style={{ color: policyResult.risk === 'high' ? '#fca5a5' : policyResult.risk === 'medium' ? '#fcd34d' : '#6ee7b7' }}>
+                {policyResult.risk === 'high' ? 'Rủi ro cao' : policyResult.risk === 'medium' ? 'Cần xem lại' : 'Chưa thấy rủi ro rõ ràng'}
+              </strong>
+              <p style={{ margin: '6px 0 10px', color: 'var(--text-primary)', fontSize: '13px' }}>{policyResult.summary}</p>
+              {policyResult.issues?.map((issue: any, index: number) => (
+                <div key={`${issue.policyArea}-${index}`} style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px solid var(--border)', fontSize: '12px', color: 'var(--text-secondary)' }}>
+                  <strong>{issue.policyArea} · {issue.severity === 'high' ? 'cao' : issue.severity === 'medium' ? 'vừa' : 'thấp'}</strong>
+                  {issue.evidence && <div style={{ marginTop: '3px', color: 'var(--text-primary)' }}>“{issue.evidence}”</div>}
+                  {issue.reason && <div style={{ marginTop: '3px' }}>{issue.reason}</div>}
+                  {issue.suggestion && <div style={{ marginTop: '3px', color: '#a7f3d0' }}>Gợi ý: {issue.suggestion}</div>}
+                </div>
+              ))}
+              <small style={{ display: 'block', marginTop: '10px', color: 'var(--text-muted)' }}>Kết quả AI chỉ mang tính tham khảo; không bảo đảm Meta sẽ duyệt. Công cụ chỉ phân tích văn bản, chưa đánh giá ảnh/video, đối tượng nhắm mục tiêu hoặc trang đích.</small>
+            </div>
+          )}
+        </section>
         
         {/* Toggle Mode */}
         <div style={{ display: 'flex', gap: '10px', background: 'var(--bg-primary)', padding: '6px', borderRadius: 'var(--radius-sm)' }}>

@@ -119,6 +119,10 @@ declare global {
       aiGetConfig: () => Promise<any>
       aiSaveConfig: (config: any) => Promise<{ success: boolean; error?: string }>
       aiGenerateLeadComment: (data: { postContent: string; authorName: string }) => Promise<{ success: boolean; comment?: string; error?: string }>
+      aiReviewFacebookPolicyContent: (data: { content: string; contentType: 'post' | 'comment' | 'ad' }) => Promise<{
+        success: boolean; risk?: 'low' | 'medium' | 'high'; summary?: string; error?: string
+        issues?: Array<{ policyArea: string; severity: 'low' | 'medium' | 'high'; evidence: string; reason: string; suggestion: string }>
+      }>
       aiListModels?: (config: any) => Promise<{ success: boolean; models: Array<{ id: string; label: string }>; error?: string }>
       aiTestConnection?: (config: any) => Promise<{ success: boolean; usedModel?: string; reply?: string; error?: string }>
       aiGetVerdicts?: () => Promise<any[]>

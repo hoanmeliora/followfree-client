@@ -279,8 +279,7 @@ export class AutoRegService {
             args: [
                 '--no-sandbox',
                 '--disable-setuid-sandbox',
-                '--disable-dev-shm-usage',
-                '--disable-web-security'
+                '--disable-dev-shm-usage'
             ]
         });
 

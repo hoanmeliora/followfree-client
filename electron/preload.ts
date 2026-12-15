@@ -99,6 +99,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   aiSaveConfig: (config: any) => ipcRenderer.invoke('ai:saveConfig', config),
   aiGenerateLeadComment: (data: { postContent: string; authorName: string }) =>
     ipcRenderer.invoke('ai:generateLeadComment', data),
+  aiReviewFacebookPolicyContent: (data: { content: string; contentType: 'post' | 'comment' | 'ad' }) =>
+    ipcRenderer.invoke('ai:reviewFacebookPolicyContent', data),
   aiListModels: (config: any) => ipcRenderer.invoke('ai:listModels', config),
   aiTestConnection: (config: any) => ipcRenderer.invoke('ai:testConnection', config),
   aiStartAutomation: () => ipcRenderer.invoke('ai:startAutomation'),

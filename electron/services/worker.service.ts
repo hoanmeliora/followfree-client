@@ -1239,7 +1239,6 @@ export class WorkerService {
       '--disable-setuid-sandbox',
       '--test-type',
       '--disable-dev-shm-usage',
-      '--disable-web-security',
       '--disable-blink-features=AutomationControlled',
       '--disk-cache-size=20000000',
       '--js-flags=--max-old-space-size=2048',

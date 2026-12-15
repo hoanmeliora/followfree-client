@@ -137,9 +137,12 @@ function createWindow() {
     }
   })
 
-  // Thoát hẳn phần mềm khi bấm X
+  // Thoát hẳn phần mềm khi bấm X (không chạy ngầm nữa)
   mainWindow.on('close', () => {
     isQuitting = true
+    aiMessengerServiceRef?.stop()
+    void workerService?.scanner.stop().catch(() => {})
+    void workerService?.cleanupOnShutdown().catch(() => {})
   })
 }
 
@@ -159,7 +162,9 @@ function createTray() {
       label: 'Thoát',
       click: () => {
         isQuitting = true
-        workerService?.stop()
+        aiMessengerServiceRef?.stop()
+        void workerService?.scanner.stop().catch(() => {})
+        void workerService?.cleanupOnShutdown().catch(() => {})
         app.quit()
       },
     },
@@ -1015,6 +1020,10 @@ function setupIpcHandlers(
     const aiConfig = storeService.getAiConfig()
     return await aiService.generateLeadComment(postContent, authorName, aiConfig)
   })
+  ipcMain.handle('ai:reviewFacebookPolicyContent', async (_e, { content, contentType }) => {
+    const aiConfig = storeService.getAiConfig()
+    return await aiService.reviewFacebookPolicyContent(content, contentType, aiConfig)
+  })
   ipcMain.handle('ai:listModels', async (_e, config) => await aiService.listModels(config))
   ipcMain.handle('ai:testConnection', async (_e, config) => await aiService.testConnection(config))
   ipcMain.handle('ai:startAutomation', async () => aiMessengerService.start())
@@ -1428,7 +1437,13 @@ function setupIpcHandlers(
     else mainWindow?.maximize()
   })
   ipcMain.on('window:hide', () => mainWindow?.hide())
-  ipcMain.on('window:close', () => mainWindow?.hide())
+  ipcMain.on('window:close', () => {
+    isQuitting = true
+    aiMessengerServiceRef?.stop()
+    void workerService?.scanner.stop().catch(() => {})
+    void workerService?.cleanupOnShutdown().catch(() => {})
+    app.quit()
+  })
 }
 
 // ================================================================
@@ -1542,15 +1557,17 @@ app.whenReady().then(async () => {
     // Đã bỏ tính năng auto-start worker theo yêu cầu của user
   }
 
-  // Tự động khởi động cùng hệ điều hành (chạy ngầm)
+  // Tắt tự khởi động ngầm cùng hệ điều hành: chỉ chạy nhiệm vụ khi người dùng mở app
   app.setLoginItemSettings({
-    openAtLogin: true,
-    args: ['--hidden'], // Windows
+    openAtLogin: false,
   })
 })
 
 app.on('window-all-closed', () => {
-  // Không thoát khi đóng cửa sổ (vì còn Tray)
+  aiMessengerServiceRef?.stop()
+  void workerService?.scanner.stop().catch(() => {})
+  void workerService?.cleanupOnShutdown().catch(() => {})
+  app.quit()
 })
 
 app.on('activate', () => {
@@ -1558,7 +1575,10 @@ app.on('activate', () => {
 })
 
 app.on('before-quit', () => {
-  void workerService?.cleanupOnShutdown()
+  isQuitting = true
+  aiMessengerServiceRef?.stop()
+  void workerService?.scanner.stop().catch(() => {})
+  void workerService?.cleanupOnShutdown().catch(() => {})
 })
 
 // removed app.isQuitting declaration
