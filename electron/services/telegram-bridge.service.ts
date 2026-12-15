@@ -10,9 +10,17 @@ interface TelegramMessage {
   text?: string
 }
 
+interface TelegramCallbackQuery {
+  id: string
+  from?: { id: number; is_bot?: boolean; first_name?: string }
+  message?: TelegramMessage
+  data?: string
+}
+
 interface TelegramUpdate {
   update_id: number
   message?: TelegramMessage
+  callback_query?: TelegramCallbackQuery
 }
 
 function sleep(ms: number): Promise<void> {
@@ -94,10 +102,22 @@ export class TelegramBridgeService {
     if (this.running) return
     this.running = true
     this.lastError = ''
+    void this.registerBotCommands(cfg.botToken)
     this.pollPromise = this.pollLoop().finally(() => {
       this.running = false
       this.pollPromise = null
     })
+  }
+
+  private async registerBotCommands(token: string): Promise<void> {
+    await this.callApi(token, 'setMyCommands', {
+      commands: [
+        { command: 'watch', description: '👁️ Mở / Đóng trực Messenger từng nick' },
+        { command: 'check', description: '🔄 Kiểm tra tin nhắn mới ngay' },
+        { command: 'id', description: '🆔 Lấy Chat ID của nhóm hiện tại' },
+        { command: 'help', description: 'ℹ️ Xem hướng dẫn các lệnh' },
+      ],
+    }).catch(() => {})
   }
 
   stop(): void {
@@ -120,13 +140,14 @@ export class TelegramBridgeService {
     return allAccounts.some((acc) => acc.telegramGroupId && String(acc.telegramGroupId.trim()) === String(chatId))
   }
 
-  private async sendMessage(
+  private async sendMessageDetailed(
     token: string,
     chatId: string,
     text: string,
     topicId?: number,
     replyToMessageId?: number,
-  ): Promise<boolean> {
+    replyMarkup?: Record<string, unknown>,
+  ): Promise<{ ok: boolean; description?: string }> {
     const payload: Record<string, unknown> = {
       chat_id: chatId,
       text: text.slice(0, 4000),
@@ -138,8 +159,69 @@ export class TelegramBridgeService {
     if (replyToMessageId) {
       payload.reply_to_message_id = replyToMessageId
     }
-    const res = await this.callApi(token, 'sendMessage', payload).catch(() => ({ ok: false }))
-    return Boolean(res.ok)
+    if (replyMarkup) {
+      payload.reply_markup = replyMarkup
+    }
+    const res = await this.callApi(token, 'sendMessage', payload).catch((err: any) => ({
+      ok: false,
+      description: err?.message || 'Network error',
+    }))
+    return { ok: Boolean(res.ok), description: res.description }
+  }
+
+  private async sendMessage(
+    token: string,
+    chatId: string,
+    text: string,
+    topicId?: number,
+    replyToMessageId?: number,
+    replyMarkup?: Record<string, unknown>,
+  ): Promise<boolean> {
+    const res = await this.sendMessageDetailed(token, chatId, text, topicId, replyToMessageId, replyMarkup)
+    return res.ok
+  }
+
+  private async createTopicAndIntro(params: {
+    token: string
+    chatId: string
+    topicTitle: string
+    threadKey: string
+    threadUrl: string
+    candidateProfileUrl?: string
+    presenceStatus?: string
+    accountId: string
+    accountLabel: string
+    candidateName: string
+  }) {
+    const createRes = await this.callApi<{ message_thread_id: number }>(params.token, 'createForumTopic', {
+      chat_id: params.chatId,
+      name: params.topicTitle,
+    }).catch((err: any) => ({ ok: false, result: undefined, description: err?.message }))
+
+    const topicId = createRes.ok && createRes.result?.message_thread_id ? createRes.result.message_thread_id : 0
+    if (!createRes.ok && createRes.description) {
+      this.lastError = `Group ${params.chatId}: ${createRes.description}`
+    }
+    const binding = {
+      threadKey: params.threadKey,
+      chatId: params.chatId,
+      topicId,
+      accountId: params.accountId,
+      threadUrl: params.threadUrl,
+      candidateName: params.candidateName,
+      updatedAt: Date.now(),
+    }
+    this.store.saveTelegramTopicBinding(binding)
+
+    const statusLine = params.presenceStatus ? `\n📡 Trạng thái: ${params.presenceStatus}` : ''
+    const profileLine = params.candidateProfileUrl ? `\n👤 Link Facebook: ${params.candidateProfileUrl}` : ''
+    const messengerLine = `\n🔗 Messenger: ${params.threadUrl}`
+    const intro =
+      topicId > 0
+        ? `💬 Hội thoại với ${params.candidateName} (Nick: ${params.accountLabel})${statusLine}${profileLine}${messengerLine}\nTrả lời trực tiếp vào chủ đề này để máy tính gửi sang Messenger.`
+        : `💬 [${params.candidateName} · Nick: ${params.accountLabel}]${statusLine}${profileLine}${messengerLine}\n(Hãy bật Topics/Chủ đề trong Group để tách riêng từng người)`
+    await this.sendMessageDetailed(params.token, params.chatId, intro, topicId)
+    return binding
   }
 
   /**
@@ -148,6 +230,8 @@ export class TelegramBridgeService {
   async syncThreadMessages(params: {
     threadKey: string
     threadUrl: string
+    candidateProfileUrl?: string
+    presenceStatus?: string
     accountId: string
     accountLabel: string
     candidateName: string
@@ -161,38 +245,55 @@ export class TelegramBridgeService {
     const chatId = (account?.telegramGroupId || defaultGroupId || '').trim()
     if (!chatId) return
 
+    const usingOwnGroup = Boolean(account?.telegramGroupId && account.telegramGroupId.trim() === chatId)
+    const rawTopicTitle = usingOwnGroup
+      ? params.candidateName || 'Ứng viên'
+      : `${params.candidateName || 'Ứng viên'} · ${params.accountLabel}`
+    const topicTitle = rawTopicTitle.slice(0, 120)
+
     let binding = this.store.getTelegramTopicBinding(params.threadKey)
     if (!binding || binding.chatId !== chatId) {
-      const usingOwnGroup = Boolean(account?.telegramGroupId && account.telegramGroupId.trim() === chatId)
-      const rawTopicTitle = usingOwnGroup
-        ? params.candidateName || 'Ứng viên'
-        : `${params.candidateName || 'Ứng viên'} · ${params.accountLabel}`
-      const topicTitle = rawTopicTitle.slice(0, 120)
-      const createRes = await this.callApi<{ message_thread_id: number }>(botToken, 'createForumTopic', {
-        chat_id: chatId,
-        name: topicTitle,
-      }).catch((err: any) => ({ ok: false, result: undefined, description: err?.message }))
-
-      const topicId = createRes.ok && createRes.result?.message_thread_id ? createRes.result.message_thread_id : 0
-      if (!createRes.ok && createRes.description) {
-        this.lastError = `Group ${chatId}: ${createRes.description}`
-      }
-      binding = {
-        threadKey: params.threadKey,
+      binding = await this.createTopicAndIntro({
+        token: botToken,
         chatId,
-        topicId,
-        accountId: params.accountId,
+        topicTitle,
+        threadKey: params.threadKey,
         threadUrl: params.threadUrl,
+        candidateProfileUrl: params.candidateProfileUrl,
+        presenceStatus: params.presenceStatus,
+        accountId: params.accountId,
+        accountLabel: params.accountLabel,
         candidateName: params.candidateName,
-        updatedAt: Date.now(),
+      })
+    } else if (
+      binding.topicId > 0 &&
+      params.candidateName &&
+      params.candidateName !== 'Ứng viên' &&
+      binding.candidateName !== params.candidateName
+    ) {
+      const editRes = await this.callApi(botToken, 'editForumTopic', {
+        chat_id: chatId,
+        message_thread_id: binding.topicId,
+        name: topicTitle,
+      }).catch((err: any) => ({ ok: false, description: err?.message }))
+      if (!editRes.ok && /thread not found|topic.*deleted|topic_id_invalid/i.test(editRes.description || '')) {
+        binding = await this.createTopicAndIntro({
+          token: botToken,
+          chatId,
+          topicTitle,
+          threadKey: params.threadKey,
+          threadUrl: params.threadUrl,
+          candidateProfileUrl: params.candidateProfileUrl,
+          presenceStatus: params.presenceStatus,
+          accountId: params.accountId,
+          accountLabel: params.accountLabel,
+          candidateName: params.candidateName,
+        })
+      } else {
+        binding.candidateName = params.candidateName
+        binding.updatedAt = Date.now()
+        this.store.saveTelegramTopicBinding(binding)
       }
-      this.store.saveTelegramTopicBinding(binding)
-
-      const intro =
-        topicId > 0
-          ? `💬 Hội thoại với ${params.candidateName} (Nick: ${params.accountLabel})\nTrả lời trực tiếp vào chủ đề này để máy tính gửi sang Messenger.`
-          : `💬 [${params.candidateName} · Nick: ${params.accountLabel}] (Hãy bật Topics/Chủ đề trong Group để tách riêng từng người)`
-      await this.sendMessage(botToken, chatId, intro, topicId)
     }
 
     const syncedSet = new Set(this.store.getTelegramSyncedSigs())
@@ -202,23 +303,47 @@ export class TelegramBridgeService {
     for (const msg of recentMsgs) {
       const cleanText = msg.text.trim()
       if (!cleanText) continue
-      const sig = createHash('sha1')
-        .update(`${params.threadKey}|${chatId}|${msg.sender}|${cleanText}`)
+      let sig = createHash('sha1')
+        .update(`${params.threadKey}|${chatId}|${binding.topicId}|${msg.sender}|${cleanText}`)
         .digest('hex')
         .slice(0, 16)
       if (syncedSet.has(sig)) continue
 
-      const prefix =
-        binding.topicId > 0
-          ? msg.sender === 'me'
-            ? `🤖 ${params.accountLabel}:`
-            : `👤 ${params.candidateName}:`
-          : msg.sender === 'me'
-            ? `🤖 [${params.accountLabel} → ${params.candidateName}]:`
-            : `👤 [${params.candidateName} → ${params.accountLabel}]:`
+      const buildLine = (topicIdVal: number) => {
+        const prefix =
+          topicIdVal > 0
+            ? msg.sender === 'me'
+              ? `🤖 ${params.accountLabel}:`
+              : `👤 ${params.candidateName}:`
+            : msg.sender === 'me'
+              ? `🤖 [${params.accountLabel} → ${params.candidateName}]:`
+              : `👤 [${params.candidateName} → ${params.accountLabel}]:`
+        const presenceTag = msg.sender === 'them' && params.presenceStatus ? `\n(${params.presenceStatus})` : ''
+        return `${prefix}\n${cleanText}${presenceTag}`
+      }
 
-      const ok = await this.sendMessage(botToken, chatId, `${prefix}\n${cleanText}`, binding.topicId)
-      if (ok) {
+      let sendRes = await this.sendMessageDetailed(botToken, chatId, buildLine(binding.topicId), binding.topicId)
+      if (!sendRes.ok && binding.topicId > 0 && /thread not found|topic.*deleted|topic_id_invalid/i.test(sendRes.description || '')) {
+        binding = await this.createTopicAndIntro({
+          token: botToken,
+          chatId,
+          topicTitle,
+          threadKey: params.threadKey,
+          threadUrl: params.threadUrl,
+          candidateProfileUrl: params.candidateProfileUrl,
+          presenceStatus: params.presenceStatus,
+          accountId: params.accountId,
+          accountLabel: params.accountLabel,
+          candidateName: params.candidateName,
+        })
+        sig = createHash('sha1')
+          .update(`${params.threadKey}|${chatId}|${binding.topicId}|${msg.sender}|${cleanText}`)
+          .digest('hex')
+          .slice(0, 16)
+        sendRes = await this.sendMessageDetailed(botToken, chatId, buildLine(binding.topicId), binding.topicId)
+      }
+
+      if (sendRes.ok) {
         syncedSet.add(sig)
         newSigs.push(sig)
       }
@@ -248,7 +373,7 @@ export class TelegramBridgeService {
           {
             offset,
             timeout: 25,
-            allowed_updates: ['message'],
+            allowed_updates: ['message', 'callback_query'],
           },
           this.abortController.signal,
         )
@@ -268,6 +393,9 @@ export class TelegramBridgeService {
           }
           if (upd.message) {
             await this.handleIncomingTelegramMessage(botToken, upd.message)
+          }
+          if (upd.callback_query) {
+            await this.handleCallbackQuery(botToken, upd.callback_query)
           }
         }
       } catch (err: any) {
@@ -312,11 +440,35 @@ export class TelegramBridgeService {
     }
 
     if (text === '/check' || text.startsWith('/check@')) {
+      await this.sendMessage(token, chatId, '⏳ Đang mở Messenger kiểm tra các nick chính, đợi vài giây...', topicId, msg.message_id)
       const res = await this.aiMessenger.triggerReplyCheckNow()
       await this.sendMessage(
         token,
         chatId,
-        res.success ? '🔄 Đã kích hoạt kiểm tra tin nhắn mới trên các nick chính!' : `⚠️ ${res.error || 'Chưa chạy được.'}`,
+        res.success ? `✅ ${res.summary || 'Đã kiểm tra xong!'}` : `⚠️ ${res.error || 'Chưa chạy được.'}`,
+        topicId,
+        msg.message_id,
+      )
+      return
+    }
+
+    if (text === '/watch' || text.startsWith('/watch@') || text === '/unwatch' || text.startsWith('/unwatch@')) {
+      const panel = this.buildWatchPanel()
+      await this.sendMessage(token, chatId, panel.text, topicId, msg.message_id, panel.replyMarkup)
+      return
+    }
+
+    if (text === '/help' || text.startsWith('/help@')) {
+      await this.sendMessage(
+        token,
+        chatId,
+        [
+          '📋 Danh sách lệnh FollowFree Bot:',
+          '• /watch — Bấm nút Mở / Đóng trực Messenger liên tục cho từng nick (báo tin mới tức thì, rep nhanh 2 giây)',
+          '• /check — Kiểm tra tin nhắn chưa đọc trên các nick chính ngay lập tức',
+          '• /id — Xem Chat ID của nhóm hiện tại',
+          '• Nhắn trực tiếp vào từng Topic ứng viên để trả lời sang Messenger',
+        ].join('\n'),
         topicId,
         msg.message_id,
       )
@@ -346,9 +498,140 @@ export class TelegramBridgeService {
         .digest('hex')
         .slice(0, 16)
       this.store.addTelegramSyncedSigs([sig])
-      await this.sendMessage(token, chatId, `✅ Đã gửi sang Messenger cho ${binding.candidateName}.`, topicId, msg.message_id)
+
+      const inboxItem = this.store.getAiInboxItems().find((x) => x.threadKey === binding.threadKey)
+      const recentCandidateQuestion = (inboxItem?.messages || [])
+        .filter((m) => m.sender === 'them' && m.text.trim().length > 0 && !m.text.startsWith('['))
+        .slice(-2)
+        .map((m) => m.text.trim())
+        .join(' | ') || inboxItem?.lastMessage || ''
+
+      if (recentCandidateQuestion && text.length >= 4) {
+        const learnId = Math.random().toString(36).slice(2, 10)
+        this.store.saveTelegramPendingLearn({
+          id: learnId,
+          question: recentCandidateQuestion.slice(0, 500),
+          answer: text.slice(0, 1500),
+          candidateName: binding.candidateName,
+          createdAt: Date.now(),
+        })
+        await this.sendMessage(
+          token,
+          chatId,
+          `✅ Đã gửi sang Messenger cho ${binding.candidateName}.`,
+          topicId,
+          msg.message_id,
+          {
+            inline_keyboard: [
+              [
+                { text: '🧠 Cho AI học câu này', callback_data: `learn:${learnId}` },
+                { text: '⏭️ Bỏ qua', callback_data: `skip:${learnId}` },
+              ],
+            ],
+          },
+        )
+      } else {
+        await this.sendMessage(token, chatId, `✅ Đã gửi sang Messenger cho ${binding.candidateName}.`, topicId, msg.message_id)
+      }
     } else {
       await this.sendMessage(token, chatId, `❌ Gửi thất bại: ${sendRes.error || 'Lỗi không xác định'}`, topicId, msg.message_id)
+    }
+  }
+
+  private async handleCallbackQuery(token: string, query: TelegramCallbackQuery): Promise<void> {
+    const data = (query.data || '').trim()
+    await this.callApi(token, 'answerCallbackQuery', { callback_query_id: query.id }).catch(() => {})
+    if (!query.message) return
+
+    const chatId = String(query.message.chat.id)
+    const messageId = query.message.message_id
+
+    if (data.startsWith('learn:')) {
+      const learnId = data.slice('learn:'.length)
+      const item = this.store.popTelegramPendingLearn(learnId)
+      if (!item) {
+        await this.callApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: 'ℹ️ Mục này đã được xử lý trước đó.',
+        }).catch(() => {})
+        return
+      }
+      this.store.addAiFaqItem({
+        question: item.question,
+        answer: item.answer,
+        source: 'learned',
+      })
+      await this.callApi(token, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: `✅ Đã gửi cho ${item.candidateName} & 🧠 AI đã học vào Kho FAQ!\n• Hỏi: "${item.question.slice(0, 100)}"\n• Đáp: "${item.answer.slice(0, 120)}"`,
+      }).catch(() => {})
+      return
+    }
+
+    if (data.startsWith('skip:')) {
+      const learnId = data.slice('skip:'.length)
+      const item = this.store.popTelegramPendingLearn(learnId)
+      await this.callApi(token, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: `✅ Đã gửi cho ${item?.candidateName || 'ứng viên'} (AI không học câu này).`,
+      }).catch(() => {})
+      return
+    }
+
+    if (data.startsWith('watch:') || data.startsWith('unwatch:')) {
+      const isStart = data.startsWith('watch:')
+      const accId = data.slice(isStart ? 'watch:'.length : 'unwatch:'.length)
+      if (isStart) {
+        await this.callApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: '⏳ Đang mở trình duyệt trực Messenger...',
+        }).catch(() => {})
+        const res = await this.aiMessenger.startWatchAccount(accId)
+        const panel = this.buildWatchPanel(res.success ? `🟢 Đã mở trực Messenger cho ${res.accountName}!` : `⚠️ ${res.error}`)
+        await this.callApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: panel.text,
+          reply_markup: panel.replyMarkup,
+        }).catch(() => {})
+      } else {
+        const res = await this.aiMessenger.stopWatchAccount(accId)
+        const panel = this.buildWatchPanel(`⚪ Đã đóng trực Messenger của ${res.accountName}.`)
+        await this.callApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: panel.text,
+          reply_markup: panel.replyMarkup,
+        }).catch(() => {})
+      }
+    }
+  }
+
+  private buildWatchPanel(statusBanner?: string): { text: string; replyMarkup?: Record<string, unknown> } {
+    const accounts = this.store.getAiAccounts().filter((a) => (a.platform || '').toUpperCase() === 'FACEBOOK' && a.status === 'ACTIVE')
+    if (accounts.length === 0) {
+      return { text: '⚠️ Chưa có nick Facebook chính nào đang ACTIVE trong mục Trợ lý AI FB.' }
+    }
+    const watched = new Set(this.aiMessenger.getWatchedAccountIds())
+    const keyboard = accounts.map((acc) => {
+      const name = acc.displayName || acc.username
+      const isOn = watched.has(acc.id)
+      return [
+        {
+          text: isOn ? `🟢 Đang trực: ${name} (Bấm để Đóng)` : `⚪ Mở trực: ${name}`,
+          callback_data: `${isOn ? 'unwatch' : 'watch'}:${acc.id}`,
+        },
+      ]
+    })
+    const header = statusBanner ? `${statusBanner}\n\n` : ''
+    const text = `${header}👁️ Chọn nick muốn Mở / Đóng trực Messenger liên tục (kiểm tra tin mới mỗi 10 giây, không reload):`
+    return {
+      text,
+      replyMarkup: { inline_keyboard: keyboard },
     }
   }
 }

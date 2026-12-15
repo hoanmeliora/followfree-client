@@ -101,6 +101,16 @@ export class AiMessengerService {
   private readonly accountLastOutreachAt = new Map<string, number>()
   private readonly accountLastSessionEndedAt = new Map<string, number>()
   private readonly leadFailureCounts = new Map<string, number>()
+  private readonly watchSessions = new Map<
+    string,
+    { context: BrowserContext; page: Page; timer: NodeJS.Timeout | null; busy: boolean; lastPreviews: Map<string, string> }
+  >()
+  private readonly replyQueues = new Map<
+    string,
+    Array<{ threadKey: string; replyText: string; resolve: (res: { success: boolean; error?: string }) => void }>
+  >()
+  private readonly activeReplyWorkers = new Set<string>()
+  private stopping = false
   private recentLogs: Array<{ time: string; message: string }> = []
   private telegramBridge: TelegramBridgeService | null = null
 
@@ -239,8 +249,290 @@ export class AiMessengerService {
   }
 
   stop(): void {
+    this.stopping = true
     if (this.replyRunning) this.stopReply()
     if (this.outreachRunning) this.stopOutreach()
+    this.stopAllWatchAccounts()
+  }
+
+  getWatchedAccountIds(): string[] {
+    return Array.from(this.watchSessions.keys())
+  }
+
+  async startWatchAccount(accountId: string): Promise<{ success: boolean; error?: string; accountName?: string; alreadyWatching?: boolean }> {
+    const account = this.store.findAccountById(accountId)
+    if (!account) return { success: false, error: 'Không tìm thấy tài khoản.' }
+    const label = account.displayName || account.username
+    if (this.watchSessions.has(accountId)) {
+      return { success: true, accountName: label, alreadyWatching: true }
+    }
+    if (this.isProfileBusy(accountId)) {
+      return { success: false, error: `Nick ${label} đang chạy tác vụ khác, đợi xong rồi mở trực nhé!` }
+    }
+
+    const session = await this.createManagedSession(accountId)
+    if (!session) return { success: false, error: `Không mở được trình duyệt cho ${label}.` }
+    const { context, page } = session
+
+    try {
+      await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 35000 })
+      await sleep(3500)
+      await this.recoverMessengerHistory(page, account.messengerPin)
+
+      if (await this.checkLoginScreen(page)) {
+        this.store.updateAccountStatus(account.id, 'CHECKPOINT')
+        await context.close().catch(() => {})
+        return { success: false, error: `Nick ${label} hết phiên đăng nhập (CHECKPOINT).` }
+      }
+
+      const detectedName = await this.detectOwnFacebookName(page, account)
+      const finalLabel = detectedName || account.displayName || account.username
+
+      const watchEntry = {
+        context,
+        page,
+        timer: null as NodeJS.Timeout | null,
+        busy: false,
+        lastPreviews: new Map<string, string>(),
+      }
+      this.watchSessions.set(accountId, watchEntry)
+      context.on('close', () => {
+        const entry = this.watchSessions.get(accountId)
+        if (entry?.timer) clearInterval(entry.timer)
+        this.watchSessions.delete(accountId)
+      })
+
+      this.log(`👁️ [${finalLabel}] Đã mở chế độ trực Messenger liên tục (nhịp người thật 8–15s, không reload).`)
+      const scheduleWatchPoll = () => {
+        const current = this.watchSessions.get(accountId)
+        if (!current) return
+        current.timer = setTimeout(async () => {
+          await this.pollWatchAccount(accountId)
+          scheduleWatchPoll()
+        }, randomInt(8500, 14500))
+      }
+      void this.pollWatchAccount(accountId).then(() => scheduleWatchPoll())
+
+      return { success: true, accountName: finalLabel }
+    } catch (err: any) {
+      await context.close().catch(() => {})
+      this.watchSessions.delete(accountId)
+      return { success: false, error: err?.message || 'Lỗi khi mở chế độ trực Messenger' }
+    }
+  }
+
+  async stopWatchAccount(accountId: string): Promise<{ success: boolean; accountName?: string }> {
+    const entry = this.watchSessions.get(accountId)
+    const account = this.store.findAccountById(accountId)
+    const label = account?.displayName || account?.username || accountId
+    if (!entry) return { success: true, accountName: label }
+    if (entry.timer) clearTimeout(entry.timer)
+    this.watchSessions.delete(accountId)
+    await entry.context.close().catch(() => {})
+    this.log(`⏹️ [${label}] Đã đóng chế độ trực Messenger.`)
+    return { success: true, accountName: label }
+  }
+
+  private stopAllWatchAccounts(): void {
+    for (const id of Array.from(this.watchSessions.keys())) {
+      void this.stopWatchAccount(id)
+    }
+  }
+
+  private async detectOwnFacebookName(page: Page, account: SocialAccount): Promise<string> {
+    if (account.displayName) return account.displayName
+    const detected = await page.evaluate(() => {
+      const ignore = /^(facebook|messenger|tài khoản|account|trang cá nhân của bạn|your profile|menu|thông báo|notifications)$/i
+      const selectors = [
+        '[aria-label="Trang cá nhân của bạn"] img[alt]',
+        '[aria-label="Your profile"] img[alt]',
+        '[aria-label="Tài khoản"] img[alt]',
+        '[aria-label="Account"] img[alt]',
+        'div[role="banner"] img[alt]',
+        'a[href*="/me/"] img[alt]',
+      ]
+      for (const sel of selectors) {
+        const imgs = Array.from(document.querySelectorAll(sel)) as HTMLImageElement[]
+        for (const img of imgs) {
+          const alt = (img.getAttribute('alt') || '').trim()
+          if (alt && alt.length >= 2 && alt.length <= 60 && !ignore.test(alt)) return alt
+        }
+      }
+      const scripts = Array.from(document.querySelectorAll('script'))
+      for (const s of scripts) {
+        const txt = s.textContent || ''
+        if (!txt.includes('CurrentUserInitialData')) continue
+        const m = txt.match(/"NAME"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/)
+        if (m?.[1]) {
+          try {
+            const decoded = JSON.parse(`"${m[1]}"`)
+            if (typeof decoded === 'string' && decoded.trim().length >= 2 && !ignore.test(decoded.trim())) {
+              return decoded.trim()
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return ''
+    }).catch(() => '')
+    if (detected) {
+      this.store.updateAccountDisplayName(account.id, detected)
+    }
+    return detected
+  }
+
+  private async pollWatchAccount(accountId: string): Promise<void> {
+    const entry = this.watchSessions.get(accountId)
+    if (!entry || entry.busy || entry.page.isClosed()) return
+    const account = this.store.findAccountById(accountId)
+    if (!account) {
+      await this.stopWatchAccount(accountId)
+      return
+    }
+
+    entry.busy = true
+    try {
+      const { page } = entry
+      if (!page.url().includes('/messages/t')) {
+        await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
+        await sleep(2500)
+      }
+
+      // Đảm bảo đang đứng ở tab "Chưa đọc" để chỉ thấy các tin mới đến
+      await page.evaluate(() => {
+        const candidates = Array.from(document.querySelectorAll('[role="button"], [role="tab"], button, a, span')) as HTMLElement[]
+        for (const el of candidates) {
+          if (el.closest('div[role="main"]')) continue
+          const txt = (el.innerText || el.textContent || '').trim().toLowerCase()
+          if (txt !== 'chưa đọc' && txt !== 'unread') continue
+          const rect = el.getBoundingClientRect()
+          if (rect.width < 20 || rect.height < 16 || rect.left > window.innerWidth * 0.45 || rect.top > 320) continue
+          const target = (el.closest('[role="button"], [role="tab"], button, a') as HTMLElement) || el
+          const pressed = target.getAttribute('aria-selected') === 'true' || target.getAttribute('aria-pressed') === 'true'
+          if (!pressed) target.click()
+          return
+        }
+      }).catch(() => {})
+
+      const unreadList = await page.evaluate(() => {
+        const out: Array<{ href: string; label: string; preview: string }> = []
+        const links = Array.from(document.querySelectorAll('a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"]')) as HTMLAnchorElement[]
+        const ignoreLabel = /^(đoạn chat|chats?|chưa đọc|unread|đang hoạt động|active now|tin nhắn mới|·)$/i
+        for (const a of links) {
+          if (a.closest('div[role="main"]')) continue
+          const rect = a.getBoundingClientRect()
+          if (rect.width < 40 || rect.height < 20 || rect.left > window.innerWidth * 0.45) continue
+          const href = (a.href || '').split('?')[0]
+          if (!href || !/\/messages\/(?:e2ee\/)?t\/[a-zA-Z0-9._-]+/i.test(href)) continue
+          const row = a.closest('[role="row"]') || a
+          const lines = ((row as HTMLElement).innerText || a.innerText || '')
+            .split('\n')
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0 && !ignoreLabel.test(s))
+          const avatarAlt = (row.querySelector('img[alt]')?.getAttribute('alt') || '').trim()
+          const label = (lines[0] && !ignoreLabel.test(lines[0]) ? lines[0] : '') || avatarAlt || 'Ứng viên'
+          const preview = lines.slice(1, 3).join(' • ') || 'Có tin nhắn mới'
+          out.push({ href, label, preview })
+        }
+        return out
+      }).catch(() => [] as Array<{ href: string; label: string; preview: string }>)
+
+      const accountLabel = account.displayName || account.username
+
+      // Nếu đang đứng sẵn trong 1 đoạn chat mở ở cột phải, kiểm tra luôn tin nhắn mới tại chỗ (phòng trường hợp Facebook tự đánh dấu đã đọc nên không còn ở tab Chưa đọc)
+      const currentTidMatch = page.url().match(/\/messages\/(?:e2ee\/)?t\/([a-zA-Z0-9._-]+)/i)
+      if (currentTidMatch?.[1]) {
+        const activePanel = await this.readActiveChatPanel(page, '')
+        if (activePanel.messages.length > 0) {
+          const activeThreadUrl = page.url().split('?')[0]
+          const activeThreadKey = this.normalizeThreadKey(activeThreadUrl)
+          const latestMsg = activePanel.messages[activePanel.messages.length - 1]
+          if (latestMsg?.sender === 'them') {
+            this.store.upsertAiInboxItem({
+              threadKey: activeThreadKey,
+              threadUrl: activeThreadUrl,
+              accountId: account.id,
+              accountUsername: accountLabel,
+              candidateName: activePanel.candidateName,
+              lastMessage: latestMsg.text,
+              status: 'unread',
+              updatedAt: Date.now(),
+              messages: activePanel.messages.slice(-25),
+            })
+            await this.telegramBridge?.syncThreadMessages({
+              threadKey: activeThreadKey,
+              threadUrl: activeThreadUrl,
+              candidateProfileUrl: activePanel.profileUrl,
+              presenceStatus: activePanel.presenceStatus,
+              accountId: account.id,
+              accountLabel,
+              candidateName: activePanel.candidateName,
+              messages: activePanel.messages.slice(-15),
+            })
+          }
+        }
+      }
+
+      const changed = unreadList.filter((t) => {
+        const key = this.normalizeThreadKey(t.href)
+        const sig = `${t.label}|${t.preview}`
+        return entry.lastPreviews.get(key) !== sig
+      })
+      if (changed.length === 0) return
+
+      for (const thread of changed.slice(0, 3)) {
+        if (!this.watchSessions.has(accountId) || page.isClosed()) break
+        const threadKey = this.normalizeThreadKey(thread.href)
+        entry.lastPreviews.set(threadKey, `${thread.label}|${thread.preview}`)
+
+        const tidMatch = thread.href.match(/\/messages\/(?:e2ee\/)?t\/([a-zA-Z0-9._-]+)/i)
+        const tid = tidMatch?.[1] || ''
+        let clickedThread = false
+        if (tid) {
+          const threadLink = page.locator(`a[href*="/t/${tid}"]`).first()
+          if (await threadLink.isVisible({ timeout: 1500 }).catch(() => false)) {
+            clickedThread = await humanClick(threadLink)
+          }
+        }
+        if (!clickedThread) {
+          await page.goto(thread.href, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
+        }
+        await page.waitForSelector('div[role="main"]', { timeout: 6000 }).catch(() => {})
+        await sleep(randomInt(1800, 2800))
+        await this.recoverMessengerHistory(page, account.messengerPin)
+
+        const convo = await this.readActiveChatPanel(page, thread.label)
+
+        const finalMsgs = convo.messages.length > 0 ? convo.messages : [{ sender: 'them' as const, text: thread.preview }]
+        this.store.upsertAiInboxItem({
+          threadKey,
+          threadUrl: thread.href,
+          accountId: account.id,
+          accountUsername: accountLabel,
+          candidateName: convo.candidateName,
+          lastMessage: finalMsgs[finalMsgs.length - 1]?.text || thread.preview,
+          status: 'unread',
+          updatedAt: Date.now(),
+          messages: finalMsgs.slice(-25),
+        })
+        this.pushEvent('ai:data_updated', {})
+        await this.telegramBridge?.syncThreadMessages({
+          threadKey,
+          threadUrl: thread.href,
+          candidateProfileUrl: convo.profileUrl,
+          presenceStatus: convo.presenceStatus,
+          accountId: account.id,
+          accountLabel,
+          candidateName: convo.candidateName,
+          messages: finalMsgs.slice(-15),
+        })
+      }
+    } finally {
+      if (this.watchSessions.has(accountId)) {
+        entry.busy = false
+      }
+    }
   }
 
   private scheduleReply(delayMs: number): void {
@@ -356,10 +648,10 @@ export class AiMessengerService {
     if (fbAccounts.length === 0) return null
     if (replyAccountId && replyAccountId !== 'auto') {
       const exact = fbAccounts.find((a) => a.id === replyAccountId)
-      if (exact) return !this.isProfileBusy(exact.id) ? exact : null
+      if (exact) return !this.isProfileBusy(exact.id) && !this.watchSessions.has(exact.id) ? exact : null
     }
     // Xoay vòng qua tất cả nick chính đang rảnh để trực Messenger cho cả 2-3 nick
-    const available = fbAccounts.filter((a) => !this.isProfileBusy(a.id))
+    const available = fbAccounts.filter((a) => !this.isProfileBusy(a.id) && !this.watchSessions.has(a.id))
     if (available.length === 0) return null
     const chosen = available[this.replyRotationIndex % available.length]
     this.replyRotationIndex = (this.replyRotationIndex + 1) % available.length
@@ -368,7 +660,7 @@ export class AiMessengerService {
 
   private isAccountReadyForOutreach(account: SocialAccount, config: AiConfig, now: number): boolean {
     if ((account.platform || '').toUpperCase() !== 'FACEBOOK' || account.status !== 'ACTIVE') return false
-    if (this.isProfileBusy(account.id) || this.inFlightOutreachAccounts.has(account.id)) return false
+    if (this.isProfileBusy(account.id) || this.watchSessions.has(account.id) || this.inFlightOutreachAccounts.has(account.id)) return false
     const mode = config.outreachMode || 'dm_and_friend'
     if (mode === 'dm_and_friend' && account.dmLimitedUntil && account.dmLimitedUntil > now) return false
     const maxPerDay = config.maxOutreachPerDay ?? 10
@@ -668,21 +960,143 @@ export class AiMessengerService {
     }
   }
 
-  async triggerReplyCheckNow(): Promise<{ success: boolean; error?: string }> {
+  async triggerReplyCheckNow(): Promise<{ success: boolean; error?: string; summary?: string }> {
     if (this.replyBusy) {
       return { success: false, error: 'Đang kiểm tra Messenger rồi, vui lòng đợi vài giây...' }
     }
     this.replyBusy = true
     this.pushEvent('ai:status', this.getStatus())
     try {
-      await this.runInboxReplyCycle()
-      return { success: true }
+      const config = this.store.getAiConfig()
+      const accounts = this.store.getAiAccounts().filter((a) => a.status === 'ACTIVE')
+      const targets =
+        config.replyAccountId && config.replyAccountId.trim()
+          ? accounts.filter((a) => a.id === config.replyAccountId)
+          : accounts
+      if (targets.length === 0) {
+        return { success: false, error: 'Chưa có nick chính nào đang ACTIVE để kiểm tra.' }
+      }
+
+      let totalUnread = 0
+      const details: string[] = []
+      for (const acc of targets) {
+        if (this.isProfileBusy(acc.id)) {
+          details.push(`• ${acc.displayName || acc.username}: đang bận tác vụ khác`)
+          continue
+        }
+        const unread = await this.runInboxReplyCycle(true, acc.id)
+        totalUnread += unread
+        details.push(`• ${acc.displayName || acc.username}: ${unread} hội thoại chưa đọc`)
+      }
+      return {
+        success: true,
+        summary: `Đã kiểm tra ${targets.length} nick (tổng ${totalUnread} tin chưa đọc):\n${details.join('\n')}`,
+      }
     } catch (err: any) {
       return { success: false, error: err?.message || 'Lỗi khi kiểm tra Messenger' }
     } finally {
       this.replyBusy = false
       this.pushEvent('ai:status', this.getStatus())
     }
+  }
+
+  private async readActiveChatPanel(
+    page: Page,
+    fallbackLabel: string,
+  ): Promise<{ candidateName: string; presenceStatus: string; profileUrl: string; messages: Array<{ sender: 'them' | 'me'; text: string }> }> {
+    return page
+      .evaluate((fbLabel: string) => {
+        const invalidNames =
+          /^(đoạn chat|chats?|messenger|facebook|bạn|you|ứng viên|trang cá nhân|profile|đang hoạt động|active now|thông tin về đoạn chat)$/i
+        let headerName = ''
+        for (const sel of [
+          'div[role="main"] h1',
+          'div[role="main"] h2 span',
+          'div[role="main"] h2',
+          'div[role="main"] a[role="link"] span',
+        ]) {
+          for (const n of Array.from(document.querySelectorAll(sel)) as HTMLElement[]) {
+            if (n.getBoundingClientRect().top > 240) continue
+            const txt = (n.innerText || n.textContent || '').trim()
+            if (txt && txt.length >= 2 && txt.length <= 60 && !invalidNames.test(txt)) {
+              headerName = txt
+              break
+            }
+          }
+          if (headerName) break
+        }
+        if (!headerName) {
+          const titleClean = (document.title || '')
+            .replace(/^\(\d+\)\s*/, '')
+            .replace(/\s*\|\s*(messenger|facebook).*$/i, '')
+            .trim()
+          if (titleClean && !invalidNames.test(titleClean)) headerName = titleClean
+        }
+        if (!headerName) headerName = fbLabel && !invalidNames.test(fbLabel) ? fbLabel : 'Ứng viên'
+
+        let presenceStatus = '⚫ Offline / Ẩn trạng thái'
+        const headerNodes = Array.from(document.querySelectorAll('div[role="main"] span, div[role="main"] div')) as HTMLElement[]
+        for (const hn of headerNodes) {
+          const r = hn.getBoundingClientRect()
+          if (r.top > 180 || r.height > 40) continue
+          const txt = (hn.innerText || '').trim()
+          if (!txt || txt.length > 50) continue
+          const low = txt.toLowerCase()
+          if (low === 'đang hoạt động' || low === 'active now') {
+            presenceStatus = '🟢 Đang online'
+            break
+          }
+          if (/^(hoạt động|active)\s+.+(trước|ago)/i.test(txt)) {
+            presenceStatus = `🟡 ${txt}`
+            break
+          }
+        }
+        if (presenceStatus.startsWith('⚫')) {
+          const greenDot = Array.from(
+            document.querySelectorAll('div[role="main"] [aria-label*="Đang hoạt động" i], div[role="main"] [aria-label*="Active now" i]'),
+          )[0]
+          if (greenDot) presenceStatus = '🟢 Đang online'
+        }
+
+        let profileUrl = ''
+        for (const a of Array.from(document.querySelectorAll('div[role="main"] a[href], div[role="complementary"] a[href]')) as HTMLAnchorElement[]) {
+          const rawHref = a.getAttribute('href') || a.href || ''
+          if (!rawHref) continue
+          const full = rawHref.startsWith('http') ? rawHref : `https://www.facebook.com${rawHref.startsWith('/') ? '' : '/'}${rawHref}`
+          if (!full.includes('facebook.com/') || /\/(messages|groups|watch|marketplace|help|settings|policies|privacy|l\.php)\b/i.test(full)) continue
+          profileUrl = full.includes('profile.php') ? full.replace(/&.*$/, '') : full.split('?')[0].replace(/\/+$/, '')
+          break
+        }
+
+        const messages: Array<{ sender: 'them' | 'me'; text: string }> = []
+        const mainEl = document.querySelector('div[role="main"]')
+        const midX = mainEl ? mainEl.getBoundingClientRect().left + mainEl.getBoundingClientRect().width / 2 : window.innerWidth * 0.65
+        const noisePattern =
+          /^(đã xem|đã gửi|đã nhận|sent|delivered|seen|you sent|bạn đã gửi|đang nhập|\d{1,2}:\d{2}(\s*(am|pm|sa|ch))?|hôm nay|hôm qua|enter)$/i
+        for (const row of (Array.from(document.querySelectorAll('div[role="main"] div[role="row"]')) as HTMLElement[]).slice(-15)) {
+          let pickedText = ''
+          let pickedEl: HTMLElement | null = null
+          for (const node of Array.from(row.querySelectorAll('div[dir="auto"], span[dir="auto"]')) as HTMLElement[]) {
+            const t = (node.innerText || '').trim()
+            if (!t || t.length > 800 || noisePattern.test(t) || t === headerName) continue
+            if (t.length > pickedText.length) {
+              pickedText = t
+              pickedEl = node
+            }
+          }
+          if (pickedText && pickedEl) {
+            const rect = pickedEl.getBoundingClientRect()
+            messages.push({ sender: rect.left + rect.width / 2 > midX ? 'me' : 'them', text: pickedText })
+          }
+        }
+        return { candidateName: headerName, presenceStatus, profileUrl, messages }
+      }, fallbackLabel)
+      .catch(() => ({
+        candidateName: fallbackLabel || 'Ứng viên',
+        presenceStatus: '⚫ Offline / Ẩn trạng thái',
+        profileUrl: '',
+        messages: [] as Array<{ sender: 'them' | 'me'; text: string }>,
+      }))
   }
 
   async sendDirectReplyFromMobile(
@@ -697,33 +1111,291 @@ export class AiMessengerService {
 
     const account = this.store.findAccountById(item.accountId)
     if (!account) return { success: false, error: 'Không tìm thấy tài khoản Facebook phụ trách đoạn chat này.' }
-    if (this.isProfileBusy(account.id)) {
-      return { success: false, error: `Nick ${account.username} đang bận tác vụ khác, vui lòng thử lại sau 10–20 giây!` }
+
+    return new Promise((resolve) => {
+      const queue = this.replyQueues.get(account.id) || []
+      queue.push({ threadKey, replyText: cleanText, resolve })
+      this.replyQueues.set(account.id, queue)
+      if (!this.activeReplyWorkers.has(account.id)) {
+        void this.processAccountReplyQueue(account.id)
+      }
+    })
+  }
+
+  private async processAccountReplyQueue(accountId: string): Promise<void> {
+    if (this.activeReplyWorkers.has(accountId)) return
+    this.activeReplyWorkers.add(accountId)
+
+    const account = this.store.findAccountById(accountId)
+    if (!account) {
+      const orphaned = this.replyQueues.get(accountId) || []
+      this.replyQueues.delete(accountId)
+      for (const task of orphaned) task.resolve({ success: false, error: 'Không tìm thấy tài khoản Facebook.' })
+      this.activeReplyWorkers.delete(accountId)
+      return
     }
 
-    const session = await this.createManagedSession(account.id)
-    if (!session) return { success: false, error: 'Không khởi tạo được trình duyệt cho nick này.' }
-    const { context, page } = session
+    const accountLabel = account.displayName || account.username
+    const watchEntry = this.watchSessions.get(account.id)
+    let ownsContext = false
+    let context: BrowserContext | null = null
+    let page: Page | null = null
 
     try {
-      await page.goto(item.threadUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
-      await sleep(randomInt(2200, 3400))
-
-      if (await this.checkLoginScreen(page)) {
-        this.store.updateAccountStatus(account.id, 'CHECKPOINT')
-        return { success: false, error: `Nick ${account.username} bị hết phiên đăng nhập (CHECKPOINT).` }
+      if (watchEntry && !watchEntry.page.isClosed()) {
+        for (let i = 0; i < 20 && watchEntry.busy; i++) {
+          await sleep(300)
+        }
+        watchEntry.busy = true
+        context = watchEntry.context
+        page = watchEntry.page
+      } else {
+        if (this.isProfileBusy(account.id)) {
+          const waiting = this.replyQueues.get(accountId) || []
+          this.replyQueues.delete(accountId)
+          for (const task of waiting) {
+            task.resolve({ success: false, error: `Nick ${accountLabel} đang bận tác vụ khác, vui lòng thử lại sau 10–20 giây!` })
+          }
+          return
+        }
+        const session = await this.createManagedSession(account.id)
+        if (!session) {
+          const waiting = this.replyQueues.get(accountId) || []
+          this.replyQueues.delete(accountId)
+          for (const task of waiting) task.resolve({ success: false, error: 'Không khởi tạo được trình duyệt cho nick này.' })
+          return
+        }
+        ownsContext = true
+        context = session.context
+        page = session.page
       }
 
-      const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
-      if (!(await humanClick(inputBox))) {
-        return { success: false, error: 'Không tìm thấy ô nhập tin nhắn trong cuộc trò chuyện.' }
+      let lastActiveItem: { threadKey: string; threadUrl: string; candidateName: string } | null = null
+      let lastIncomingSig = ''
+      let lastActivityAt = Date.now()
+      const HOLD_AFTER_REPLY_MS = 60_000
+
+      while (!this.stopping && page && !page.isClosed()) {
+        const queue = this.replyQueues.get(accountId) || []
+        const task = queue.shift()
+
+        if (task) {
+          const item = this.store.getAiInboxItems().find((x) => x.threadKey === task.threadKey)
+          if (!item) {
+            task.resolve({ success: false, error: 'Không tìm thấy cuộc trò chuyện này.' })
+            continue
+          }
+          const sendRes = await this.typeAndSendReplyOnPage(page, account, item, task.replyText)
+          task.resolve(sendRes)
+          lastActivityAt = Date.now()
+          if (sendRes.success) {
+            lastActiveItem = { threadKey: item.threadKey, threadUrl: item.threadUrl, candidateName: item.candidateName }
+          }
+          continue
+        }
+
+        // Nếu đang bật /watch thì không cần tự giữ vòng 60s ở đây vì /watch đã giữ sẵn cửa sổ
+        if (!ownsContext) break
+
+        // Giữ trình duyệt mở thêm 1 phút (60s) để: (1) nhận thêm tin Chủ gõ tiếp, (2) nghe khách trả lời lại ngay
+        const elapsed = Date.now() - lastActivityAt
+        if (elapsed >= HOLD_AFTER_REPLY_MS) break
+
+        await sleep(2500)
+        const pendingAfterSleep = this.replyQueues.get(accountId) || []
+        if (pendingAfterSleep.length > 0) continue
+
+        // Mỗi ~7.5 giây kiểm tra xem khách ở khung chat đang mở có vừa nhắn lại không
+        if (lastActiveItem && Math.floor(elapsed / 2500) % 3 === 0) {
+          const panel = await this.readActiveChatPanel(page, lastActiveItem.candidateName)
+          const latestMsg = panel.messages[panel.messages.length - 1]
+          if (latestMsg && latestMsg.sender === 'them') {
+            const incomingSig = `${panel.messages.length}|${latestMsg.text}`
+            if (incomingSig !== lastIncomingSig) {
+              lastIncomingSig = incomingSig
+              lastActivityAt = Date.now() // Reset thêm 1 phút khi khách vừa trả lời lại!
+              this.store.upsertAiInboxItem({
+                threadKey: lastActiveItem.threadKey,
+                threadUrl: lastActiveItem.threadUrl,
+                accountId: account.id,
+                accountUsername: accountLabel,
+                candidateName: panel.candidateName || lastActiveItem.candidateName,
+                lastMessage: latestMsg.text,
+                status: 'unread',
+                updatedAt: Date.now(),
+                messages: panel.messages.slice(-25),
+              })
+              await this.telegramBridge?.syncThreadMessages({
+                threadKey: lastActiveItem.threadKey,
+                threadUrl: lastActiveItem.threadUrl,
+                candidateProfileUrl: panel.profileUrl,
+                presenceStatus: panel.presenceStatus,
+                accountId: account.id,
+                accountLabel,
+                candidateName: panel.candidateName || lastActiveItem.candidateName,
+                messages: panel.messages.slice(-15),
+              })
+            }
+          }
+        }
+      }
+    } finally {
+      if (ownsContext && context) {
+        await context.close().catch(() => {})
+      } else if (watchEntry) {
+        watchEntry.busy = false
+      }
+      this.activeReplyWorkers.delete(accountId)
+      if (!this.stopping && (this.replyQueues.get(accountId)?.length || 0) > 0) {
+        void this.processAccountReplyQueue(accountId)
+      }
+    }
+  }
+
+  private async typeAndSendReplyOnPage(
+    page: Page,
+    account: SocialAccount,
+    item: { threadKey: string; threadUrl: string; candidateName: string },
+    cleanText: string,
+  ): Promise<{ success: boolean; error?: string }> {
+    try {
+      const threadIdMatch = item.threadUrl.match(/\/messages\/(?:e2ee\/)?t\/([a-zA-Z0-9._-]+)/i)
+      const threadId = threadIdMatch?.[1] || ''
+      const alreadyInThread = Boolean(threadId && page.url().includes(`/t/${threadId}`))
+
+      const composerSelectors = [
+        'div[role="main"] div[role="textbox"][contenteditable="true"]',
+        'div[role="textbox"][contenteditable="true"][aria-label*="Tin nhắn" i]',
+        'div[role="textbox"][contenteditable="true"][aria-label*="Message" i]',
+        'div[role="main"] [data-lexical-editor="true"]',
+        'div[role="textbox"][contenteditable="true"]',
+      ]
+
+      let inputBox = page.locator(composerSelectors[0]).last()
+      let foundBox = false
+      const tryFindComposer = async (waitMs = 1200) => {
+        for (const sel of composerSelectors) {
+          const loc = page.locator(sel).last()
+          if (await loc.isVisible({ timeout: waitMs }).catch(() => false)) {
+            inputBox = loc
+            foundBox = true
+            return true
+          }
+        }
+        return false
       }
 
-      await sleep(randomInt(350, 700))
+      if (alreadyInThread) {
+        await tryFindComposer(1200)
+      }
+
+      if (!foundBox) {
+        if (page.url().includes('/messages/') && threadId) {
+          const leftLink = page.locator(`a[href*="/t/${threadId}"]`).first()
+          if (await leftLink.isVisible({ timeout: 1200 }).catch(() => false)) {
+            await humanClick(leftLink)
+            await sleep(2000)
+            await this.recoverMessengerHistory(page, account.messengerPin)
+            await tryFindComposer(1200)
+          }
+        }
+      }
+
+      if (!foundBox) {
+        await page.goto(item.threadUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
+        await page.waitForSelector('div[role="main"], div[role="textbox"][contenteditable="true"]', { timeout: 10000 }).catch(() => {})
+        await sleep(randomInt(2000, 3000))
+        await this.recoverMessengerHistory(page, account.messengerPin)
+        await sleep(800)
+
+        if (await this.checkLoginScreen(page)) {
+          this.store.updateAccountStatus(account.id, 'CHECKPOINT')
+          return { success: false, error: `Nick ${account.username} bị hết phiên đăng nhập (CHECKPOINT).` }
+        }
+        await tryFindComposer(1200)
+      }
+
+      // Nếu vào thẳng URL (nhất là link E2EE) chưa hiện khung chat/ô nhập -> đi từ /messages/t/ rồi bấm thẳng vào người nhận hoặc tìm kiếm theo tên
+      if (!foundBox) {
+        this.log(`🔎 [${account.displayName || account.username}] Vào /messages/t/ để mở đúng đoạn chat của "${item.candidateName}"...`)
+        await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 30000 })
+        await sleep(3500)
+        await this.recoverMessengerHistory(page, account.messengerPin)
+
+        const clickedLeft = await page.evaluate(({ tid, targetName }: { tid: string; targetName: string }) => {
+          if (tid) {
+            const byId = document.querySelector(`a[href*="/t/${tid}"]`) as HTMLElement | null
+            if (byId && !byId.closest('div[role="main"]')) {
+              byId.click()
+              return true
+            }
+          }
+          const cleanTarget = targetName.trim().toLowerCase()
+          if (cleanTarget && cleanTarget !== 'ứng viên') {
+            const rows = Array.from(document.querySelectorAll('[role="row"], a[href*="/messages/"]')) as HTMLElement[]
+            for (const r of rows) {
+              if (r.closest('div[role="main"]')) continue
+              const rect = r.getBoundingClientRect()
+              if (rect.left > window.innerWidth * 0.45 || rect.height < 30) continue
+              const txt = (r.innerText || '').toLowerCase()
+              if (txt.includes(cleanTarget)) {
+                const target = (r.querySelector('a') as HTMLElement) || r
+                target.click()
+                return true
+              }
+            }
+          }
+          return false
+        }, { tid: threadId, targetName: item.candidateName }).catch(() => false)
+
+        if (clickedLeft) {
+          await sleep(2500)
+          await this.recoverMessengerHistory(page, account.messengerPin)
+          await tryFindComposer(1500)
+        }
+
+        if (!foundBox && item.candidateName && item.candidateName !== 'Ứng viên') {
+          const searchInput = page.locator('input[type="search"], input[placeholder*="Tìm kiếm" i], input[placeholder*="Search" i]').first()
+          if (await searchInput.isVisible({ timeout: 2000 }).catch(() => false)) {
+            await searchInput.click()
+            await sleep(300)
+            await searchInput.fill(item.candidateName)
+            await sleep(2200)
+            const clickedSearch = await page.evaluate((targetName: string) => {
+              const cleanTarget = targetName.trim().toLowerCase()
+              const options = Array.from(document.querySelectorAll('[role="option"], [role="listbox"] a, [role="listbox"] [role="row"], ul li a')) as HTMLElement[]
+              for (const opt of options) {
+                const txt = (opt.innerText || '').toLowerCase()
+                if (txt.includes(cleanTarget)) {
+                  opt.click()
+                  return true
+                }
+              }
+              return false
+            }, item.candidateName).catch(() => false)
+            if (clickedSearch) {
+              await sleep(2500)
+              await this.recoverMessengerHistory(page, account.messengerPin)
+              await tryFindComposer(1500)
+            }
+          }
+        }
+      }
+
+      if (!foundBox) {
+        await page.waitForSelector('div[role="textbox"][contenteditable="true"], [data-lexical-editor="true"]', { timeout: 4000 }).catch(() => {})
+        await tryFindComposer(1000)
+      }
+
+      if (!foundBox || !(await humanClick(inputBox))) {
+        return { success: false, error: `Không mở được khung chat của "${item.candidateName}" trên nick ${account.displayName || account.username}.` }
+      }
+
+      await sleep(randomInt(300, 600))
       await humanType(page, cleanText)
-      await sleep(randomInt(400, 850))
+      await sleep(randomInt(350, 750))
       await page.keyboard.press('Enter')
-      await sleep(randomInt(1500, 2300))
+      await sleep(randomInt(1000, 1600))
 
       this.store.recordAiSentText(item.threadKey, cleanText)
       this.store.appendAiInboxMessage(item.threadKey, { sender: 'me', text: cleanText })
@@ -734,29 +1406,29 @@ export class AiMessengerService {
         reason: 'owner_takeover',
       })
       this.pushEvent('ai:data_updated', {})
-      this.log(`📱 [Mobile Web -> ${account.username}] Chủ vừa nhắn tới "${item.candidateName}": "${cleanText}"`)
+      this.log(`📱 [Telegram -> ${account.displayName || account.username}] Chủ vừa nhắn tới "${item.candidateName}": "${cleanText}"`)
       return { success: true }
     } catch (err: any) {
       return { success: false, error: err?.message || 'Lỗi khi gửi tin nhắn qua trình duyệt' }
-    } finally {
-      await context.close().catch(() => {})
     }
   }
 
-  private async runInboxReplyCycle(): Promise<void> {
+  private async runInboxReplyCycle(forceManualCheck = false, specificAccountId?: string): Promise<number> {
     const config = this.store.getAiConfig()
-    const account = this.pickReplyAccount(config.replyAccountId)
+    const account = specificAccountId
+      ? this.store.findAccountById(specificAccountId)
+      : this.pickReplyAccount(config.replyAccountId)
     if (!account) {
       this.log('⏳ Tài khoản trực Messenger đang bận tác vụ khác hoặc chưa sẵn sàng, chờ lượt sau...')
-      return
+      return 0
     }
 
     const session = await this.createManagedSession(account.id)
-    if (!session) return
+    if (!session) return 0
     const { context, page } = session
 
     try {
-      this.log(`💬 [${account.username}] Đang kiểm tra tin nhắn Messenger mới đến...`)
+      this.log(`💬 [${account.displayName || account.username}] Đang kiểm tra tin nhắn Messenger mới đến...`)
       await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 35000 })
       await sleep(4000)
       await this.recoverMessengerHistory(page, account.messengerPin)
@@ -764,31 +1436,64 @@ export class AiMessengerService {
       if (await this.checkLoginScreen(page)) {
         this.log(`🚨 Tài khoản ${account.username} hết phiên đăng nhập -> đánh dấu CHECKPOINT`)
         this.store.updateAccountStatus(account.id, 'CHECKPOINT')
-        return
+        return 0
       }
 
       // Lấy tên Facebook thật của tài khoản đang đăng nhập để hiển thị thay cho ID FB_...
-      const detectedAccountName = await page.evaluate(() => {
-        const ignore = /^(facebook|messenger|tài khoản|account|trang cá nhân của bạn|your profile|menu|thông báo|notifications)$/i
-        const selectors = [
-          '[aria-label="Trang cá nhân của bạn"] img[alt]',
-          '[aria-label="Your profile"] img[alt]',
-          '[aria-label="Tài khoản"] img[alt]',
-          '[aria-label="Account"] img[alt]',
-          'div[role="banner"] img[alt]',
-          'a[href*="/me/"] img[alt]',
-        ]
-        for (const sel of selectors) {
-          const imgs = Array.from(document.querySelectorAll(sel)) as HTMLImageElement[]
-          for (const img of imgs) {
-            const alt = (img.getAttribute('alt') || '').trim()
-            if (alt && alt.length >= 2 && alt.length <= 60 && !ignore.test(alt)) {
-              return alt
+      let detectedAccountName = account.displayName || ''
+      if (!detectedAccountName) {
+        detectedAccountName = await page.evaluate(() => {
+          const ignore = /^(facebook|messenger|tài khoản|account|trang cá nhân của bạn|your profile|menu|thông báo|notifications)$/i
+          const selectors = [
+            '[aria-label="Trang cá nhân của bạn"] img[alt]',
+            '[aria-label="Your profile"] img[alt]',
+            '[aria-label="Tài khoản"] img[alt]',
+            '[aria-label="Account"] img[alt]',
+            'div[role="banner"] img[alt]',
+            'a[href*="/me/"] img[alt]',
+          ]
+          for (const sel of selectors) {
+            const imgs = Array.from(document.querySelectorAll(sel)) as HTMLImageElement[]
+            for (const img of imgs) {
+              const alt = (img.getAttribute('alt') || '').trim()
+              if (alt && alt.length >= 2 && alt.length <= 60 && !ignore.test(alt)) {
+                return alt
+              }
             }
           }
+          const scripts = Array.from(document.querySelectorAll('script'))
+          for (const s of scripts) {
+            const txt = s.textContent || ''
+            if (!txt.includes('CurrentUserInitialData')) continue
+            const m = txt.match(/"NAME"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/)
+            if (m?.[1]) {
+              try {
+                const decoded = JSON.parse(`"${m[1]}"`)
+                if (typeof decoded === 'string' && decoded.trim().length >= 2 && !ignore.test(decoded.trim())) {
+                  return decoded.trim()
+                }
+              } catch {
+                // ignore parse error
+              }
+            }
+          }
+          return ''
+        }).catch(() => '')
+
+        if (!detectedAccountName) {
+          await page.goto('https://www.facebook.com/me', { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {})
+          await sleep(2500)
+          detectedAccountName = await page.evaluate(() => {
+            const h1 = document.querySelector('h1')
+            const txt = (h1?.textContent || '').trim()
+            if (txt && txt.length >= 2 && txt.length <= 60 && !/facebook/i.test(txt)) return txt
+            const title = (document.title || '').replace(/\s*\|\s*facebook.*$/i, '').trim()
+            return title && !/facebook/i.test(title) ? title : ''
+          }).catch(() => '')
+          await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
+          await sleep(3000)
         }
-        return ''
-      }).catch(() => '')
+      }
 
       if (detectedAccountName) {
         this.store.updateAccountDisplayName(account.id, detectedAccountName)
@@ -819,17 +1524,18 @@ export class AiMessengerService {
       }
 
       // Nếu đã ở tab "Chưa đọc", toàn bộ hội thoại ở cột trái đều là chưa đọc; nếu không thấy tab thì fallback check theo badge/bold/dot/top 3
-      const unreadThreads = await page.evaluate((inUnreadTab: boolean) => {
+      let unreadThreads = await page.evaluate((inUnreadTab: boolean) => {
         const results: Array<{ href: string; label: string; preview: string }> = []
-        const links = Array.from(document.querySelectorAll('a[href*="/messages/t/"]')) as HTMLAnchorElement[]
+        const links = Array.from(document.querySelectorAll('a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"]')) as HTMLAnchorElement[]
         let seenIndex = 0
         for (const a of links) {
           if (a.closest('div[role="main"]')) continue
           const rect = a.getBoundingClientRect()
-          if (rect.width < 40 || rect.height < 20) continue
+          if (rect.width < 40 || rect.height < 20 || rect.left > window.innerWidth * 0.45) continue
 
           const href = (a.href || '').split('?')[0]
-          if (!href) continue
+          // BẮT BUỘC phải có ID đoạn chat phía sau /messages/t/ hoặc /messages/e2ee/t/, bỏ qua link chung /messages/t/
+          if (!href || !/\/messages\/(?:e2ee\/)?t\/[a-zA-Z0-9._-]+/i.test(href)) continue
 
           const row = a.closest('[role="row"]') || a
           const rawText = ((row as HTMLElement).innerText || a.innerText || '')
@@ -902,9 +1608,44 @@ export class AiMessengerService {
         return Array.from(unique.values())
       }, switchedToUnreadTab).catch(() => [] as Array<{ href: string; label: string; preview: string }>)
 
+      // Fallback nếu Facebook dùng click JS trên [role="row"] thay vì gắn URL đầy đủ vào thẻ <a>
+      if (switchedToUnreadTab && unreadThreads.length === 0) {
+        const rowTexts = await page.evaluate(() => {
+          const rows = Array.from(document.querySelectorAll('[role="row"], [role="listitem"]')) as HTMLElement[]
+          const out: Array<{ idx: number; label: string; preview: string }> = []
+          for (let i = 0; i < rows.length; i++) {
+            const r = rows[i]
+            if (r.closest('div[role="main"]')) continue
+            const rect = r.getBoundingClientRect()
+            if (rect.left > window.innerWidth * 0.45 || rect.top < 110 || rect.height < 44 || rect.width < 120) continue
+            const lines = (r.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean)
+            if (lines.length === 0) continue
+            out.push({ idx: i, label: lines[0] || 'Ứng viên', preview: lines.slice(1, 3).join(' • ') || 'Có tin nhắn mới' })
+            if (out.length >= 4) break
+          }
+          return out
+        }).catch(() => [] as Array<{ idx: number; label: string; preview: string }>)
+
+        for (const item of rowTexts) {
+          await page.evaluate((idx: number) => {
+            const rows = Array.from(document.querySelectorAll('[role="row"], [role="listitem"]')) as HTMLElement[]
+            const target = rows[idx]
+            if (target) {
+              const clickable = (target.querySelector('a, [role="link"], [role="button"]') as HTMLElement) || target
+              clickable.click()
+            }
+          }, item.idx).catch(() => {})
+          await sleep(1800)
+          const currentUrl = page.url().split('?')[0]
+          if (/\/messages\/(?:e2ee\/)?t\/[a-zA-Z0-9._-]+/i.test(currentUrl)) {
+            unreadThreads.push({ href: currentUrl, label: item.label, preview: item.preview })
+          }
+        }
+      }
+
       if (unreadThreads.length === 0) {
-        this.log(`✅ [${account.username}] Đã kiểm tra Messenger, hiện chưa có tin nhắn chưa đọc mới.`)
-        return
+        this.log(`✅ [${accountLabel}] Đã kiểm tra Messenger, hiện chưa có tin nhắn chưa đọc mới.`)
+        return 0
       }
 
       // Đẩy ngay toàn bộ tin chưa đọc lên Bảng Gom Tin Nhắn Tập Trung
@@ -929,27 +1670,33 @@ export class AiMessengerService {
       const faqItems = this.store.getAiFaqItems()
 
       for (const thread of threadsToProcess) {
-        if (!this.replyRunning || page.isClosed()) break
+        if ((!this.replyRunning && !forceManualCheck) || page.isClosed()) break
         const threadKey = this.normalizeThreadKey(thread.href)
 
         await page.goto(thread.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
-        await sleep(3000)
+        await page.waitForSelector('div[role="main"]', { timeout: 8000 }).catch(() => {})
+        await sleep(2500)
         await this.recoverMessengerHistory(page, account.messengerPin)
+        await page.waitForSelector('div[role="main"] div[role="row"], div[role="textbox"][contenteditable="true"]', { timeout: 6000 }).catch(() => {})
+        await sleep(1000)
 
         const convo = await page.evaluate((fallbackLabel: string) => {
-          const invalidNames = /^(đoạn chat|chats?|messenger|facebook|bạn|you|ứng viên)$/i
+          const invalidNames = /^(đoạn chat|chats?|messenger|facebook|bạn|you|ứng viên|trang cá nhân|profile|đang hoạt động|active now|thông tin về đoạn chat)$/i
           const nameSelectors = [
             'div[role="main"] h1',
             'div[role="main"] h2 span',
             'div[role="main"] h2',
             'div[role="main"] a[role="link"] span',
+            'div[role="main"] [role="button"] span',
           ]
           let headerName = ''
           for (const sel of nameSelectors) {
             const nodes = Array.from(document.querySelectorAll(sel)) as HTMLElement[]
             for (const n of nodes) {
+              const r = n.getBoundingClientRect()
+              if (r.top > 240) continue
               const txt = (n.innerText || n.textContent || '').trim()
-              if (txt && txt.length <= 60 && !invalidNames.test(txt)) {
+              if (txt && txt.length >= 2 && txt.length <= 60 && !invalidNames.test(txt)) {
                 headerName = txt
                 break
               }
@@ -967,13 +1714,33 @@ export class AiMessengerService {
           }
           if (!headerName) headerName = !invalidNames.test(fallbackLabel) ? fallbackLabel : 'Ứng viên'
 
+          let profileUrl = ''
+          const profileLinks = Array.from(document.querySelectorAll('div[role="main"] a[href], div[role="complementary"] a[href]')) as HTMLAnchorElement[]
+          for (const a of profileLinks) {
+            const rawHref = a.getAttribute('href') || a.href || ''
+            if (!rawHref) continue
+            const full = rawHref.startsWith('http') ? rawHref : `https://www.facebook.com${rawHref.startsWith('/') ? '' : '/'}${rawHref}`
+            if (!full.includes('facebook.com/')) continue
+            if (/\/(messages|groups|watch|marketplace|help|settings|policies|privacy|l\.php)\b/i.test(full)) continue
+            const cleaned = full.split('?')[0].includes('profile.php')
+              ? full.replace(/&.*$/, '')
+              : full.split('?')[0].replace(/\/+$/, '')
+            const rect = a.getBoundingClientRect()
+            const linkTxt = (a.innerText || a.getAttribute('aria-label') || '').trim().toLowerCase()
+            if (rect.top < 240 || linkTxt.includes('trang cá nhân') || linkTxt.includes('profile') || linkTxt === headerName.toLowerCase()) {
+              profileUrl = cleaned
+              break
+            }
+            if (!profileUrl) profileUrl = cleaned
+          }
+
           const msgRows = Array.from(document.querySelectorAll('div[role="main"] div[role="row"]')) as HTMLElement[]
           const messages: Array<{ sender: 'them' | 'me'; text: string; isNonText?: boolean }> = []
           const mainEl = document.querySelector('div[role="main"]')
           const mainRect = mainEl?.getBoundingClientRect()
           const midX = mainRect ? mainRect.left + mainRect.width / 2 : window.innerWidth * 0.65
 
-          const noisePattern = /^(đã xem|đã gửi|đã nhận|sent|delivered|seen|you sent|bạn đã gửi|\d{1,2}:\d{2}(\s*(am|pm|sa|ch))?|hôm nay|hôm qua)$/i
+          const noisePattern = /^(đã xem|đã gửi|đã nhận|sent|delivered|seen|you sent|bạn đã gửi|đang nhập|\d{1,2}:\d{2}(\s*(am|pm|sa|ch))?|hôm nay|hôm qua|enter)$/i
           const extractRowMessages = (rows: HTMLElement[]) => {
             for (const row of rows.slice(-20)) {
               const dirNodes = Array.from(row.querySelectorAll('div[dir="auto"], span[dir="auto"]')) as HTMLElement[]
@@ -1009,17 +1776,20 @@ export class AiMessengerService {
 
           extractRowMessages(msgRows)
           if (messages.length === 0) {
-            const fallbackNodes = Array.from(document.querySelectorAll('div[role="main"] div[data-scope="messages_table"] div[dir="auto"]')) as HTMLElement[]
-            for (const node of fallbackNodes.slice(-15)) {
+            const fallbackNodes = Array.from(document.querySelectorAll('div[role="main"] [dir="auto"]')) as HTMLElement[]
+            for (const node of fallbackNodes.slice(-25)) {
+              if (node.closest('[role="textbox"]')) continue
+              const rect = node.getBoundingClientRect()
+              if (rect.top < 120 || rect.bottom > window.innerHeight - 65 || rect.height < 12) continue
               const t = (node.innerText || '').trim()
               if (!t || t.length > 800 || noisePattern.test(t) || t === headerName) continue
-              const rect = node.getBoundingClientRect()
+              if (messages.length > 0 && messages[messages.length - 1].text === t) continue
               const sender: 'them' | 'me' = rect.left + rect.width / 2 > midX ? 'me' : 'them'
               messages.push({ sender, text: t })
             }
           }
-          return { candidateName: headerName, messages }
-        }, thread.label).catch(() => ({ candidateName: thread.label, messages: [] as Array<{ sender: 'them' | 'me'; text: string; isNonText?: boolean }> }))
+          return { candidateName: headerName, profileUrl, messages }
+        }, thread.label).catch(() => ({ candidateName: thread.label, profileUrl: '', messages: [] as Array<{ sender: 'them' | 'me'; text: string; isNonText?: boolean }> }))
 
         const normalizedMsgs = convo.messages
           .map((m) => ({
@@ -1052,11 +1822,26 @@ export class AiMessengerService {
           await this.telegramBridge?.syncThreadMessages({
             threadKey,
             threadUrl: thread.href,
+            candidateProfileUrl: convo.profileUrl,
             accountId: account.id,
             accountLabel,
             candidateName: convo.candidateName,
             messages: normalizedMsgs.slice(-15),
           })
+        } else {
+          await this.telegramBridge?.syncThreadMessages({
+            threadKey,
+            threadUrl: thread.href,
+            candidateProfileUrl: convo.profileUrl,
+            accountId: account.id,
+            accountLabel,
+            candidateName: convo.candidateName || thread.label,
+            messages: [{ sender: 'them', text: thread.preview || 'Có tin nhắn mới trên Messenger' }],
+          })
+        }
+
+        if (!this.replyRunning || !config.autoReplyMessages) {
+          continue
         }
 
         if (this.store.isAiThreadPaused(threadKey)) {
@@ -1207,6 +1992,7 @@ export class AiMessengerService {
           this.log(`✅ AI đã trả lời "${convo.candidateName}": "${aiReply.reply}"`)
         }
       }
+      return unreadThreads.length
     } finally {
       await context.close().catch(() => {})
     }

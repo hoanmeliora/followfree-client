@@ -219,6 +219,14 @@ export interface TelegramTopicBinding {
   updatedAt: number
 }
 
+export interface TelegramPendingLearn {
+  id: string
+  question: string
+  answer: string
+  candidateName: string
+  createdAt: number
+}
+
 export interface AiFaqItem {
   id: string
   question: string
@@ -1764,5 +1772,24 @@ export class StoreService {
     const existing = this.getTelegramSyncedSigs()
     const merged = Array.from(new Set([...existing, ...sigs])).slice(-2000)
     ;(this.store as any).set('telegramSyncedSigs', merged)
+  }
+
+  saveTelegramPendingLearn(item: TelegramPendingLearn): void {
+    const map = ((this.store as any).get('telegramPendingLearns') as Record<string, TelegramPendingLearn>) ?? {}
+    map[item.id] = item
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1].createdAt - a[1].createdAt)
+      .slice(0, 200)
+    ;(this.store as any).set('telegramPendingLearns', Object.fromEntries(entries))
+  }
+
+  popTelegramPendingLearn(id: string): TelegramPendingLearn | null {
+    const map = ((this.store as any).get('telegramPendingLearns') as Record<string, TelegramPendingLearn>) ?? {}
+    const found = map[id] ?? null
+    if (found) {
+      delete map[id]
+      ;(this.store as any).set('telegramPendingLearns', map)
+    }
+    return found
   }
 }
