@@ -124,8 +124,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   aiClearInboxItems: () => ipcRenderer.invoke('ai:clearInboxItems'),
   aiOpenInboxThread: (data: { accountId: string; threadUrl: string; threadKey: string }) =>
     ipcRenderer.invoke('ai:openInboxThread', data),
+  aiGetTelegramInfo: () => ipcRenderer.invoke('ai:getTelegramInfo'),
+  aiTestTelegram: () => ipcRenderer.invoke('ai:testTelegram'),
+  aiRestartTelegram: () => ipcRenderer.invoke('ai:restartTelegram'),
   aiUpdateAccountProxy: (id: string, proxy: string) => ipcRenderer.invoke('ai:updateAccountProxy', { id, proxy }),
   aiUpdateMessengerPin: (id: string, pin: string) => ipcRenderer.invoke('ai:updateMessengerPin', { id, pin }),
+  aiUpdateTelegramGroup: (id: string, groupId: string) => ipcRenderer.invoke('ai:updateTelegramGroup', { id, groupId }),
   aiRemoveAccount: (id: string) => ipcRenderer.invoke('ai:removeAccount', id),
   aiClearDmLimit: (id: string) => ipcRenderer.invoke('ai:clearDmLimit', id),
   aiGetPendingQuestions: () => ipcRenderer.invoke('ai:getPendingQuestions'),

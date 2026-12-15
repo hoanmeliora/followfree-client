@@ -153,9 +153,13 @@ declare global {
       aiMarkInboxRead?: (threadKey: string) => Promise<{ success: boolean }>
       aiClearInboxItems?: () => Promise<{ success: boolean }>
       aiOpenInboxThread?: (data: { accountId: string; threadUrl: string; threadKey: string }) => Promise<{ success: boolean; error?: string }>
+      aiGetTelegramInfo?: () => Promise<{ running: boolean; enabled: boolean; hasToken: boolean; hasDefaultGroup: boolean; botUsername?: string; lastError?: string }>
+      aiTestTelegram?: () => Promise<{ success: boolean; botUsername?: string; error?: string }>
+      aiRestartTelegram?: () => Promise<{ running: boolean; enabled: boolean; hasToken: boolean; hasDefaultGroup: boolean; botUsername?: string; lastError?: string }>
       fetchAccountJoinedGroups?: (accountId: string) => Promise<{ success: boolean; groups: string[]; error?: string }>
       aiUpdateAccountProxy?: (id: string, proxy: string) => Promise<{ success: boolean; account?: any }>
       aiUpdateMessengerPin?: (id: string, pin: string) => Promise<{ success: boolean }>
+      aiUpdateTelegramGroup?: (id: string, groupId: string) => Promise<{ success: boolean }>
       aiRemoveAccount?: (id: string) => Promise<{ success: boolean }>
       aiClearDmLimit?: (id: string) => Promise<{ success: boolean }>
       aiGetPendingQuestions?: () => Promise<any[]>

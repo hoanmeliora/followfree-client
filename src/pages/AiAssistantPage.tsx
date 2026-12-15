@@ -36,6 +36,7 @@ export interface AiConfig {
   autoOutreachLeads?: boolean
   maxOutreachPerDay?: number
   outreachDelayMinutes?: number
+  replyCheckIntervalMinutes?: number
   activeHoursEnabled?: boolean
   activeStartHour?: number
   activeEndHour?: number
@@ -50,6 +51,9 @@ export interface AiConfig {
   outreachCommentTemplates?: string[]
   outreachMode?: 'dm_and_friend' | 'friend_and_comment' | 'dm_friends_only'
   autoAddFriendBeforeMessage?: boolean
+  telegramEnabled?: boolean
+  telegramBotToken?: string
+  telegramDefaultGroupId?: string
   driveBackupDir?: string
   lastBackupAt?: number
 }
@@ -143,11 +147,15 @@ export function AiAssistantPage() {
     autoOutreachLeads: false,
     maxOutreachPerDay: 10,
     outreachDelayMinutes: 3,
+    replyCheckIntervalMinutes: 30,
     activeHoursEnabled: true,
     activeStartHour: 8,
     activeEndHour: 21,
     browseAfterOutreachSeconds: 50,
     maxConcurrentOutreach: 1,
+    telegramEnabled: false,
+    telegramBotToken: '',
+    telegramDefaultGroupId: '',
   outreachIntroOnly: true,
     outreachMode: 'dm_and_friend',
     outreachGreetingTemplate: 'Em chào {xung_ho} ạ, {xung_ho} đang tìm việc làm có phải không ạ?',
@@ -177,13 +185,14 @@ export function AiAssistantPage() {
 
   const [activeSubTab, setActiveSubTab] = useState<'accounts' | 'jobs' | 'learning' | 'care'>('accounts')
   const [saveMessage, setSaveMessage] = useState<{ text: string; kind: 'success' | 'error' } | null>(null)
-  const [fbAccounts, setFbAccounts] = useState<Array<{ id: string; username: string; status: string; proxy?: string; dmLimitedUntil?: number; isDmLimited?: boolean; unreadMessageCount?: number; dailyStats?: { outreachToday?: number } }>>([])
+  const [fbAccounts, setFbAccounts] = useState<Array<{ id: string; username: string; displayName?: string; telegramGroupId?: string; status: string; proxy?: string; dmLimitedUntil?: number; isDmLimited?: boolean; unreadMessageCount?: number; dailyStats?: { outreachToday?: number } }>>([])
   const [aiLoginLoading, setAiLoginLoading] = useState(false)
   const [showImportBox, setShowImportBox] = useState(false)
   const [importText, setImportText] = useState('')
   const [importingAcc, setImportingAcc] = useState(false)
   const [proxyDrafts, setProxyDrafts] = useState<Record<string, string>>({})
   const [messengerPinDrafts, setMessengerPinDrafts] = useState<Record<string, string>>({})
+  const [telegramGroupDrafts, setTelegramGroupDrafts] = useState<Record<string, string>>({})
   const [fetchingGroupsAccId, setFetchingGroupsAccId] = useState<string | null>(null)
   const [joinedGroupsModal, setJoinedGroupsModal] = useState<{ username: string; groupsText: string; count: number; copied: boolean } | null>(null)
   const [replyRunning, setReplyRunning] = useState(false)
@@ -193,6 +202,8 @@ export function AiAssistantPage() {
 
   const [pendingQuestions, setPendingQuestions] = useState<PendingQuestion[]>([])
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([])
+  const [telegramInfo, setTelegramInfo] = useState<{ running: boolean; enabled: boolean; hasToken: boolean; hasDefaultGroup: boolean; botUsername?: string; lastError?: string } | null>(null)
+  const [testingTelegram, setTestingTelegram] = useState(false)
   const [pausedThreads, setPausedThreads] = useState<PausedThread[]>([])
   const [faqItems, setFaqItems] = useState<FaqItem[]>([])
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({})
@@ -225,10 +236,13 @@ export function AiAssistantPage() {
     if (Array.isArray(accs)) {
       setFbAccounts(accs)
       const drafts: Record<string, string> = {}
+      const tgDrafts: Record<string, string> = {}
       accs.forEach((a) => {
         drafts[a.id] = a.proxy || ''
+        tgDrafts[a.id] = a.telegramGroupId || ''
       })
       setProxyDrafts(drafts)
+      setTelegramGroupDrafts(tgDrafts)
       const validIds = new Set(accs.map((a) => a.id))
       setConfig((prev) => ({
         ...prev,
@@ -264,18 +278,20 @@ export function AiAssistantPage() {
   }
 
   const refreshLearningData = async () => {
-    const [pending, paused, faqs, cares, inbox] = await Promise.all([
+    const [pending, paused, faqs, cares, inbox, tgInfo] = await Promise.all([
       window.electronAPI?.aiGetPendingQuestions?.(),
       window.electronAPI?.aiGetPausedThreads?.(),
       window.electronAPI?.aiGetFaqItems?.(),
       window.electronAPI?.aiGetCareCandidates?.(),
       window.electronAPI?.aiGetInboxItems?.(),
+      window.electronAPI?.aiGetTelegramInfo?.(),
     ])
     if (Array.isArray(pending)) setPendingQuestions(pending.filter((p) => p.status === 'pending'))
     if (Array.isArray(paused)) setPausedThreads(paused)
     if (Array.isArray(faqs)) setFaqItems(faqs)
     if (Array.isArray(cares)) setCareCandidates(cares)
     if (Array.isArray(inbox)) setInboxItems(inbox)
+    if (tgInfo) setTelegramInfo(tgInfo)
   }
 
   useEffect(() => {
@@ -316,11 +332,15 @@ export function AiAssistantPage() {
             autoOutreachLeads: Boolean(savedConfig.autoOutreachLeads),
             maxOutreachPerDay: savedConfig.maxOutreachPerDay ?? 10,
             outreachDelayMinutes: savedConfig.outreachDelayMinutes ?? 3,
+            replyCheckIntervalMinutes: savedConfig.replyCheckIntervalMinutes ?? 30,
             activeHoursEnabled: savedConfig.activeHoursEnabled ?? true,
             activeStartHour: savedConfig.activeStartHour ?? 8,
             activeEndHour: savedConfig.activeEndHour ?? 21,
             browseAfterOutreachSeconds: savedConfig.browseAfterOutreachSeconds ?? 50,
             maxConcurrentOutreach: savedConfig.maxConcurrentOutreach ?? 1,
+            telegramEnabled: Boolean(savedConfig.telegramEnabled),
+            telegramBotToken: savedConfig.telegramBotToken || '',
+            telegramDefaultGroupId: savedConfig.telegramDefaultGroupId || '',
             ownerNotifyUrl: savedConfig.ownerNotifyUrl || '',
             pauseReplyMessage: savedConfig.pauseReplyMessage || '',
             outreachIntroOnly: savedConfig.outreachIntroOnly ?? true,
@@ -1531,6 +1551,30 @@ export function AiAssistantPage() {
                         Lưu PIN
                       </button>
                     </div>
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginTop: '6px' }}>
+                      <input
+                        type="text"
+                        placeholder="Telegram Group ID riêng (vd: -1001234567890)"
+                        disabled={aiAutoRunning}
+                        value={telegramGroupDrafts[acc.id] ?? ''}
+                        onChange={(e) => setTelegramGroupDrafts({ ...telegramGroupDrafts, [acc.id]: e.target.value.trim() })}
+                        style={{ flex: 1, padding: '6px 10px', fontSize: '12px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#ffffff', color: '#0f172a' }}
+                      />
+                      <button
+                        type="button"
+                        className="ai-btn-secondary"
+                        style={{ padding: '6px 10px', fontSize: '12px' }}
+                        disabled={aiAutoRunning}
+                        onClick={async () => {
+                          const groupId = (telegramGroupDrafts[acc.id] || '').trim()
+                          await window.electronAPI?.aiUpdateTelegramGroup?.(acc.id, groupId)
+                          setSaveMessage({ text: `Đã lưu Telegram Group ID cho ${acc.displayName || acc.username}.`, kind: 'success' })
+                          await refreshAiAccounts()
+                        }}
+                      >
+                        Lưu Group TG
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -2046,6 +2090,23 @@ export function AiAssistantPage() {
               </div>
             </div>
 
+            <div className="ai-form-group" style={{ marginTop: '12px', marginBottom: 0 }}>
+              <label>⏱️ Chu kỳ tự động check tin nhắn Messenger mới (phút / lần)</label>
+              <input
+                type="number"
+                min={1}
+                max={120}
+                disabled={replyRunning}
+                value={config.replyCheckIntervalMinutes ?? 30}
+                onChange={(e) =>
+                  setConfig({
+                    ...config,
+                    replyCheckIntervalMinutes: Math.max(1, Math.min(120, parseInt(e.target.value, 10) || 30)),
+                  })
+                }
+              />
+            </div>
+
             <div style={{ display: 'flex', gap: '10px', marginTop: '16px', flexWrap: 'wrap' }}>
               <button
                 type="button"
@@ -2184,6 +2245,93 @@ export function AiAssistantPage() {
                 })}
               </div>
             )}
+          </div>
+
+          <div className="ai-card" style={{ marginBottom: '16px', borderLeft: '4px solid #2563eb' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '10px' }}>
+              <div>
+                <h3 style={{ margin: '0 0 4px 0' }}>✈️ Đồng bộ Chat 2 Chiều qua Telegram Topics (Trên Điện Thoại)</h3>
+                <p className="ai-hint" style={{ margin: 0 }}>
+                  Mỗi nick chính 1 Group Telegram (bật Topics), mỗi ứng viên 1 chủ đề riêng. Dùng 4G/Wi-Fi ở đâu cũng nhận thông báo và nhắn trả lời trực tiếp sang Messenger.
+                </p>
+              </div>
+              <span
+                style={{
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  padding: '4px 10px',
+                  borderRadius: '999px',
+                  background: telegramInfo?.running ? '#dcfce7' : '#f1f5f9',
+                  color: telegramInfo?.running ? '#166534' : '#475569',
+                }}
+              >
+                {telegramInfo?.running
+                  ? `🟢 Đang chạy${telegramInfo.botUsername ? ` (@${telegramInfo.botUsername})` : ''}`
+                  : '⚪ Đang tắt'}
+              </span>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.5fr 1fr', gap: '10px', alignItems: 'end' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontSize: '13px', fontWeight: 600, paddingBottom: '8px' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(config.telegramEnabled)}
+                  onChange={(e) => setConfig({ ...config, telegramEnabled: e.target.checked })}
+                />
+                Bật đồng bộ Telegram
+              </label>
+              <div className="ai-form-group" style={{ margin: 0 }}>
+                <label>🤖 Telegram Bot Token (từ @BotFather)</label>
+                <input
+                  type="password"
+                  value={config.telegramBotToken || ''}
+                  onChange={(e) => setConfig({ ...config, telegramBotToken: e.target.value })}
+                  placeholder="123456789:AAH..."
+                />
+              </div>
+              <div className="ai-form-group" style={{ margin: 0 }}>
+                <label>🆔 Group ID mặc định (dự phòng)</label>
+                <input
+                  type="text"
+                  value={config.telegramDefaultGroupId || ''}
+                  onChange={(e) => setConfig({ ...config, telegramDefaultGroupId: e.target.value.trim() })}
+                  placeholder="-100..."
+                />
+              </div>
+            </div>
+
+            <div style={{ marginTop: '12px', padding: '10px 12px', borderRadius: '8px', background: '#f8fafc', border: '1px solid #e2e8f0', fontSize: '12px', color: '#334155', lineHeight: 1.6 }}>
+              <div><strong>Cách thiết lập nhanh (2 phút):</strong></div>
+              <div>1. Nhắn <code>@BotFather</code> trên Telegram → gõ <code>/newbot</code> để lấy <strong>Bot Token</strong> dán vào ô trên.</div>
+              <div>2. Tạo <strong>1 Group Telegram cho mỗi nick chính</strong> → vào Cài đặt Group bật <strong>Topics (Chủ đề)</strong> → thêm Bot vào Group và cấp quyền <strong>Admin (Quản trị viên)</strong>.</div>
+              <div>3. Gõ <code>/id</code> trong từng Group → Bot trả về mã <code>-100...</code> → dán vào ô <strong>Telegram Group ID riêng</strong> của nick tương ứng ở danh sách nick phía trên. (Gõ <code>/check</code> trong Group để kiểm tra tin mới ngay).</div>
+              {telegramInfo?.lastError && (
+                <div style={{ marginTop: '6px', color: '#dc2626', fontWeight: 600 }}>⚠️ {telegramInfo.lastError}</div>
+              )}
+            </div>
+
+            <div style={{ marginTop: '12px', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="ai-btn-secondary"
+                disabled={testingTelegram}
+                onClick={async () => {
+                  setTestingTelegram(true)
+                  await handleSaveConfig()
+                  const testRes = await window.electronAPI?.aiTestTelegram?.()
+                  setTestingTelegram(false)
+                  if (testRes?.success) {
+                    setSaveMessage({ text: `Kết nối thành công Bot @${testRes.botUsername}!`, kind: 'success' })
+                  } else {
+                    setSaveMessage({ text: testRes?.error || 'Chưa kết nối được Telegram Bot.', kind: 'error' })
+                  }
+                  const nextInfo = await window.electronAPI?.aiRestartTelegram?.()
+                  if (nextInfo) setTelegramInfo(nextInfo)
+                }}
+              >
+                {testingTelegram ? '⏳ Đang kiểm tra...' : '💾 Lưu, Kiểm tra Bot & Khởi động Telegram'}
+              </button>
+            </div>
           </div>
 
           <div className="ai-card" style={{ marginBottom: '16px' }}>

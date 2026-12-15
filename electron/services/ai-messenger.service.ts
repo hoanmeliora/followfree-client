@@ -2,6 +2,7 @@ import { createHash } from 'crypto'
 import { BrowserContext, Page } from 'playwright'
 import { AiService } from './ai.service'
 import { StoreService, SocialAccount, AiVerdictOutcome, AiConfig, normalizeFacebookProfileLink } from './store.service'
+import type { TelegramBridgeService } from './telegram-bridge.service'
 
 type PushEvent = (channel: string, data: unknown) => void
 type CreateManagedSession = (accountId: string) => Promise<{ context: BrowserContext; page: Page } | null>
@@ -101,6 +102,7 @@ export class AiMessengerService {
   private readonly accountLastSessionEndedAt = new Map<string, number>()
   private readonly leadFailureCounts = new Map<string, number>()
   private recentLogs: Array<{ time: string; message: string }> = []
+  private telegramBridge: TelegramBridgeService | null = null
 
   constructor(
     private readonly store: StoreService,
@@ -109,6 +111,10 @@ export class AiMessengerService {
     private readonly isProfileBusy: (accountId: string) => boolean,
     private readonly pushEvent: PushEvent,
   ) {}
+
+  setTelegramBridge(bridge: TelegramBridgeService): void {
+    this.telegramBridge = bridge
+  }
 
   isRunning(): boolean {
     return this.replyRunning || this.outreachRunning
@@ -281,7 +287,13 @@ export class AiMessengerService {
       this.replyBusy = false
       this.pushEvent('ai:status', this.getStatus())
       if (this.replyRunning) {
-        this.scheduleReply(randomInt(90_000, 150_000))
+        const latestConfig = this.store.getAiConfig()
+        const mins = Math.max(1, Math.min(120, Math.floor(latestConfig.replyCheckIntervalMinutes ?? 30)))
+        const baseMs = mins * 60_000
+        const jitterMs = Math.round(baseMs * 0.1)
+        const nextDelayMs = randomInt(Math.max(30_000, baseMs - jitterMs), baseMs + jitterMs)
+        this.log(`⏳ Đã check xong Messenger, nghỉ ~${Math.round(nextDelayMs / 60_000)} phút rồi kiểm tra lượt tiếp theo...`)
+        this.scheduleReply(nextDelayMs)
       }
     }
   }
@@ -656,6 +668,81 @@ export class AiMessengerService {
     }
   }
 
+  async triggerReplyCheckNow(): Promise<{ success: boolean; error?: string }> {
+    if (this.replyBusy) {
+      return { success: false, error: 'Đang kiểm tra Messenger rồi, vui lòng đợi vài giây...' }
+    }
+    this.replyBusy = true
+    this.pushEvent('ai:status', this.getStatus())
+    try {
+      await this.runInboxReplyCycle()
+      return { success: true }
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Lỗi khi kiểm tra Messenger' }
+    } finally {
+      this.replyBusy = false
+      this.pushEvent('ai:status', this.getStatus())
+    }
+  }
+
+  async sendDirectReplyFromMobile(
+    threadKey: string,
+    replyText: string,
+  ): Promise<{ success: boolean; error?: string }> {
+    const cleanText = (replyText || '').trim()
+    if (!cleanText) return { success: false, error: 'Nội dung tin nhắn không được để trống.' }
+
+    const item = this.store.getAiInboxItems().find((x) => x.threadKey === threadKey)
+    if (!item) return { success: false, error: 'Không tìm thấy cuộc trò chuyện này.' }
+
+    const account = this.store.findAccountById(item.accountId)
+    if (!account) return { success: false, error: 'Không tìm thấy tài khoản Facebook phụ trách đoạn chat này.' }
+    if (this.isProfileBusy(account.id)) {
+      return { success: false, error: `Nick ${account.username} đang bận tác vụ khác, vui lòng thử lại sau 10–20 giây!` }
+    }
+
+    const session = await this.createManagedSession(account.id)
+    if (!session) return { success: false, error: 'Không khởi tạo được trình duyệt cho nick này.' }
+    const { context, page } = session
+
+    try {
+      await page.goto(item.threadUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
+      await sleep(randomInt(2200, 3400))
+
+      if (await this.checkLoginScreen(page)) {
+        this.store.updateAccountStatus(account.id, 'CHECKPOINT')
+        return { success: false, error: `Nick ${account.username} bị hết phiên đăng nhập (CHECKPOINT).` }
+      }
+
+      const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
+      if (!(await humanClick(inputBox))) {
+        return { success: false, error: 'Không tìm thấy ô nhập tin nhắn trong cuộc trò chuyện.' }
+      }
+
+      await sleep(randomInt(350, 700))
+      await humanType(page, cleanText)
+      await sleep(randomInt(400, 850))
+      await page.keyboard.press('Enter')
+      await sleep(randomInt(1500, 2300))
+
+      this.store.recordAiSentText(item.threadKey, cleanText)
+      this.store.appendAiInboxMessage(item.threadKey, { sender: 'me', text: cleanText })
+      this.store.pauseAiThread({
+        threadKey: item.threadKey,
+        threadUrl: item.threadUrl,
+        candidateName: item.candidateName,
+        reason: 'owner_takeover',
+      })
+      this.pushEvent('ai:data_updated', {})
+      this.log(`📱 [Mobile Web -> ${account.username}] Chủ vừa nhắn tới "${item.candidateName}": "${cleanText}"`)
+      return { success: true }
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Lỗi khi gửi tin nhắn qua trình duyệt' }
+    } finally {
+      await context.close().catch(() => {})
+    }
+  }
+
   private async runInboxReplyCycle(): Promise<void> {
     const config = this.store.getAiConfig()
     const account = this.pickReplyAccount(config.replyAccountId)
@@ -672,6 +759,7 @@ export class AiMessengerService {
       this.log(`💬 [${account.username}] Đang kiểm tra tin nhắn Messenger mới đến...`)
       await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 35000 })
       await sleep(4000)
+      await this.recoverMessengerHistory(page, account.messengerPin)
 
       if (await this.checkLoginScreen(page)) {
         this.log(`🚨 Tài khoản ${account.username} hết phiên đăng nhập -> đánh dấu CHECKPOINT`)
@@ -679,32 +767,140 @@ export class AiMessengerService {
         return
       }
 
-      // Tìm các hội thoại chưa đọc ở danh sách bên trái
-      const unreadThreads = await page.evaluate(() => {
+      // Lấy tên Facebook thật của tài khoản đang đăng nhập để hiển thị thay cho ID FB_...
+      const detectedAccountName = await page.evaluate(() => {
+        const ignore = /^(facebook|messenger|tài khoản|account|trang cá nhân của bạn|your profile|menu|thông báo|notifications)$/i
+        const selectors = [
+          '[aria-label="Trang cá nhân của bạn"] img[alt]',
+          '[aria-label="Your profile"] img[alt]',
+          '[aria-label="Tài khoản"] img[alt]',
+          '[aria-label="Account"] img[alt]',
+          'div[role="banner"] img[alt]',
+          'a[href*="/me/"] img[alt]',
+        ]
+        for (const sel of selectors) {
+          const imgs = Array.from(document.querySelectorAll(sel)) as HTMLImageElement[]
+          for (const img of imgs) {
+            const alt = (img.getAttribute('alt') || '').trim()
+            if (alt && alt.length >= 2 && alt.length <= 60 && !ignore.test(alt)) {
+              return alt
+            }
+          }
+        }
+        return ''
+      }).catch(() => '')
+
+      if (detectedAccountName) {
+        this.store.updateAccountDisplayName(account.id, detectedAccountName)
+      }
+      const accountLabel = detectedAccountName || account.displayName || account.username
+
+      // Ưu tiên bấm sang tab "Chưa đọc" / "Unread" ở cột trái Messenger để lấy chính xác toàn bộ tin nhắn chưa đọc
+      const switchedToUnreadTab = await page.evaluate(() => {
+        const candidates = Array.from(
+          document.querySelectorAll('[role="button"], [role="tab"], button, a, span')
+        ) as HTMLElement[]
+        for (const el of candidates) {
+          if (el.closest('div[role="main"]')) continue
+          const txt = (el.innerText || el.textContent || '').trim().toLowerCase()
+          if (txt !== 'chưa đọc' && txt !== 'unread') continue
+          const rect = el.getBoundingClientRect()
+          if (rect.width < 20 || rect.height < 16 || rect.left > window.innerWidth * 0.45 || rect.top > 320) continue
+          const target = (el.closest('[role="button"], [role="tab"], button, a') as HTMLElement) || el
+          target.click()
+          return true
+        }
+        return false
+      }).catch(() => false)
+
+      if (switchedToUnreadTab) {
+        this.log(`🔎 [${account.username}] Đã chuyển sang tab "Chưa đọc" để kiểm tra tin nhắn mới.`)
+        await sleep(2500)
+      }
+
+      // Nếu đã ở tab "Chưa đọc", toàn bộ hội thoại ở cột trái đều là chưa đọc; nếu không thấy tab thì fallback check theo badge/bold/dot/top 3
+      const unreadThreads = await page.evaluate((inUnreadTab: boolean) => {
         const results: Array<{ href: string; label: string; preview: string }> = []
         const links = Array.from(document.querySelectorAll('a[href*="/messages/t/"]')) as HTMLAnchorElement[]
+        let seenIndex = 0
         for (const a of links) {
+          if (a.closest('div[role="main"]')) continue
+          const rect = a.getBoundingClientRect()
+          if (rect.width < 40 || rect.height < 20) continue
+
           const href = (a.href || '').split('?')[0]
           if (!href) continue
-          const aria = (a.getAttribute('aria-label') || a.closest('[role="row"]')?.getAttribute('aria-label') || '').toLowerCase()
-          const hasUnreadBadge = Boolean(a.closest('[role="row"]')?.querySelector('[aria-label*="chưa đọc" i], [aria-label*="unread" i]'))
-          const isUnread = aria.includes('chưa đọc') || aria.includes('unread') || hasUnreadBadge
-          if (isUnread) {
-            const lines = (a.innerText || '')
-              .split('\n')
-              .map((line) => line.trim())
-              .filter(Boolean)
+
+          const row = a.closest('[role="row"]') || a
+          const rawText = ((row as HTMLElement).innerText || a.innerText || '')
+          const ignoreLabel = /^(đoạn chat|chats?|chưa đọc|unread|đang hoạt động|active now|tin nhắn mới|·)$/i
+          const lines = rawText
+            .split('\n')
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0 && !ignoreLabel.test(line))
+          const avatarAlt = (row.querySelector('img[alt]')?.getAttribute('alt') || '').trim()
+          const candidateLabel =
+            (lines[0] && !ignoreLabel.test(lines[0]) ? lines[0] : '') ||
+            (avatarAlt && !ignoreLabel.test(avatarAlt) ? avatarAlt : '') ||
+            'Ứng viên'
+          const preview = lines.slice(1, 3).join(' • ') || ''
+
+          if (inUnreadTab) {
             results.push({
               href,
-              label: lines[0] || 'Ứng viên',
-              preview: lines.slice(1, 3).join(' • ') || 'Có tin nhắn chưa đọc mới',
+              label: candidateLabel,
+              preview: preview || 'Có tin nhắn mới',
+            })
+            continue
+          }
+
+          const aria = (a.getAttribute('aria-label') || row.getAttribute('aria-label') || '').toLowerCase()
+          const hasUnreadBadge = Boolean(row.querySelector('[aria-label*="chưa đọc" i], [aria-label*="unread" i]'))
+
+          // Kiểm tra chữ in đậm hoặc chấm xanh (Facebook Web mới thường không gắn aria-label "unread")
+          let hasBoldOrDot = false
+          const spans = Array.from(row.querySelectorAll('span')) as HTMLElement[]
+          for (const sp of spans) {
+            const fw = parseInt(window.getComputedStyle(sp).fontWeight || '400', 10)
+            if (!Number.isNaN(fw) && fw >= 600 && (sp.innerText || '').trim().length > 0) {
+              // Bỏ qua dòng đầu tiên là tên (vốn hay bold), chỉ check dòng tin nhắn xem trước hoặc badge
+              if (spans.indexOf(sp) > 0) {
+                hasBoldOrDot = true
+                break
+              }
+            }
+          }
+          if (!hasBoldOrDot) {
+            const divs = Array.from(row.querySelectorAll('div, span')) as HTMLElement[]
+            for (const d of divs) {
+              const r = d.getBoundingClientRect()
+              if (r.width >= 6 && r.width <= 14 && r.height >= 6 && r.height <= 14) {
+                const bg = window.getComputedStyle(d).backgroundColor
+                if (bg && (bg.includes('0, 132, 255') || bg.includes('8, 102, 255') || bg.includes('24, 119, 242') || bg.includes('0, 100, 224'))) {
+                  hasBoldOrDot = true
+                  break
+                }
+              }
+            }
+          }
+
+          const isOutgoingPreview = /^(bạn|you)\s*:/i.test(preview)
+          const isTopIncoming = seenIndex < 3 && preview.length > 0 && !isOutgoingPreview
+          seenIndex += 1
+
+          const isUnread = aria.includes('chưa đọc') || aria.includes('unread') || hasUnreadBadge || hasBoldOrDot || isTopIncoming
+          if (isUnread) {
+            results.push({
+              href,
+              label: candidateLabel,
+              preview: preview || 'Có tin nhắn mới',
             })
           }
         }
         const unique = new Map<string, { href: string; label: string; preview: string }>()
         for (const r of results) if (!unique.has(r.href)) unique.set(r.href, r)
         return Array.from(unique.values())
-      }).catch(() => [] as Array<{ href: string; label: string; preview: string }>)
+      }, switchedToUnreadTab).catch(() => [] as Array<{ href: string; label: string; preview: string }>)
 
       if (unreadThreads.length === 0) {
         this.log(`✅ [${account.username}] Đã kiểm tra Messenger, hiện chưa có tin nhắn chưa đọc mới.`)
@@ -718,7 +914,7 @@ export class AiMessengerService {
           threadKey: this.normalizeThreadKey(t.href),
           threadUrl: t.href,
           accountId: account.id,
-          accountUsername: account.username,
+          accountUsername: accountLabel,
           candidateName: t.label,
           lastMessage: t.preview,
           status: 'unread',
@@ -736,42 +932,136 @@ export class AiMessengerService {
         if (!this.replyRunning || page.isClosed()) break
         const threadKey = this.normalizeThreadKey(thread.href)
 
-        if (this.store.isAiThreadPaused(threadKey)) {
-          continue
-        }
-
         await page.goto(thread.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
         await sleep(3000)
+        await this.recoverMessengerHistory(page, account.messengerPin)
 
-        const convo = await page.evaluate(() => {
-          const headerName = (document.querySelector('div[role="main"] h1, div[role="main"] h2 span')?.textContent || '').trim() || 'Bạn'
+        const convo = await page.evaluate((fallbackLabel: string) => {
+          const invalidNames = /^(đoạn chat|chats?|messenger|facebook|bạn|you|ứng viên)$/i
+          const nameSelectors = [
+            'div[role="main"] h1',
+            'div[role="main"] h2 span',
+            'div[role="main"] h2',
+            'div[role="main"] a[role="link"] span',
+          ]
+          let headerName = ''
+          for (const sel of nameSelectors) {
+            const nodes = Array.from(document.querySelectorAll(sel)) as HTMLElement[]
+            for (const n of nodes) {
+              const txt = (n.innerText || n.textContent || '').trim()
+              if (txt && txt.length <= 60 && !invalidNames.test(txt)) {
+                headerName = txt
+                break
+              }
+            }
+            if (headerName) break
+          }
+          if (!headerName) {
+            const titleClean = (document.title || '')
+              .replace(/^\(\d+\)\s*/, '')
+              .replace(/\s*\|\s*(messenger|facebook).*$/i, '')
+              .trim()
+            if (titleClean && !invalidNames.test(titleClean)) {
+              headerName = titleClean
+            }
+          }
+          if (!headerName) headerName = !invalidNames.test(fallbackLabel) ? fallbackLabel : 'Ứng viên'
+
           const msgRows = Array.from(document.querySelectorAll('div[role="main"] div[role="row"]')) as HTMLElement[]
           const messages: Array<{ sender: 'them' | 'me'; text: string; isNonText?: boolean }> = []
           const mainEl = document.querySelector('div[role="main"]')
           const mainRect = mainEl?.getBoundingClientRect()
           const midX = mainRect ? mainRect.left + mainRect.width / 2 : window.innerWidth * 0.65
 
-          for (const row of msgRows.slice(-12)) {
-            const textEl = row.querySelector('div[dir="auto"]') as HTMLElement | null
-            const text = (textEl?.innerText || '').trim()
-            if (text && text.length <= 800) {
-              const rect = textEl!.getBoundingClientRect()
-              const centerX = rect.left + rect.width / 2
-              const sender: 'them' | 'me' = centerX > midX ? 'me' : 'them'
-              messages.push({ sender, text })
-              continue
-            }
-            const mediaEl = row.querySelector('img, video, audio, svg[aria-label]') as HTMLElement | null
-            if (mediaEl) {
-              const rect = mediaEl.getBoundingClientRect()
-              if (rect.width > 16) {
-                const sender: 'them' | 'me' = rect.left + rect.width / 2 > midX ? 'me' : 'them'
-                messages.push({ sender, text: '', isNonText: true })
+          const noisePattern = /^(đã xem|đã gửi|đã nhận|sent|delivered|seen|you sent|bạn đã gửi|\d{1,2}:\d{2}(\s*(am|pm|sa|ch))?|hôm nay|hôm qua)$/i
+          const extractRowMessages = (rows: HTMLElement[]) => {
+            for (const row of rows.slice(-20)) {
+              const dirNodes = Array.from(row.querySelectorAll('div[dir="auto"], span[dir="auto"]')) as HTMLElement[]
+              let pickedText = ''
+              let pickedEl: HTMLElement | null = null
+              for (const node of dirNodes) {
+                const t = (node.innerText || '').trim()
+                if (!t || t.length > 800) continue
+                if (noisePattern.test(t)) continue
+                if (t === headerName) continue
+                if (t.length > pickedText.length) {
+                  pickedText = t
+                  pickedEl = node
+                }
+              }
+              if (pickedText && pickedEl) {
+                const rect = pickedEl.getBoundingClientRect()
+                const centerX = rect.left + rect.width / 2
+                const sender: 'them' | 'me' = centerX > midX ? 'me' : 'them'
+                messages.push({ sender, text: pickedText })
+                continue
+              }
+              const mediaEl = row.querySelector('img, video, audio, svg[aria-label]') as HTMLElement | null
+              if (mediaEl) {
+                const rect = mediaEl.getBoundingClientRect()
+                if (rect.width > 16) {
+                  const sender: 'them' | 'me' = rect.left + rect.width / 2 > midX ? 'me' : 'them'
+                  messages.push({ sender, text: '', isNonText: true })
+                }
               }
             }
           }
+
+          extractRowMessages(msgRows)
+          if (messages.length === 0) {
+            const fallbackNodes = Array.from(document.querySelectorAll('div[role="main"] div[data-scope="messages_table"] div[dir="auto"]')) as HTMLElement[]
+            for (const node of fallbackNodes.slice(-15)) {
+              const t = (node.innerText || '').trim()
+              if (!t || t.length > 800 || noisePattern.test(t) || t === headerName) continue
+              const rect = node.getBoundingClientRect()
+              const sender: 'them' | 'me' = rect.left + rect.width / 2 > midX ? 'me' : 'them'
+              messages.push({ sender, text: t })
+            }
+          }
           return { candidateName: headerName, messages }
-        }).catch(() => ({ candidateName: thread.label, messages: [] as Array<{ sender: 'them' | 'me'; text: string; isNonText?: boolean }> }))
+        }, thread.label).catch(() => ({ candidateName: thread.label, messages: [] as Array<{ sender: 'them' | 'me'; text: string; isNonText?: boolean }> }))
+
+        const normalizedMsgs = convo.messages
+          .map((m) => ({
+            sender: m.sender,
+            text: m.text || (m.isNonText ? '[Hình ảnh / Tệp đính kèm]' : ''),
+          }))
+          .filter((m) => m.text.length > 0)
+
+        if (normalizedMsgs.length > 0) {
+          const latestMsg = normalizedMsgs[normalizedMsgs.length - 1]
+          const previewSnippet =
+            normalizedMsgs
+              .filter((m) => m.sender === 'them')
+              .slice(-2)
+              .map((m) => m.text)
+              .join(' | ') || latestMsg.text
+
+          this.store.upsertAiInboxItem({
+            threadKey,
+            threadUrl: thread.href,
+            accountId: account.id,
+            accountUsername: accountLabel,
+            candidateName: convo.candidateName,
+            lastMessage: previewSnippet,
+            status: latestMsg.sender === 'me' ? 'read' : 'unread',
+            updatedAt: Date.now(),
+            messages: normalizedMsgs.slice(-25),
+          })
+          this.pushEvent('ai:data_updated', {})
+          await this.telegramBridge?.syncThreadMessages({
+            threadKey,
+            threadUrl: thread.href,
+            accountId: account.id,
+            accountLabel,
+            candidateName: convo.candidateName,
+            messages: normalizedMsgs.slice(-15),
+          })
+        }
+
+        if (this.store.isAiThreadPaused(threadKey)) {
+          continue
+        }
 
         if (convo.messages.length === 0) continue
 
@@ -804,18 +1094,6 @@ export class AiMessengerService {
             .slice(-2)
             .map((m) => m.text)
             .join(' | ') || lastMsg.text
-
-        this.store.upsertAiInboxItem({
-          threadKey,
-          threadUrl: thread.href,
-          accountId: account.id,
-          accountUsername: account.username,
-          candidateName: convo.candidateName,
-          lastMessage: lastCandidateSnippet,
-          status: lastMsg.sender === 'me' ? 'read' : 'unread',
-          updatedAt: Date.now(),
-        })
-        this.pushEvent('ai:data_updated', {})
         if (lastMsg.sender === 'me') continue
 
         const sig = createHash('sha1').update(`${threadKey}|${lastMsg.text}`).digest('hex').slice(0, 16)
@@ -840,11 +1118,12 @@ export class AiMessengerService {
             threadKey,
             threadUrl: thread.href,
             accountId: account.id,
-            accountUsername: account.username,
+            accountUsername: accountLabel,
             candidateName: convo.candidateName,
             lastMessage: lastCandidateSnippet,
             status: 'owner_needed',
             updatedAt: Date.now(),
+            messages: textMessages.slice(-25),
           })
           this.store.pauseAiThread({
             threadKey,
@@ -881,6 +1160,15 @@ export class AiMessengerService {
           }
 
           this.pushEvent('ai:data_updated', {})
+          await this.telegramBridge?.syncThreadMessages({
+            threadKey,
+            threadUrl: thread.href,
+            accountId: account.id,
+            accountLabel,
+            candidateName: convo.candidateName,
+            messages: textMessages.slice(-10),
+            extraNote: `❓ Câu hỏi ngoài dữ liệu (${aiReply.reason || 'AI chưa trả lời được'}). Bạn hãy nhắn trực tiếp vào chủ đề này để trả lời ứng viên!`,
+          })
           this.log(`❓ Câu hỏi khó từ "${convo.candidateName}" đã đẩy về bảng Chờ Chủ trả lời.`)
           continue
         }
@@ -900,13 +1188,22 @@ export class AiMessengerService {
             threadKey,
             threadUrl: thread.href,
             accountId: account.id,
-            accountUsername: account.username,
+            accountUsername: accountLabel,
             candidateName: convo.candidateName,
             lastMessage: lastCandidateSnippet,
             status: 'ai_replied',
             updatedAt: Date.now(),
+            messages: [...textMessages.slice(-24), { sender: 'me', text: aiReply.reply }],
           })
           this.pushEvent('ai:data_updated', {})
+          await this.telegramBridge?.syncThreadMessages({
+            threadKey,
+            threadUrl: thread.href,
+            accountId: account.id,
+            accountLabel,
+            candidateName: convo.candidateName,
+            messages: [...textMessages.slice(-10), { sender: 'me', text: aiReply.reply }],
+          })
           this.log(`✅ AI đã trả lời "${convo.candidateName}": "${aiReply.reply}"`)
         }
       }
@@ -1374,6 +1671,18 @@ export class AiMessengerService {
               const currentThreadKey = this.normalizeThreadKey(page.url())
               if (currentThreadKey.includes('/messages/t/')) {
                 this.store.recordAiSentText(currentThreadKey, message)
+                this.store.upsertAiInboxItem({
+                  threadKey: currentThreadKey,
+                  threadUrl: page.url().split('?')[0],
+                  accountId: account.id,
+                  accountUsername: account.username,
+                  candidateName: lead.authorName.replace(/^[💬📌]\s*/gu, '').trim(),
+                  lastMessage: message,
+                  status: 'ai_replied',
+                  updatedAt: Date.now(),
+                  messages: [{ sender: 'me', text: message }],
+                })
+                this.pushEvent('ai:data_updated', {})
               }
               this.log(`✉️ [${account.username}] Đã nhắn tin mời việc cho "${lead.authorName}": "${message}"`)
             } else {

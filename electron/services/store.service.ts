@@ -78,6 +78,7 @@ export interface SocialAccount {
   id: string
   platform: string
   username: string
+  displayName?: string
   avatarUrl?: string
   cookieData: string
   tokenData?: string
@@ -92,6 +93,7 @@ export interface SocialAccount {
   dmLimitedUntil?: number // Thời điểm hết hạn tạm nghỉ do đạt giới hạn tin nhắn chờ 24h trên Facebook
   friendRequestLimitedUntil?: number // Thời điểm hết hạn tạm ngưng gửi lời mời kết bạn (vẫn nhắn tin bình thường)
   messengerPin?: string // PIN khôi phục lịch sử Messenger, lưu riêng theo tài khoản
+  telegramGroupId?: string // Group ID Telegram bật Topics riêng cho nick chính này
 }
 
 interface AppData {
@@ -185,6 +187,7 @@ export interface AiConfig {
   autoOutreachLeads?: boolean
   maxOutreachPerDay?: number
   outreachDelayMinutes?: number
+  replyCheckIntervalMinutes?: number
   ownerNotifyUrl?: string
   pauseReplyMessage?: string
   outreachIntroOnly?: boolean
@@ -199,8 +202,21 @@ export interface AiConfig {
   activeEndHour?: number
   browseAfterOutreachSeconds?: number
   maxConcurrentOutreach?: number
+  telegramEnabled?: boolean
+  telegramBotToken?: string
+  telegramDefaultGroupId?: string
   driveBackupDir?: string
   lastBackupAt?: number
+}
+
+export interface TelegramTopicBinding {
+  threadKey: string
+  chatId: string
+  topicId: number
+  accountId: string
+  threadUrl: string
+  candidateName: string
+  updatedAt: number
 }
 
 export interface AiFaqItem {
@@ -253,6 +269,12 @@ export interface CandidateCareItem {
 
 export type AiVerdictOutcome = 'rejected' | 'pending' | 'sent_dm' | 'sent_comment' | 'failed'
 
+export interface AiInboxMessage {
+  sender: 'them' | 'me'
+  text: string
+  at?: number
+}
+
 export interface AiInboxItem {
   threadKey: string
   threadUrl: string
@@ -262,6 +284,7 @@ export interface AiInboxItem {
   lastMessage: string
   status: 'unread' | 'ai_replied' | 'owner_needed' | 'read'
   updatedAt: number
+  messages?: AiInboxMessage[]
 }
 
 export interface AiVerdictRecord {
@@ -839,6 +862,41 @@ export class StoreService {
     return this.getAccounts().find((a) => a.id === id) || this.getAiAccounts().find((a) => a.id === id)
   }
 
+  updateAccountDisplayName(id: string, displayName: string): void {
+    const clean = displayName.trim()
+    if (!clean) return
+    const accounts = this.getAccounts()
+    const idx = accounts.findIndex((a) => a.id === id)
+    if (idx !== -1 && accounts[idx].displayName !== clean) {
+      accounts[idx].displayName = clean
+      this.saveAccounts(accounts)
+    }
+    const aiAccounts = this.getAiAccounts()
+    const aiIdx = aiAccounts.findIndex((a) => a.id === id)
+    if (aiIdx !== -1 && aiAccounts[aiIdx].displayName !== clean) {
+      aiAccounts[aiIdx].displayName = clean
+      this.saveAiAccounts(aiAccounts)
+    }
+  }
+
+  updateAccountTelegramGroupId(id: string, groupId: string): void {
+    const clean = groupId.trim()
+    const accounts = this.getAccounts()
+    const idx = accounts.findIndex((a) => a.id === id)
+    if (idx !== -1) {
+      if (clean) accounts[idx].telegramGroupId = clean
+      else delete accounts[idx].telegramGroupId
+      this.saveAccounts(accounts)
+    }
+    const aiAccounts = this.getAiAccounts()
+    const aiIdx = aiAccounts.findIndex((a) => a.id === id)
+    if (aiIdx !== -1) {
+      if (clean) aiAccounts[aiIdx].telegramGroupId = clean
+      else delete aiAccounts[aiIdx].telegramGroupId
+      this.saveAiAccounts(aiAccounts)
+    }
+  }
+
   getAccountDailyStats(accountId: string): AccountDailyStats {
     const dayKey = StoreService.currentDayKey()
     const all = ((this.store as any).get('accountDailyStats') as Record<string, AccountDailyStats>) ?? {}
@@ -1109,6 +1167,7 @@ export class StoreService {
       autoOutreachLeads: false,
       maxOutreachPerDay: 10,
       outreachDelayMinutes: 3,
+      replyCheckIntervalMinutes: 30,
       outreachIntroOnly: true,
       outreachMode: 'dm_and_friend',
       outreachGreetingTemplate: 'Em chào {xung_ho} ạ, {xung_ho} đang tìm việc làm có phải không ạ?',
@@ -1134,6 +1193,9 @@ export class StoreService {
         'Dạ {xung_ho} check tin nhắn chờ hoặc nhắn trực tiếp cho em để em tư vấn công việc cho mình nha!',
       ],
       autoAddFriendBeforeMessage: true,
+      telegramEnabled: false,
+      telegramBotToken: '',
+      telegramDefaultGroupId: '',
       activeHoursEnabled: true,
       activeStartHour: 8,
       activeEndHour: 21,
@@ -1494,8 +1556,32 @@ export class StoreService {
 
   upsertAiInboxItem(item: AiInboxItem): void {
     if (!item.threadKey) return
-    const list = this.getAiInboxItems().filter((x) => x.threadKey !== item.threadKey)
-    list.unshift(item)
+    const all = this.getAiInboxItems()
+    const existing = all.find((x) => x.threadKey === item.threadKey)
+    const merged: AiInboxItem = {
+      ...item,
+      messages: item.messages && item.messages.length > 0 ? item.messages.slice(-30) : existing?.messages,
+    }
+    const list = all.filter((x) => x.threadKey !== item.threadKey)
+    list.unshift(merged)
+    ;(this.store as any).set('aiInboxItems', list.slice(0, 80))
+  }
+
+  appendAiInboxMessage(threadKey: string, msg: AiInboxMessage): void {
+    if (!threadKey || !msg.text.trim()) return
+    const all = this.getAiInboxItems()
+    const existing = all.find((x) => x.threadKey === threadKey)
+    if (!existing) return
+    const nextMessages = [...(existing.messages || []), { ...msg, at: msg.at ?? Date.now() }].slice(-30)
+    const updated: AiInboxItem = {
+      ...existing,
+      lastMessage: msg.text.trim(),
+      status: msg.sender === 'me' ? 'read' : 'unread',
+      updatedAt: Date.now(),
+      messages: nextMessages,
+    }
+    const list = all.filter((x) => x.threadKey !== threadKey)
+    list.unshift(updated)
     ;(this.store as any).set('aiInboxItems', list.slice(0, 80))
   }
 
@@ -1632,5 +1718,51 @@ export class StoreService {
   dequeueAccountForPost(accountId: string): void {
     const queue = this.getPendingPostQueue().filter((id) => id !== accountId)
     ;(this.store as any).set('pendingPostQueue', queue)
+  }
+
+  // --- Telegram Forum Topics Bridge Store ---
+  getTelegramTopicBindings(): Record<string, TelegramTopicBinding> {
+    return ((this.store as any).get('telegramTopicBindings') as Record<string, TelegramTopicBinding>) ?? {}
+  }
+
+  getTelegramTopicBinding(threadKey: string): TelegramTopicBinding | null {
+    const map = this.getTelegramTopicBindings()
+    return map[threadKey] ?? null
+  }
+
+  findTelegramTopicByChatAndId(chatId: string, topicId: number): TelegramTopicBinding | null {
+    const map = this.getTelegramTopicBindings()
+    for (const item of Object.values(map)) {
+      if (String(item.chatId) === String(chatId) && Number(item.topicId) === Number(topicId)) {
+        return item
+      }
+    }
+    return null
+  }
+
+  saveTelegramTopicBinding(binding: TelegramTopicBinding): void {
+    const map = this.getTelegramTopicBindings()
+    map[binding.threadKey] = binding
+    ;(this.store as any).set('telegramTopicBindings', map)
+  }
+
+  getTelegramLastUpdateId(): number {
+    return Number((this.store as any).get('telegramLastUpdateId') || 0)
+  }
+
+  setTelegramLastUpdateId(updateId: number): void {
+    ;(this.store as any).set('telegramLastUpdateId', updateId)
+  }
+
+  getTelegramSyncedSigs(): string[] {
+    const raw = (this.store as any).get('telegramSyncedSigs')
+    return Array.isArray(raw) ? raw : []
+  }
+
+  addTelegramSyncedSigs(sigs: string[]): void {
+    if (sigs.length === 0) return
+    const existing = this.getTelegramSyncedSigs()
+    const merged = Array.from(new Set([...existing, ...sigs])).slice(-2000)
+    ;(this.store as any).set('telegramSyncedSigs', merged)
   }
 }

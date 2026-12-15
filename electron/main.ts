@@ -35,6 +35,7 @@ import { PageFarmService } from './services/page-farm.service'
 import { AiService } from './services/ai.service'
 import { AiMessengerService } from './services/ai-messenger.service'
 import { AiCareService } from './services/ai-care.service'
+import { TelegramBridgeService } from './services/telegram-bridge.service'
 import { createDeterministicFingerprint, parseProxyConfig } from './services/browser-profile.service'
 import axios from 'axios'
 
@@ -59,6 +60,7 @@ axios.interceptors.response.use(
 let tray: Tray | null = null
 let workerService: WorkerService | null = null
 let aiMessengerServiceRef: AiMessengerService | null = null
+let telegramBridgeServiceRef: TelegramBridgeService | null = null
 let emailService: EmailService | null = null
 let autoRegService: AutoRegService | null = null
 let pageFarmService: PageFarmService | null = null
@@ -141,6 +143,7 @@ function createWindow() {
   mainWindow.on('close', () => {
     isQuitting = true
     aiMessengerServiceRef?.stop()
+    telegramBridgeServiceRef?.stop()
     void workerService?.scanner.stop().catch(() => {})
     void workerService?.cleanupOnShutdown().catch(() => {})
   })
@@ -163,6 +166,7 @@ function createTray() {
       click: () => {
         isQuitting = true
         aiMessengerServiceRef?.stop()
+        telegramBridgeServiceRef?.stop()
         void workerService?.scanner.stop().catch(() => {})
         void workerService?.cleanupOnShutdown().catch(() => {})
         app.quit()
@@ -984,6 +988,16 @@ function setupIpcHandlers(
     (channel, data) => mainWindow?.webContents.send(channel, data),
   )
   aiMessengerServiceRef = aiMessengerService
+  const telegramBridgeService = new TelegramBridgeService(storeService, aiMessengerService)
+  telegramBridgeServiceRef = telegramBridgeService
+  aiMessengerService.setTelegramBridge(telegramBridgeService)
+  telegramBridgeService.start()
+  ipcMain.handle('ai:getTelegramInfo', async () => telegramBridgeService.getInfo())
+  ipcMain.handle('ai:testTelegram', async () => await telegramBridgeService.testConnection())
+  ipcMain.handle('ai:restartTelegram', async () => {
+    telegramBridgeService.restart()
+    return telegramBridgeService.getInfo()
+  })
   const aiCareService = new AiCareService(
     storeService,
     aiService,
@@ -1227,6 +1241,10 @@ function setupIpcHandlers(
     const updated = storeService.updateAiAccountMessengerPin(id, pin)
     return { success: Boolean(updated) }
   })
+  ipcMain.handle('ai:updateTelegramGroup', async (_e, { id, groupId }: { id: string; groupId: string }) => {
+    storeService.updateAccountTelegramGroupId(id, groupId)
+    return { success: true }
+  })
 
   ipcMain.handle('ai:openAccountBrowser', async (_e, id: string) => {
     if (!workerService) return { success: false, error: 'WorkerService chưa sẵn sàng' }
@@ -1440,6 +1458,7 @@ function setupIpcHandlers(
   ipcMain.on('window:close', () => {
     isQuitting = true
     aiMessengerServiceRef?.stop()
+    telegramBridgeServiceRef?.stop()
     void workerService?.scanner.stop().catch(() => {})
     void workerService?.cleanupOnShutdown().catch(() => {})
     app.quit()
