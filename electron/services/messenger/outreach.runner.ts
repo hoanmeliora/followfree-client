@@ -696,6 +696,7 @@ export class AiOutreachRunner {
               } else {
                 sent = true
                 sentVia = 'dm'
+                this.store.recordGlobalAiSentText(message)
                 const currentThreadKey = normalizeThreadKey(page.url())
                 if (currentThreadKey.includes('/messages/t/')) {
                   this.store.recordAiSentText(currentThreadKey, message)

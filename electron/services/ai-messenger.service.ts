@@ -405,40 +405,6 @@ export class AiMessengerService {
     return chosen
   }
 
-  private async notifyOwnerHardQuestion(
-    page: Page,
-    ownerNotifyUrl: string,
-    candidateName: string,
-    question: string,
-    reason: string,
-    threadUrl: string,
-  ): Promise<void> {
-    const cleanUrl = ownerNotifyUrl.trim()
-    if (!cleanUrl) return
-    try {
-      await page.goto(cleanUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
-      await sleep(2500)
-      const msgBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
-      if (await msgBox.isVisible({ timeout: 4000 }).catch(() => false)) {
-        const alertText =
-          `[Trợ Lý AI - Cần Chủ Trả Lời]\n` +
-          `Ứng viên: ${candidateName}\n` +
-          `Hỏi: "${question}"\n` +
-          `Lý do AI chưa tự trả lời: ${reason || 'Ngoài dữ liệu công việc/FAQ'}\n` +
-          `Link đoạn chat: ${threadUrl}`
-        await msgBox.click()
-        await sleep(400)
-        await page.keyboard.type(alertText, { delay: 15 })
-        await sleep(400)
-        await page.keyboard.press('Enter')
-        await sleep(1200)
-        this.log(`📨 Đã nhắn báo câu hỏi khó của "${candidateName}" về Messenger Chủ.`)
-      }
-    } catch (err: any) {
-      this.log(`⚠️ Không gửi được thông báo tới Messenger Chủ: ${err?.message || err}`)
-    }
-  }
-
   async sendOwnerReply(
     pendingId: string,
     answerText: string,
@@ -453,50 +419,42 @@ export class AiMessengerService {
     const account =
       this.store.findAccountById(pending.accountId) || this.pickReplyAccount(this.store.getAiConfig().replyAccountId)
     if (!account) return { success: false, error: 'Không tìm thấy tài khoản Facebook chính đang ACTIVE.' }
-    if (this.isProfileBusy(account.id)) {
-      return { success: false, error: 'Trình duyệt của tài khoản này đang bận xử lý, vui lòng thử lại sau vài giây.' }
+
+    const hasKnownTarget =
+      this.store.getAiInboxItems().some((x) => x.threadKey === pending.threadKey) ||
+      Boolean(this.store.getTelegramTopicBinding(pending.threadKey))
+    if (!hasKnownTarget) {
+      this.store.upsertAiInboxItem({
+        threadKey: pending.threadKey,
+        threadUrl: pending.threadUrl,
+        accountId: account.id,
+        accountUsername: account.displayName || account.username,
+        candidateName: pending.candidateName,
+        lastMessage: pending.question,
+        status: 'owner_needed',
+        updatedAt: Date.now(),
+      })
     }
 
-    const session = await this.createManagedSession(account.id)
-    if (!session) return { success: false, error: 'Không khởi tạo được phiên trình duyệt.' }
-    const { context, page } = session
-
-    try {
-      await page.goto(pending.threadUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
-      await sleep(2500)
-      if (await checkLoginScreen(page)) {
-        this.store.updateAccountStatus(account.id, 'CHECKPOINT')
-        return { success: false, error: `Tài khoản ${account.username} bị hết phiên đăng nhập.` }
-      }
-
-      const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
-      if (!(await inputBox.isVisible({ timeout: 4000 }).catch(() => false))) {
-        return { success: false, error: 'Không tìm thấy ô nhập tin nhắn trong cuộc trò chuyện.' }
-      }
-
-      await inputBox.click()
-      await sleep(500)
-      await page.keyboard.type(cleanAnswer, { delay: 20 })
-      await sleep(500)
-      await page.keyboard.press('Enter')
-      await sleep(1500)
-
-      this.store.recordAiSentText(pending.threadKey, cleanAnswer)
-      this.store.resolveAiPendingQuestion(pending.id, 'answered')
-      this.store.resumeAiThread(pending.threadKey)
-      if (saveAsFaq) {
-        this.store.addAiFaqItem({
-          question: pending.question,
-          answer: cleanAnswer,
-          source: 'learned',
-        })
-      }
-      this.pushEvent('ai:data_updated', {})
-      this.log(`✅ Chủ đã trả lời "${pending.candidateName}"${saveAsFaq ? ' và lưu vào Kho FAQ tự học' : ''}.`)
-      return { success: true }
-    } finally {
-      await context.close().catch(() => {})
+    const sendRes = await this.watchService.sendDirectReply(pending.threadKey, cleanAnswer)
+    if (!sendRes.success) {
+      return { success: false, error: sendRes.error || 'Không gửi được tin nhắn.' }
     }
+
+    this.store.resolveAiPendingQuestion(pending.id, 'answered')
+    // Mở lại AI sau khi typeAndSendReplyOnPage chạy xong (vì hàm đó mặc định gắn owner_takeover)
+    this.store.resumeAiThread(pending.threadKey)
+    this.telegramBridge?.clearHardQuestionReminder(pending.threadKey)
+    if (saveAsFaq) {
+      this.store.addAiFaqItem({
+        question: pending.question,
+        answer: cleanAnswer,
+        source: 'learned',
+      })
+    }
+    this.pushEvent('ai:data_updated', {})
+    this.log(`✅ Chủ đã trả lời "${pending.candidateName}"${saveAsFaq ? ' và lưu vào Kho FAQ tự học' : ''}.`)
+    return { success: true }
   }
 
   async triggerReplyCheckNow(): Promise<{ success: boolean; error?: string; summary?: string }> {
@@ -674,12 +632,11 @@ export class AiMessengerService {
         if (convo.messages.length === 0) continue
 
         // Kiểm tra xem Chủ có vừa tự nhắn tay trên điện thoại/trình duyệt khác không
-        const aiSentLedger = new Set(this.store.getAiSentTexts(threadKey))
         const recentOutgoing = convo.messages.filter((m) => m.sender === 'me').slice(-3)
         const ownerChattedManually = recentOutgoing.some((m) => {
           if (m.isNonText) return true
-          const norm = m.text.replace(/\s+/g, ' ').trim().toLowerCase()
-          return norm.length > 0 && !aiSentLedger.has(norm)
+          const norm = m.text.replace(/\s+/g, ' ').trim()
+          return norm.length > 0 && !this.store.isKnownAiSentText(threadKey, norm)
         })
         if (ownerChattedManually) {
           this.store.pauseAiThread({
@@ -737,14 +694,17 @@ export class AiMessengerService {
         }
 
         if (!aiReply.canAnswer || !aiReply.reply) {
-          this.store.addAiPendingQuestion({
-            accountId: account.id,
-            threadKey,
-            threadUrl: thread.href,
-            candidateName: convo.candidateName,
-            question: lastMsg.text,
-            reason: aiReply.reason || 'Câu hỏi nằm ngoài dữ liệu công việc & FAQ',
-          })
+          const isRejectedSpam = aiReply.suggestedStage === 'rejected'
+          if (!isRejectedSpam) {
+            this.store.addAiPendingQuestion({
+              accountId: account.id,
+              threadKey,
+              threadUrl: thread.href,
+              candidateName: convo.candidateName,
+              question: lastMsg.text,
+              reason: aiReply.reason || 'Câu hỏi nằm ngoài dữ liệu công việc & FAQ',
+            })
+          }
           this.store.upsertAiInboxItem({
             threadKey,
             threadUrl: thread.href,
@@ -765,7 +725,7 @@ export class AiMessengerService {
           this.store.addAiRepliedSignature(sig)
           repliedSigs.add(sig)
 
-          if (config.pauseReplyMessage?.trim()) {
+          if (!isRejectedSpam && config.pauseReplyMessage?.trim()) {
             const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
             if (await inputBox.isVisible({ timeout: 2500 }).catch(() => false)) {
               const holdMsg = config.pauseReplyMessage.trim()
@@ -779,28 +739,24 @@ export class AiMessengerService {
             }
           }
 
-          if (config.ownerNotifyUrl?.trim()) {
-            await this.notifyOwnerHardQuestion(
-              page,
-              config.ownerNotifyUrl,
-              convo.candidateName,
-              lastMsg.text,
-              aiReply.reason || '',
-              thread.href,
-            )
-          }
-
           this.pushEvent('ai:data_updated', {})
           await this.telegramBridge?.syncThreadMessages({
             threadKey,
             threadUrl: thread.href,
+            candidateProfileUrl: convo.profileUrl,
+            presenceStatus: convo.presenceStatus,
             accountId: account.id,
             accountLabel,
             candidateName: convo.candidateName,
             messages: textMessages.slice(-10),
-            extraNote: `❓ Câu hỏi ngoài dữ liệu (${aiReply.reason || 'AI chưa trả lời được'}). Bạn hãy nhắn trực tiếp vào chủ đề này để trả lời ứng viên!`,
+            hardQuestionReason: aiReply.reason || (isRejectedSpam ? 'Khách quấy rối / không có nhu cầu tìm việc' : 'Ngoài dữ liệu công việc & FAQ'),
+            isRejectedSpam,
           })
-          this.log(`❓ Câu hỏi khó từ "${convo.candidateName}" đã đẩy về bảng Chờ Chủ trả lời.`)
+          this.log(
+            isRejectedSpam
+              ? `🚫 AI tạm dừng hội thoại với "${convo.candidateName}" (${aiReply.reason || 'quấy rối / không tìm việc'}).`
+              : `❓ Câu hỏi khó từ "${convo.candidateName}" đã đẩy về bảng Chờ Chủ trả lời & Telegram.`,
+          )
           continue
         }
 
@@ -815,6 +771,14 @@ export class AiMessengerService {
           this.store.recordAiSentText(threadKey, aiReply.reply)
           this.store.addAiRepliedSignature(sig)
           repliedSigs.add(sig)
+          if (aiReply.suggestedStage === 'rejected') {
+            this.store.pauseAiThread({
+              threadKey,
+              threadUrl: thread.href,
+              candidateName: convo.candidateName,
+              reason: 'hard_question',
+            })
+          }
           this.store.upsertAiInboxItem({
             threadKey,
             threadUrl: thread.href,
@@ -834,6 +798,7 @@ export class AiMessengerService {
             accountLabel,
             candidateName: convo.candidateName,
             messages: [...textMessages.slice(-10), { sender: 'me', text: aiReply.reply }],
+            suggestedStage: aiReply.suggestedStage,
           })
           this.log(`✅ AI đã trả lời "${convo.candidateName}": "${aiReply.reply}"`)
         }

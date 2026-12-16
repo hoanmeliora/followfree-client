@@ -49,16 +49,6 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-interface PendingDraftSuggestion {
-  id: string
-  threadKey: string
-  candidateName: string
-  chatId: string
-  topicId: number
-  replyText: string
-  createdAt: number
-}
-
 export class TelegramBridgeService {
   private running = false
   private abortController: AbortController | null = null
@@ -66,11 +56,13 @@ export class TelegramBridgeService {
   private lastError = ''
   private botUsername = ''
   private readonly lastAlertAt = new Map<string, number>()
-  private readonly pendingDrafts = new Map<string, PendingDraftSuggestion>()
-  private readonly latestDraftByThread = new Map<string, { replyText: string; createdAt: number }>()
   private readonly reflectedOutcomes = new Set<string>()
   private readonly announcedPhones = new Set<string>()
-  private readonly inFlightDraftThreads = new Set<string>()
+  private readonly hardQuestionReminders = new Map<string, NodeJS.Timeout>()
+  private readonly ownerQuestionMessages = new Map<
+    string,
+    { threadKey: string; candidateName: string; reason: string; createdAt: number }
+  >()
   private reportTimer: NodeJS.Timeout | null = null
 
   constructor(
@@ -91,7 +83,6 @@ export class TelegramBridgeService {
       enabled: Boolean(cfg.telegramEnabled),
       botToken: (cfg.telegramBotToken || '').trim(),
       defaultGroupId: (cfg.telegramDefaultGroupId || '').trim(),
-      suggestDrafts: cfg.telegramSuggestDrafts !== false,
       autoCheck: Boolean(cfg.telegramAutoCheck),
     }
   }
@@ -162,21 +153,31 @@ export class TelegramBridgeService {
   }
 
   private async registerBotCommands(token: string): Promise<void> {
+    if (!this.botUsername) {
+      const meRes = await this.callApi<{ username?: string }>(token, 'getMe').catch(() => ({
+        ok: false,
+        result: undefined,
+      }))
+      if (meRes.ok && meRes.result?.username) {
+        this.botUsername = meRes.result.username
+      }
+    }
     await this.callApi(token, 'setMyCommands', {
       commands: [
         { command: 'watch', description: '👁️ Mở / Đóng trực Messenger từng nick' },
         { command: 'unwatch', description: '⏹️ Đóng nhanh nick đang trực' },
         { command: 'check', description: '🔄 Kiểm tra tin nhắn mới ngay' },
         { command: 'autocheck', description: '🔔 Bật/tắt tự báo tin mỗi ~30p (không tự rep)' },
-        { command: 'goiy', description: '💡 Bật/tắt AI chuyên gia soạn nháp + nút Gửi' },
         { command: 'tuhoc', description: '🧬 Xem / xóa chiến thuật AI đã tự rút kinh nghiệm' },
+        { command: 'bao', description: '🗣️ Báo nhanh còn tuyển/giờ PV để AI tự hẹn khách' },
+        { command: 'chu', description: '👤 Đăng ký tài khoản Chủ nhận inbox riêng khi AI cần hỏi' },
         { command: 'stats', description: '📊 Báo cáo nhanh hôm nay' },
         { command: 'trangthai', description: '🏷️ Đổi trạng thái ứng viên (trong Topic)' },
         { command: 'hoc', description: '🧠 Reply câu đã gửi + /hoc để dạy AI' },
         { command: 'id', description: '🆔 Lấy Chat ID của nhóm hiện tại' },
         { command: 'help', description: 'ℹ️ Xem hướng dẫn các lệnh' },
       ],
-    }).catch(() => {})
+    }).catch(() => { })
   }
 
   /** Chọn Group Telegram để đổ cảnh báo / báo cáo (ưu tiên Group riêng của nick, rồi Group mặc định). */
@@ -352,18 +353,18 @@ export class TelegramBridgeService {
     if (updated.topicId > 0) {
       const baseTitle = updated.baseTitle || updated.candidateName || 'Ứng viên'
       if (wasClosed && !CLOSED_PIPELINE_STATUSES.has(status)) {
-        await this.callApi(token, 'reopenForumTopic', { chat_id: updated.chatId, message_thread_id: updated.topicId }).catch(() => {})
+        await this.callApi(token, 'reopenForumTopic', { chat_id: updated.chatId, message_thread_id: updated.topicId }).catch(() => { })
       }
       await this.callApi(token, 'editForumTopic', {
         chat_id: updated.chatId,
         message_thread_id: updated.topicId,
         name: composeTopicTitle(baseTitle, status),
-      }).catch(() => {})
+      }).catch(() => { })
       if (CLOSED_PIPELINE_STATUSES.has(status)) {
         if (closingNote) {
           await this.sendMessage(token, updated.chatId, closingNote, updated.topicId)
         }
-        await this.callApi(token, 'closeForumTopic', { chat_id: updated.chatId, message_thread_id: updated.topicId }).catch(() => {})
+        await this.callApi(token, 'closeForumTopic', { chat_id: updated.chatId, message_thread_id: updated.topicId }).catch(() => { })
       }
     }
     if (
@@ -428,51 +429,277 @@ export class TelegramBridgeService {
     )
   }
 
-  private async triggerOwnerEditLearning(
+  clearHardQuestionReminder(threadKey: string): void {
+    const timer = this.hardQuestionReminders.get(threadKey)
+    if (timer) {
+      clearTimeout(timer)
+      this.hardQuestionReminders.delete(threadKey)
+    }
+  }
+
+  private rememberOwnerQuestionMessage(
+    chatId: string,
+    messageId: number | undefined,
+    meta: { threadKey: string; candidateName: string; reason: string },
+  ): void {
+    if (!chatId || !messageId) return
+    const key = `${chatId}:${messageId}`
+    const createdAt = Date.now()
+    this.ownerQuestionMessages.set(key, {
+      threadKey: meta.threadKey,
+      candidateName: meta.candidateName,
+      reason: meta.reason,
+      createdAt,
+    })
+    if (this.ownerQuestionMessages.size > 300) {
+      const oldestKey = this.ownerQuestionMessages.keys().next().value
+      if (oldestKey) this.ownerQuestionMessages.delete(oldestKey)
+    }
+    this.store.saveTelegramOwnerQuestionRef({
+      key,
+      threadKey: meta.threadKey,
+      candidateName: meta.candidateName,
+      reason: meta.reason,
+      createdAt,
+    })
+  }
+
+  private resolveBindingByThreadKey(threadKey: string): TelegramTopicBinding | null {
+    const existing = this.store.getTelegramTopicBinding(threadKey)
+    if (existing) return existing
+    const inbox = this.store.getAiInboxItems().find((x) => x.threadKey === threadKey)
+    const pending = this.store.getAiPendingQuestions().find((q) => q.threadKey === threadKey)
+    if (!inbox && !pending) return null
+    return {
+      threadKey,
+      chatId: '',
+      topicId: 0,
+      accountId: inbox?.accountId || pending?.accountId || '',
+      threadUrl: inbox?.threadUrl || pending?.threadUrl || '',
+      candidateName: inbox?.candidateName || pending?.candidateName || 'Ứng viên',
+      updatedAt: Date.now(),
+    }
+  }
+
+  private static buildTopicDeepLink(chatId?: string, topicId?: number): string {
+    const rawChat = (chatId || '').trim()
+    if (!rawChat.startsWith('-100') || !topicId || topicId <= 0) return ''
+    const internalId = rawChat.slice(4)
+    if (!/^\d+$/.test(internalId)) return ''
+    return `https://t.me/c/${internalId}/${topicId}`
+  }
+
+  private getOwnerMentionPrefix(): string {
+    const raw = (this.store.getAiConfig().telegramOwnerUsername || '').trim().replace(/^@+/, '')
+    return raw ? `@${raw} ` : ''
+  }
+
+  private async notifyOwnerHardQuestionOnTelegram(params: {
+    token: string
+    binding: TelegramTopicBinding
+    candidateName: string
+    accountLabel?: string
+    reason: string
+    lastQuestion?: string
+  }): Promise<void> {
+    const { token, binding, candidateName, accountLabel, reason, lastQuestion } = params
+    const cleanReason = reason.trim() || 'Ngoài dữ liệu công việc & FAQ'
+    const ownerChatId = (this.store.getAiConfig().telegramOwnerChatId || '').trim()
+    const accountSuffix = accountLabel ? ` (nick: ${accountLabel})` : ''
+    const questionLine = lastQuestion?.trim()
+      ? `\n• Khách hỏi: "${lastQuestion.trim().slice(0, 180)}"`
+      : ''
+    const topicLink = TelegramBridgeService.buildTopicDeepLink(binding.chatId, binding.topicId)
+    const topicLine = topicLink ? `\n• Mở Topic: ${topicLink}` : ''
+
+    let dmSent = false
+    if (ownerChatId) {
+      const dmText = `❓ AI cần hỏi Chủ về ứng viên ${candidateName}${accountSuffix}:${questionLine}\n• AI cần xác nhận: ${cleanReason}${topicLine}\n👉 Vuốt Reply trực tiếp vào tin này để báo AI (vd: "còn tuyển, sáng mai 8h30 PV") -> AI sẽ tự trả lời & hẹn khách sang Messenger!`
+      const dmRes = await this.sendMessageDetailed(token, ownerChatId, dmText)
+      if (dmRes.ok) {
+        dmSent = true
+        this.rememberOwnerQuestionMessage(ownerChatId, dmRes.messageId, {
+          threadKey: binding.threadKey,
+          candidateName,
+          reason: cleanReason,
+        })
+      }
+    }
+    if (!dmSent && binding.chatId) {
+      const mention = this.getOwnerMentionPrefix()
+      const botHint = this.botUsername ? `@${this.botUsername}` : 'bot này'
+      const fallbackText = `❓ ${mention}AI cần hỏi Chủ về ứng viên ${candidateName}:${questionLine}\n• AI cần xác nhận: ${cleanReason}\n👉 Vuốt Reply vào tin này (hoặc gõ /bao <nội dung>) để báo AI.\n⚠️ ${ownerChatId ? 'Bot không gửi được vào chat riêng của Chủ' : 'Bạn chưa mở chat riêng với bot'} nên bot tạm báo ở đây. Hãy mở chat riêng với ${botHint} rồi bấm /start để từ sau AI chỉ inbox riêng cho Chủ, không nhắn vào nhóm!`
+      const groupRes = await this.sendMessageDetailed(token, binding.chatId, fallbackText, binding.topicId)
+      this.rememberOwnerQuestionMessage(binding.chatId, groupRes.messageId, {
+        threadKey: binding.threadKey,
+        candidateName,
+        reason: cleanReason,
+      })
+    }
+
+    this.clearHardQuestionReminder(binding.threadKey)
+    const reminderTimer = setTimeout(() => {
+      this.hardQuestionReminders.delete(binding.threadKey)
+      if (!this.running) return
+      const cfg = this.getConfig()
+      if (!cfg.enabled || !cfg.botToken) return
+      void (async () => {
+        const latestOwnerChatId = (this.store.getAiConfig().telegramOwnerChatId || '').trim()
+        let remDmSent = false
+        if (latestOwnerChatId) {
+          const remRes = await this.sendMessageDetailed(
+            cfg.botToken,
+            latestOwnerChatId,
+            `⏰ Nhắc lại: Ứng viên ${candidateName}${accountSuffix} vẫn đang chờ Chủ xác nhận (${cleanReason}).${topicLine}\n👉 Vuốt Reply vào tin này hoặc tin ❓ ở trên để AI tự trả lời khách nhé!`,
+          )
+          if (remRes.ok) {
+            remDmSent = true
+            this.rememberOwnerQuestionMessage(latestOwnerChatId, remRes.messageId, {
+              threadKey: binding.threadKey,
+              candidateName,
+              reason: cleanReason,
+            })
+          }
+        }
+        if (!remDmSent && binding.chatId) {
+          const latestMention = this.getOwnerMentionPrefix()
+          const remRes = await this.sendMessageDetailed(
+            cfg.botToken,
+            binding.chatId,
+            `⏰ ${latestMention}Nhắc lại: Ứng viên ${candidateName} vẫn đang chờ bạn trả lời câu hỏi khó (${cleanReason})!`,
+            binding.topicId,
+          )
+          this.rememberOwnerQuestionMessage(binding.chatId, remRes.messageId, {
+            threadKey: binding.threadKey,
+            candidateName,
+            reason: cleanReason,
+          })
+        }
+      })()
+    }, 15 * 60_000)
+    this.hardQuestionReminders.set(binding.threadKey, reminderTimer)
+  }
+
+  private async handleOwnerGuidanceForAi(
     token: string,
     binding: TelegramTopicBinding,
-    aiDraft: string,
-    ownerReply: string,
+    ownerGuidance: string,
+    replyToMsgId: number,
+    replyTarget?: { chatId: string; topicId: number },
   ): Promise<void> {
-    if (!this.aiService) return
+    const targetChatId = replyTarget?.chatId ?? binding.chatId
+    const targetTopicId = replyTarget?.topicId ?? binding.topicId
+    if (!targetChatId) return
+
+    if (!this.aiService) {
+      await this.sendMessage(
+        token,
+        targetChatId,
+        '⚠️ Dịch vụ AI chưa sẵn sàng, bạn vào Topic ứng viên nhắn trực tiếp nhé!',
+        targetTopicId,
+        replyToMsgId,
+      )
+      return
+    }
+
     const config = this.store.getAiConfig()
     const provider = config.provider || 'gemini'
     const hasCreds = provider === 'custom' ? Boolean(config.customBaseUrl?.trim()) : Boolean(config.apiKey?.trim())
-    if (!hasCreds) return
+    if (!hasCreds) {
+      await this.sendMessage(
+        token,
+        targetChatId,
+        '⚠️ Chưa cấu hình API Key AI nên AI chưa tự soạn được câu trả lời.',
+        targetTopicId,
+        replyToMsgId,
+      )
+      return
+    }
 
     const inbox = this.store.getAiInboxItems().find((x) => x.threadKey === binding.threadKey)
-    const messages = (inbox?.messages || [])
+    const recentMsgs = (inbox?.messages || [])
       .filter((m) => m.text && m.text.trim().length > 0)
       .map((m) => ({ sender: m.sender, text: m.text.trim() }))
-    const existingRules = this.store.getAiLearnedInsights().map((i) => i.rule)
-    const learned = await this.aiService.learnFromOwnerEdit(
+    const faqItems = this.store.getAiFaqItems()
+    const learnedInsights = this.store.getAiLearnedInsights()
+
+    const crafted = await this.aiService.craftReplyWithOwnerGuidance(
       binding.candidateName,
-      messages,
-      aiDraft,
-      ownerReply,
-      existingRules,
+      recentMsgs,
+      ownerGuidance,
       config,
+      faqItems,
+      learnedInsights,
     )
-    if (!learned.success || !learned.shouldLearn || !learned.rule || !learned.kind) return
+    if (!crafted.success || !crafted.reply) {
+      await this.sendMessage(
+        token,
+        targetChatId,
+        `⚠️ AI chưa soạn được câu trả lời (${crafted.error || 'lỗi xử lý'}), bạn nhắn trực tiếp vào Topic ứng viên nhé!`,
+        targetTopicId,
+        replyToMsgId,
+      )
+      return
+    }
 
-    const saved = this.store.addAiLearnedInsight({
-      kind: learned.kind,
-      rule: learned.rule,
-      sourceCandidate: binding.candidateName,
-    })
-    if (!saved) return
+    const sendRes = await this.aiMessenger.sendDirectReplyFromMobile(binding.threadKey, crafted.reply)
+    if (sendRes.success) {
+      this.clearHardQuestionReminder(binding.threadKey)
+      for (const q of this.store.getAiPendingQuestions()) {
+        if (q.status === 'pending' && q.threadKey === binding.threadKey) {
+          this.store.resolveAiPendingQuestion(q.id, 'answered')
+        }
+      }
+      // Mở lại AI sau khi typeAndSendReplyOnPage chạy xong (vì hàm đó mặc định gắn owner_takeover)
+      this.store.resumeAiThread(binding.threadKey)
+      if (binding.chatId) {
+        const sig = createHash('sha1')
+          .update(`${binding.threadKey}|${binding.chatId}|${binding.topicId}|me|${crafted.reply}`)
+          .digest('hex')
+          .slice(0, 16)
+        this.store.addTelegramSyncedSigs([sig])
+      }
+      if (targetChatId !== binding.chatId && binding.chatId && binding.topicId > 0) {
+        const acc = this.store.findAccountById(binding.accountId)
+        const accountLabel = acc?.displayName || acc?.username || 'HR'
+        await this.sendMessage(token, binding.chatId, `🤖 ${accountLabel}:\n${crafted.reply}`, binding.topicId)
+      }
+      if (binding.chatId && binding.topicId > 0) {
+        if (
+          crafted.suggestedStage === 'interview' &&
+          (!binding.pipelineStatus || binding.pipelineStatus === 'new' || binding.pipelineStatus === 'consulting')
+        ) {
+          await this.applyPipelineStatus(token, binding, 'interview')
+        } else if (!binding.pipelineStatus || binding.pipelineStatus === 'new') {
+          await this.applyPipelineStatus(token, binding, 'consulting')
+        }
+      }
+      await this.sendMessage(
+        token,
+        targetChatId,
+        `✅ AI đã trả lời & hẹn khách ${binding.candidateName} theo xác nhận của Chủ:\n${crafted.reply}`,
+        targetTopicId,
+        replyToMsgId,
+      )
+      return
+    }
 
-    const chatId = this.resolveBroadcastChatId(binding.accountId) || binding.chatId
     await this.sendMessage(
       token,
-      chatId,
-      `🧬 AI tự nâng cấp từ cách bạn trả lời ${binding.candidateName}:\n"${saved.rule}"\n(Gõ /tuhoc để xem hoặc xóa bài học AI)`,
+      targetChatId,
+      `❌ Chưa gửi được sang Messenger (${sendRes.error || 'Lỗi không xác định'}). Bạn thử reply/báo lại sau vài giây hoặc copy gửi trực tiếp:\n\n${crafted.reply}`,
+      targetTopicId,
+      replyToMsgId,
     )
   }
 
   stop(): void {
     this.running = false
     this.aiMessenger.stopNotifyOnlyCheck()
+    for (const timer of this.hardQuestionReminders.values()) {
+      clearTimeout(timer)
+    }
+    this.hardQuestionReminders.clear()
     if (this.reportTimer) {
       clearInterval(this.reportTimer)
       this.reportTimer = null
@@ -502,7 +729,7 @@ export class TelegramBridgeService {
     topicId?: number,
     replyToMessageId?: number,
     replyMarkup?: Record<string, unknown>,
-  ): Promise<{ ok: boolean; description?: string }> {
+  ): Promise<{ ok: boolean; messageId?: number; description?: string }> {
     const payload: Record<string, unknown> = {
       chat_id: chatId,
       text: text.slice(0, 4000),
@@ -517,11 +744,12 @@ export class TelegramBridgeService {
     if (replyMarkup) {
       payload.reply_markup = replyMarkup
     }
-    const res = await this.callApi(token, 'sendMessage', payload).catch((err: any) => ({
+    const res = await this.callApi<{ message_id?: number }>(token, 'sendMessage', payload).catch((err: any) => ({
       ok: false,
+      result: undefined,
       description: err?.message || 'Network error',
     }))
-    return { ok: Boolean(res.ok), description: res.description }
+    return { ok: Boolean(res.ok), messageId: res.result?.message_id, description: res.description }
   }
 
   private async sendMessage(
@@ -602,6 +830,9 @@ export class TelegramBridgeService {
     candidateName: string
     messages: Array<{ sender: 'them' | 'me'; text: string }>
     extraNote?: string
+    hardQuestionReason?: string
+    isRejectedSpam?: boolean
+    suggestedStage?: 'consulting' | 'interview' | 'rejected'
   }): Promise<void> {
     const { enabled, botToken, defaultGroupId } = this.getConfig()
     if (!enabled || !botToken) return
@@ -753,6 +984,48 @@ export class TelegramBridgeService {
       this.store.addTelegramSyncedSigs(newSigs)
     }
 
+    if (params.hardQuestionReason) {
+      if (params.isRejectedSpam) {
+        await this.sendMessage(
+          botToken,
+          chatId,
+          `🚫 AI tạm dừng vì: ${params.hardQuestionReason}\n(Không hẹn nhắc lại — bấm ❌ Từ chối bên dưới nếu muốn đóng gọn Topic.)`,
+          binding.topicId,
+          undefined,
+          binding.topicId > 0 ? this.buildPipelineKeyboard(binding.topicId, binding.pipelineStatus ?? 'new') : undefined,
+        )
+      } else {
+        const lastThemMsg = [...params.messages].reverse().find((m) => m.sender === 'them')?.text
+        await this.notifyOwnerHardQuestionOnTelegram({
+          token: botToken,
+          binding,
+          candidateName: params.candidateName || binding.candidateName,
+          accountLabel: params.accountLabel,
+          reason: params.hardQuestionReason,
+          lastQuestion: lastThemMsg,
+        })
+      }
+    }
+
+    if (params.suggestedStage && binding.topicId > 0) {
+      if (
+        params.suggestedStage === 'interview' &&
+        (!binding.pipelineStatus || binding.pipelineStatus === 'new' || binding.pipelineStatus === 'consulting')
+      ) {
+        binding = await this.applyPipelineStatus(botToken, binding, 'interview')
+      } else if (
+        params.suggestedStage === 'consulting' &&
+        (!binding.pipelineStatus || binding.pipelineStatus === 'new')
+      ) {
+        binding = await this.applyPipelineStatus(botToken, binding, 'consulting')
+      } else if (
+        params.suggestedStage === 'rejected' &&
+        (!binding.pipelineStatus || !CLOSED_PIPELINE_STATUSES.has(binding.pipelineStatus))
+      ) {
+        binding = await this.applyPipelineStatus(botToken, binding, 'rejected')
+      }
+    }
+
     if (newIncomingTexts.length > 0) {
       const phones = extractVietnamesePhones(newIncomingTexts.join('\n'))
       for (const phone of phones) {
@@ -783,103 +1056,6 @@ export class TelegramBridgeService {
           binding.topicId,
         )
       }
-
-      const aiCfg = this.store.getAiConfig()
-      if (this.aiService && aiCfg.telegramSuggestDrafts !== false && !aiCfg.autoReplyMessages && !params.extraNote) {
-        const snapshotBinding = binding
-        void this.generateAndSendExpertDraft({
-          token: botToken,
-          binding: snapshotBinding,
-          candidateName: params.candidateName || snapshotBinding.candidateName,
-          messages: params.messages.slice(-12),
-        }).catch((err) => console.warn('[TelegramBridge] Expert draft error:', err?.message || err))
-      }
-    }
-  }
-
-  private async generateAndSendExpertDraft(params: {
-    token: string
-    binding: TelegramTopicBinding
-    candidateName: string
-    messages: Array<{ sender: 'them' | 'me'; text: string }>
-  }): Promise<void> {
-    if (!this.aiService) return
-    const { token, binding, candidateName, messages } = params
-    if (this.inFlightDraftThreads.has(binding.threadKey)) return
-    const latest = messages[messages.length - 1]
-    if (!latest || latest.sender !== 'them') return
-
-    const config = this.store.getAiConfig()
-    const provider = config.provider || 'gemini'
-    const hasCreds =
-      provider === 'custom'
-        ? Boolean(config.customBaseUrl?.trim())
-        : Boolean(config.apiKey?.trim())
-    const hasKnowledge =
-      (config.jobList || []).some((j) => j.trim().length > 0) ||
-      Boolean(config.jobsText?.trim()) ||
-      this.store.getAiFaqItems().length > 0
-    if (!hasCreds || !hasKnowledge) return
-
-    this.inFlightDraftThreads.add(binding.threadKey)
-    try {
-      const faqItems = this.store.getAiFaqItems()
-      const learnedInsights = this.store.getAiLearnedInsights()
-      const res = await this.aiService.generateMessengerReply(candidateName, messages, config, faqItems, learnedInsights)
-      if (!res.success) return
-
-      if (
-        res.suggestedStage === 'interview' &&
-        (!binding.pipelineStatus || binding.pipelineStatus === 'new' || binding.pipelineStatus === 'consulting')
-      ) {
-        await this.applyPipelineStatus(token, binding, 'interview')
-      }
-
-      if (res.canAnswer && res.reply) {
-        const draftId = `d_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`
-        this.pendingDrafts.set(draftId, {
-          id: draftId,
-          threadKey: binding.threadKey,
-          candidateName,
-          chatId: binding.chatId,
-          topicId: binding.topicId,
-          replyText: res.reply,
-          createdAt: Date.now(),
-        })
-        this.latestDraftByThread.set(binding.threadKey, { replyText: res.reply, createdAt: Date.now() })
-        if (this.latestDraftByThread.size > 200) {
-          const oldestThread = this.latestDraftByThread.keys().next().value
-          if (oldestThread) this.latestDraftByThread.delete(oldestThread)
-        }
-        if (this.pendingDrafts.size > 200) {
-          const oldestKey = this.pendingDrafts.keys().next().value
-          if (oldestKey) this.pendingDrafts.delete(oldestKey)
-        }
-        await this.sendMessage(
-          token,
-          binding.chatId,
-          `💡 Gợi ý AI Chuyên Gia:\n${res.reply}`,
-          binding.topicId,
-          undefined,
-          {
-            inline_keyboard: [
-              [
-                { text: '✅ Gửi câu này', callback_data: `dr:send:${draftId}` },
-                { text: '⏭️ Bỏ qua', callback_data: `dr:skip:${draftId}` },
-              ],
-            ],
-          },
-        )
-      } else if (res.reason) {
-        await this.sendMessage(
-          token,
-          binding.chatId,
-          `⚠️ AI chuyển Chủ xử lý: ${res.reason}\n(Hãy trả lời trực tiếp vào chủ đề này, rồi vuốt reply + /hoc để AI học nhé!)`,
-          binding.topicId,
-        )
-      }
-    } finally {
-      this.inFlightDraftThreads.delete(binding.threadKey)
     }
   }
 
@@ -944,6 +1120,161 @@ export class TelegramBridgeService {
     const chatId = String(msg.chat.id)
     const topicId = msg.message_thread_id || 0
 
+    if (msg.chat.type === 'private') {
+      const cfg = this.store.getAiConfig()
+      if (text === '/start' || text.startsWith('/start ') || text === '/chu' || text.startsWith('/chu@')) {
+        if (cfg.telegramOwnerUserId && msg.from?.id === cfg.telegramOwnerUserId) {
+          this.store.updateAiConfig({
+            telegramOwnerChatId: chatId,
+            ...(msg.from.username ? { telegramOwnerUsername: msg.from.username } : {}),
+          })
+          await this.sendMessage(
+            token,
+            chatId,
+            '✅ Đã kết nối chat riêng của Chủ! Khi AI gặp câu hỏi khó cần hỏi, bot sẽ chỉ inbox riêng vào đây (không nhắn làm rối nhóm chat). Bạn chỉ cần vuốt Reply trực tiếp vào tin hỏi để báo AI trả lời khách nhé!',
+            0,
+            msg.message_id,
+          )
+        } else if (!cfg.telegramOwnerUserId) {
+          await this.sendMessage(
+            token,
+            chatId,
+            'ℹ️ Để bảo mật, hãy vào nhóm Telegram đã gắn với FollowFree gõ lệnh /chu trước 1 lần, sau đó quay lại đây nhắn /start nhé!',
+            0,
+            msg.message_id,
+          )
+        }
+        return
+      }
+
+      if (!cfg.telegramOwnerUserId || msg.from?.id !== cfg.telegramOwnerUserId) {
+        return
+      }
+
+      if (cfg.telegramOwnerChatId !== chatId) {
+        this.store.updateAiConfig({
+          telegramOwnerChatId: chatId,
+          ...(msg.from.username ? { telegramOwnerUsername: msg.from.username } : {}),
+        })
+      }
+
+      if (text === '/help' || text.startsWith('/help@')) {
+        await this.sendMessage(
+          token,
+          chatId,
+          [
+            '📋 Hướng dẫn trả lời AI trong chat riêng:',
+            '• Khi có tin ❓ AI cần hỏi Chủ (hoặc ⏰ Nhắc lại), bạn vuốt Reply trực tiếp vào tin đó để báo (vd: "còn tuyển, sáng mai 8h30 PV") -> AI tự viết tin nhắn hẹn khách sang Messenger.',
+            '• Nếu chỉ có 1 ứng viên đang chờ hỏi, bạn có thể gõ nhanh: /bao <nội dung>.',
+          ].join('\n'),
+          0,
+          msg.message_id,
+        )
+        return
+      }
+
+      const repliedMsgId = msg.reply_to_message?.message_id
+      const ref = repliedMsgId
+        ? this.ownerQuestionMessages.get(`${chatId}:${repliedMsgId}`) ||
+        this.store.getTelegramOwnerQuestionRef(`${chatId}:${repliedMsgId}`)
+        : null
+      if (ref) {
+        let guidance = text
+        if (/^\/bao(?:@\S+)?(?:\s+|$)/i.test(text)) {
+          const m = text.match(/^\/bao(?:@\S+)?\s+([\s\S]+)$/i)
+          if (!m) {
+            await this.sendMessage(
+              token,
+              chatId,
+              '💡 Vuốt Reply và gõ thẳng nội dung xác nhận (vd: "còn tuyển, sáng mai 8h30 PV mang CCCD gốc") là được nhé!',
+              0,
+              msg.message_id,
+            )
+            return
+          }
+          guidance = m[1].trim()
+        } else if (text.startsWith('/')) {
+          return
+        }
+        const targetBinding = this.resolveBindingByThreadKey(ref.threadKey)
+        if (!targetBinding) {
+          await this.sendMessage(
+            token,
+            chatId,
+            `⚠️ Không tìm thấy hội thoại Messenger của ứng viên ${ref.candidateName}.`,
+            0,
+            msg.message_id,
+          )
+          return
+        }
+        await this.handleOwnerGuidanceForAi(token, targetBinding, guidance, msg.message_id, { chatId, topicId: 0 })
+        return
+      }
+
+      if (/^\/bao(?:@\S+)?(?:\s+|$)/i.test(text)) {
+        const baoMatch = text.match(/^\/bao(?:@\S+)?\s+([\s\S]+)$/i)
+        if (!baoMatch) {
+          await this.sendMessage(
+            token,
+            chatId,
+            '💡 Ví dụ: /bao còn tuyển, sáng mai 8h30 phỏng vấn mang CCCD gốc (hoặc vuốt Reply trực tiếp vào tin ❓ của ứng viên).',
+            0,
+            msg.message_id,
+          )
+          return
+        }
+        const pendingByThread = new Map<string, ReturnType<StoreService['getAiPendingQuestions']>[number]>()
+        for (const q of this.store.getAiPendingQuestions()) {
+          if (q.status === 'pending' && !pendingByThread.has(q.threadKey)) {
+            pendingByThread.set(q.threadKey, q)
+          }
+        }
+        if (pendingByThread.size === 0) {
+          await this.sendMessage(
+            token,
+            chatId,
+            'ℹ️ Hiện không có câu hỏi nào đang chờ Chủ trả lời.',
+            0,
+            msg.message_id,
+          )
+          return
+        }
+        if (pendingByThread.size === 1) {
+          const only = Array.from(pendingByThread.values())[0]
+          const targetBinding = this.resolveBindingByThreadKey(only.threadKey)
+          if (targetBinding) {
+            await this.handleOwnerGuidanceForAi(token, targetBinding, baoMatch[1].trim(), msg.message_id, {
+              chatId,
+              topicId: 0,
+            })
+            return
+          }
+        }
+        const names = Array.from(pendingByThread.values())
+          .map((q) => `• ${q.candidateName}`)
+          .join('\n')
+        await this.sendMessage(
+          token,
+          chatId,
+          `⚠️ Hiện đang có ${pendingByThread.size} ứng viên chờ trả lời:\n${names}\n👉 Hãy vuốt Reply trực tiếp vào đúng tin ❓ (hoặc ⏰) của người bạn muốn báo nhé!`,
+          0,
+          msg.message_id,
+        )
+        return
+      }
+
+      if (!text.startsWith('/')) {
+        await this.sendMessage(
+          token,
+          chatId,
+          '💡 Để báo cho AI trả lời ứng viên, hãy vuốt Reply trực tiếp vào tin nhắn ❓ (hoặc ⏰) của ứng viên đó nhé!',
+          0,
+          msg.message_id,
+        )
+      }
+      return
+    }
+
     if (text === '/id' || text.startsWith('/id@')) {
       await this.sendMessage(
         token,
@@ -965,6 +1296,32 @@ export class TelegramBridgeService {
           msg.message_id,
         )
       }
+      return
+    }
+
+    const currentCfg = this.store.getAiConfig()
+    if (!currentCfg.telegramOwnerUserId && msg.from?.id) {
+      this.store.updateAiConfig({
+        telegramOwnerUserId: msg.from.id,
+        ...(msg.from.username ? { telegramOwnerUsername: msg.from.username } : {}),
+      })
+    }
+
+    if (text === '/chu' || text.startsWith('/chu@')) {
+      if (msg.from?.id) {
+        this.store.updateAiConfig({
+          telegramOwnerUserId: msg.from.id,
+          telegramOwnerUsername: msg.from.username || '',
+        })
+      }
+      const botHint = this.botUsername ? `t.me/${this.botUsername}` : 'bot này'
+      await this.sendMessage(
+        token,
+        chatId,
+        `✅ Đã lưu tài khoản Chủ! Hãy mở chat riêng với ${botHint} rồi bấm /start để từ sau AI chỉ inbox riêng cho Chủ khi gặp câu hỏi khó (không nhắn vào nhóm chat) và nhắc lại sau 15 phút nếu chưa trả lời nhé!`,
+        topicId,
+        msg.message_id,
+      )
       return
     }
 
@@ -1007,22 +1364,6 @@ export class TelegramBridgeService {
       return
     }
 
-    if (text === '/goiy' || text.startsWith('/goiy@')) {
-      const current = this.store.getAiConfig().telegramSuggestDrafts !== false
-      const next = !current
-      this.store.updateAiConfig({ telegramSuggestDrafts: next })
-      await this.sendMessage(
-        token,
-        chatId,
-        next
-          ? '💡 Đã BẬT chế độ AI Chuyên Gia Soạn Nháp! Khi có tin nhắn mới từ ứng viên, AI sẽ soạn sẵn câu trả lời kèm nút [✅ Gửi câu này] để bạn duyệt trong 1 chạm.'
-          : '⚪ Đã TẮT chế độ AI Soạn Nháp trên Telegram (bạn tự gõ trả lời hoàn toàn).',
-        topicId,
-        msg.message_id,
-      )
-      return
-    }
-
     if (text === '/autocheck' || text.startsWith('/autocheck@')) {
       const current = Boolean(this.store.getAiConfig().telegramAutoCheck)
       const next = !current
@@ -1036,7 +1377,7 @@ export class TelegramBridgeService {
         token,
         chatId,
         next
-          ? '🔔 Đã BẬT tự động kiểm tra tin nhắn mới định kỳ (~25–30 phút/lần trong khung giờ hoạt động). Chỉ báo về Telegram cho bạn rep tay/duyệt nháp, KHÔNG cho AI tự gửi!'
+          ? '🔔 Đã BẬT tự động kiểm tra tin nhắn mới định kỳ (~25–30 phút/lần trong khung giờ hoạt động). Chỉ báo về Telegram cho bạn rep tay, KHÔNG cho AI tự gửi!'
           : '⚪ Đã TẮT tự động kiểm tra tin nhắn định kỳ.',
         topicId,
         msg.message_id,
@@ -1065,7 +1406,7 @@ export class TelegramBridgeService {
         await this.sendMessage(
           token,
           chatId,
-          '🧬 AI hiện đang dùng sẵn Bộ Bí Kíp Chuyên Gia KCN (10 tình huống nền) và sẽ tự rút thêm chiến thuật mới sau mỗi ca Hẹn PV / Đã đi làm / Từ chối hoặc khi bạn sửa nháp AI.',
+          '🧬 AI hiện đang dùng sẵn Bộ Bí Kíp Chuyên Gia KCN (12 tình huống nền) và sẽ tự rút thêm chiến thuật mới sau mỗi ca Hẹn PV / Đã đi làm / Từ chối.',
           topicId,
           msg.message_id,
         )
@@ -1099,8 +1440,9 @@ export class TelegramBridgeService {
           '• /unwatch — Đóng nhanh nick đang trực Messenger',
           '• /check — Kiểm tra tin nhắn chưa đọc trên các nick chính ngay lập tức',
           '• /autocheck — Bật/tắt tự kiểm tra tin mới mỗi ~30p (chỉ báo Telegram, không tự rep)',
-          '• /goiy — Bật/tắt AI Chuyên Gia soạn nháp + nút [✅ Gửi câu này] trong Topic',
           '• /tuhoc — Xem các chiến thuật AI tự rút kinh nghiệm (/tuhoc xoa <số> để xóa)',
+          '• /bao <nội dung> — (vuốt Reply tin ❓ trong chat riêng, hoặc trong Topic) Báo nhanh còn tuyển/giờ PV để AI tự hẹn khách',
+          '• /chu — Đăng ký tài khoản Telegram để bot inbox riêng cho Chủ khi AI cần hỏi (không nhắn vào nhóm)',
           '• /stats — Báo cáo nhanh hôm nay (tự gửi thêm 1 lần vào cuối ngày làm việc)',
           '• /trangthai — (trong Topic) Đổi trạng thái ứng viên: Mới / Đang tư vấn / Hẹn PV / Đã đi làm / Từ chối',
           '• /hoc — Vuốt reply vào câu bạn vừa gửi trong Topic và gõ /hoc để dạy AI',
@@ -1114,6 +1456,23 @@ export class TelegramBridgeService {
     }
 
     if (!topicId) {
+      if (/^\/bao(?:@\S+)?(?:\s+|$)/i.test(text)) {
+        await this.sendMessage(
+          token,
+          chatId,
+          '💡 Để dùng /bao, hãy nhắn trực tiếp trong chat riêng với bot (vuốt Reply tin ❓) hoặc vào đúng Topic của ứng viên nhé!',
+          0,
+          msg.message_id,
+        )
+      } else if (/^\/(?:trangthai|hoc|learn)(?:@\S+)?(?:\s+|$)/i.test(text)) {
+        await this.sendMessage(
+          token,
+          chatId,
+          '💡 Lệnh này dùng bên trong Topic của từng ứng viên nhé!',
+          0,
+          msg.message_id,
+        )
+      }
       return
     }
 
@@ -1179,8 +1538,45 @@ export class TelegramBridgeService {
       return
     }
 
+    if (/^\/bao(?:@\S+)?(?:\s+|$)/i.test(text)) {
+      const baoMatch = text.match(/^\/bao(?:@\S+)?\s+([\s\S]+)$/i)
+      if (!baoMatch) {
+        await this.sendMessage(
+          token,
+          chatId,
+          '💡 Ví dụ: /bao còn tuyển, sáng mai 8h30 phỏng vấn mang CCCD gốc (hoặc vuốt Reply trực tiếp vào tin ❓ AI cần hỏi Chủ).',
+          topicId,
+          msg.message_id,
+        )
+        return
+      }
+      await this.handleOwnerGuidanceForAi(token, binding, baoMatch[1].trim(), msg.message_id)
+      return
+    }
+
+    const repliedMsgId = msg.reply_to_message?.message_id
+    const repliedText = (msg.reply_to_message?.text || '').trim()
+    const isReplyToOwnerQuestion =
+      !text.startsWith('/') &&
+      Boolean(
+        (repliedMsgId &&
+          (this.ownerQuestionMessages.has(`${chatId}:${repliedMsgId}`) ||
+            this.store.getTelegramOwnerQuestionRef(`${chatId}:${repliedMsgId}`))) ||
+        /^(?:❓\s*(?:@\S+\s+)?AI cần hỏi Chủ|⏰\s*(?:@\S+\s+)?Nhắc lại:)/i.test(repliedText),
+      )
+    if (isReplyToOwnerQuestion) {
+      await this.handleOwnerGuidanceForAi(token, binding, text, msg.message_id)
+      return
+    }
+
     const sendRes = await this.aiMessenger.sendDirectReplyFromMobile(binding.threadKey, text)
     if (sendRes.success) {
+      this.clearHardQuestionReminder(binding.threadKey)
+      for (const q of this.store.getAiPendingQuestions()) {
+        if (q.status === 'pending' && q.threadKey === binding.threadKey) {
+          this.store.resolveAiPendingQuestion(q.id, 'answered')
+        }
+      }
       const sig = createHash('sha1')
         .update(`${binding.threadKey}|${chatId}|${topicId}|me|${text}`)
         .digest('hex')
@@ -1200,17 +1596,6 @@ export class TelegramBridgeService {
       if (!binding.pipelineStatus || binding.pipelineStatus === 'new') {
         await this.applyPipelineStatus(token, binding, 'consulting')
       }
-
-      // Nếu Chủ bỏ qua nháp AI vừa gợi ý và tự gõ câu khác -> AI tự so sánh để cải thiện
-      const recentDraft = this.latestDraftByThread.get(binding.threadKey)
-      if (recentDraft) {
-        this.latestDraftByThread.delete(binding.threadKey)
-        if (Date.now() - recentDraft.createdAt <= 30 * 60_000) {
-          void this.triggerOwnerEditLearning(token, binding, recentDraft.replyText, text).catch((err) =>
-            console.warn('[TelegramBridge] Owner edit learning error:', err?.message || err),
-          )
-        }
-      }
     } else {
       await this.sendMessage(token, chatId, `❌ Gửi thất bại: ${sendRes.error || 'Lỗi không xác định'}`, topicId, msg.message_id)
     }
@@ -1218,74 +1603,11 @@ export class TelegramBridgeService {
 
   private async handleCallbackQuery(token: string, query: TelegramCallbackQuery): Promise<void> {
     const data = (query.data || '').trim()
-    await this.callApi(token, 'answerCallbackQuery', { callback_query_id: query.id }).catch(() => {})
+    await this.callApi(token, 'answerCallbackQuery', { callback_query_id: query.id }).catch(() => { })
     if (!query.message) return
 
     const chatId = String(query.message.chat.id)
     const messageId = query.message.message_id
-
-    if (data.startsWith('dr:send:') || data.startsWith('dr:skip:')) {
-      const isSend = data.startsWith('dr:send:')
-      const draftId = data.slice(isSend ? 'dr:send:'.length : 'dr:skip:'.length)
-      const draft = this.pendingDrafts.get(draftId)
-      if (!draft) {
-        await this.callApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: messageId,
-          text: 'ℹ️ Gợi ý này đã được xử lý hoặc hết hạn.',
-        }).catch(() => {})
-        return
-      }
-      if (!isSend) {
-        this.pendingDrafts.delete(draftId)
-        await this.callApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: messageId,
-          text: '⏭️ Đã bỏ qua gợi ý AI — hãy nhắn câu trả lời của bạn vào chủ đề này nhé.',
-        }).catch(() => {})
-        return
-      }
-      this.pendingDrafts.delete(draftId)
-      this.latestDraftByThread.delete(draft.threadKey)
-      await this.callApi(token, 'editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text: `⏳ Đang gửi câu gợi ý sang Messenger cho ${draft.candidateName}...`,
-      }).catch(() => {})
-      const sendRes = await this.aiMessenger.sendDirectReplyFromMobile(draft.threadKey, draft.replyText)
-      if (sendRes.success) {
-        const sig = createHash('sha1')
-          .update(`${draft.threadKey}|${draft.chatId}|${draft.topicId}|me|${draft.replyText}`)
-          .digest('hex')
-          .slice(0, 16)
-        this.store.addTelegramSyncedSigs([sig])
-        const binding = this.store.findTelegramTopicByChatAndId(draft.chatId, draft.topicId)
-        if (binding && (!binding.pipelineStatus || binding.pipelineStatus === 'new')) {
-          await this.applyPipelineStatus(token, binding, 'consulting')
-        }
-        await this.callApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: messageId,
-          text: `✅ Đã gửi sang Messenger cho ${draft.candidateName}:\n${draft.replyText}`,
-        }).catch(() => {})
-      } else {
-        this.pendingDrafts.set(draftId, draft)
-        await this.callApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: messageId,
-          text: `❌ Gửi thất bại (${sendRes.error || 'Lỗi không xác định'}).\n\n💡 Gợi ý AI Chuyên Gia:\n${draft.replyText}`,
-          reply_markup: {
-            inline_keyboard: [
-              [
-                { text: '🔄 Thử gửi lại', callback_data: `dr:send:${draftId}` },
-                { text: '⏭️ Bỏ qua', callback_data: `dr:skip:${draftId}` },
-              ],
-            ],
-          },
-        }).catch(() => {})
-      }
-      return
-    }
 
     if (data.startsWith('learn:')) {
       const learnId = data.slice('learn:'.length)
@@ -1295,7 +1617,7 @@ export class TelegramBridgeService {
           chat_id: chatId,
           message_id: messageId,
           text: 'ℹ️ Mục này đã được xử lý trước đó.',
-        }).catch(() => {})
+        }).catch(() => { })
         return
       }
       this.store.addAiFaqItem({
@@ -1307,7 +1629,7 @@ export class TelegramBridgeService {
         chat_id: chatId,
         message_id: messageId,
         text: `✅ Đã gửi cho ${item.candidateName} & 🧠 AI đã học vào Kho FAQ!\n• Hỏi: "${item.question.slice(0, 100)}"\n• Đáp: "${item.answer.slice(0, 120)}"`,
-      }).catch(() => {})
+      }).catch(() => { })
       return
     }
 
@@ -1318,7 +1640,7 @@ export class TelegramBridgeService {
         chat_id: chatId,
         message_id: messageId,
         text: `✅ Đã gửi cho ${item?.candidateName || 'ứng viên'} (AI không học câu này).`,
-      }).catch(() => {})
+      }).catch(() => { })
       return
     }
 
@@ -1337,7 +1659,7 @@ export class TelegramBridgeService {
         chat_id: chatId,
         message_id: messageId,
         reply_markup: this.buildPipelineKeyboard(topicIdNum, nextStatus),
-      }).catch(() => {})
+      }).catch(() => { })
       return
     }
 
@@ -1350,7 +1672,7 @@ export class TelegramBridgeService {
           chat_id: chatId,
           message_id: messageId,
           text: '⏳ Đang mở trình duyệt trực Messenger...',
-        }).catch(() => {})
+        }).catch(() => { })
         const res = await this.aiMessenger.startWatchAccount(accId)
         const panel = this.buildWatchPanel(res.success ? `🟢 Đã mở trực Messenger cho ${res.accountName}!` : `⚠️ ${res.error}`)
         await this.callApi(token, 'editMessageText', {
@@ -1358,7 +1680,7 @@ export class TelegramBridgeService {
           message_id: messageId,
           text: panel.text,
           reply_markup: panel.replyMarkup,
-        }).catch(() => {})
+        }).catch(() => { })
       } else {
         const res = await this.aiMessenger.stopWatchAccount(accId)
         const panel = this.buildWatchPanel(`⚪ Đã đóng trực Messenger của ${res.accountName}.`)
@@ -1367,7 +1689,7 @@ export class TelegramBridgeService {
           message_id: messageId,
           text: panel.text,
           reply_markup: panel.replyMarkup,
-        }).catch(() => {})
+        }).catch(() => { })
       }
     }
   }

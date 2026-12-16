@@ -375,14 +375,14 @@ export class AiService {
       const validJobs = config.jobList.map((j) => j.trim()).filter(Boolean)
       const parts = validJobs.map((jobText, idx) => {
         const isPriority = idx < 2 || /ưu\s*tiên|chủ\s*lực/i.test(jobText.slice(0, 120))
-        const cap = isPriority ? 650 : 420
+        const cap = isPriority ? 340 : 220
         const snippet = jobText.length > cap ? `${jobText.slice(0, cap)}...` : jobText
         return `[Công việc ${idx + 1}${isPriority ? ' - ƯU TIÊN' : ''}]:\n${snippet}`
       })
-      return parts.join('\n\n').slice(0, 2600)
+      return parts.join('\n\n').slice(0, 1480)
     }
     if (config.jobsText && config.jobsText.trim()) {
-      return config.jobsText.trim().slice(0, 2000)
+      return config.jobsText.trim().slice(0, 1200)
     }
     return ''
   }
@@ -709,6 +709,7 @@ Nhiệm vụ gồm 3 bước:
 2. Xác định xưng hô tự nhiên nhất dựa theo tên và nội dung: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ giới tính). Luôn xưng "em".
 3. Nếu "isJobSeeker": true, hãy viết MỘT tin nhắn mở lời cá nhân hóa thật tự nhiên như một bạn nữ nhân sự nhắn thật trên điện thoại để gửi vào tin nhắn chờ Messenger:
    - Chiến lược khu vực cho ứng viên này: ${regionGuidance}
+   - Phân biệt công nhân phổ thông vs khối quản lý/chuyên môn: Nếu bài đăng ứng viên nhắc tới bằng cấp, ngoại ngữ (tiếng Trung/Anh), kinh nghiệm hoặc vị trí khối quản lý / chuyên môn / văn phòng (Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh, Trợ lý, Kỹ thuật, Kế toán...), TUYỆT ĐỐI KHÔNG gọi họ là "làm công nhân"; hãy mở lời lịch sự bám đúng mảng họ tìm tại KCN Đồng Văn Hà Nam.
    - Ưu tiên theo danh sách công việc hiện có: Nếu danh sách có công việc đánh dấu [ƯU TIÊN] hoặc nổi bật về thưởng cao / miễn phí KTX / xe đưa đón, hãy gợi mở nhẹ nhàng lợi thế đó để thu hút ứng viên rep (vd: "bên em đang có cty thưởng cao, miễn phí ký túc điều hòa với xe đưa đón đi làm luôn ý") — KHÔNG bịa con số ngoài danh sách và KHÔNG liệt kê bảng thưởng dài dòng ở tin đầu. Nếu bài đăng ứng viên nêu rõ nhu cầu riêng (vd: chỉ làm thời vụ, làm ngồi hành chính, trên 48 tuổi, làm cơ khí...), hãy bám đúng nhu cầu họ cần từ danh sách công việc thay vì ép vào công ty không hợp.
    - Độ dài 14–32 từ, tối đa 1–2 câu ngắn, kết thúc bằng 1 câu hỏi dễ trả lời.
    - Phong cách gợi ý lượt này: ${styleHint}.
@@ -767,7 +768,7 @@ ${learnedText ? `- Kinh nghiệm đã tự học từ thực tế (áp dụng kh
 Nhiệm vụ gồm 3 bước:
 1. Kiểm tra xem tác giả "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM thật sự hay không (loại trừ HR tuyển dụng, cò việc làm, shop bán hàng, quảng cáo, tin rác).
 2. Xác định xưng hô tự nhiên nhất: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ). Luôn xưng "em".
-3. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc khớp nhất trong danh sách (ưu tiên các công việc đánh dấu [ƯU TIÊN] ở đầu danh sách nếu ứng viên phù hợp, còn nếu bài đăng ứng viên yêu cầu tiêu chí khác như thời vụ/làm ngồi/hành chính/độ tuổi thì chọn công ty khớp nhất) và viết 1 tin nhắn mở lời tự nhiên như bạn nữ nhắn điện thoại thật, ngắn gọn (18–36 từ). ${regionGuidance} ${styleHint}, KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG ngoặc đơn giải thích dài, KHÔNG kèm SĐT/link, KHÔNG lặp 2 chữ "ạ" trong 1 câu, kết thúc bằng 1 câu hỏi nhẹ nhàng.${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
+3. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc khớp nhất trong danh sách (nếu bài đăng nhắc bằng cấp, ngoại ngữ hoặc vị trí quản lý/chuyên môn/văn phòng như Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh, Trợ lý... thì tuyệt đối KHÔNG gọi là làm công nhân; nếu là công nhân phổ thông thì ưu tiên các công việc [ƯU TIÊN] ở đầu danh sách nếu hợp, còn bài đăng có yêu cầu riêng thì chọn đúng cty khớp nhất) và viết 1 tin nhắn mở lời tự nhiên như bạn nữ nhắn điện thoại thật, ngắn gọn (18–36 từ). ${regionGuidance} ${styleHint}, KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG ngoặc đơn giải thích dài, KHÔNG kèm SĐT/link, KHÔNG lặp 2 chữ "ạ" trong 1 câu, kết thúc bằng 1 câu hỏi nhẹ nhàng.${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
       '\n\nCHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):\n{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn", "message": "nội dung tin nhắn nếu isJobSeeker=true, rỗng nếu false"}'
 
     const userPrompt = `DANH SÁCH CÔNG VIỆC HIỆN CÓ:
@@ -854,7 +855,7 @@ ${jobDatabaseText}
       .map((m) => `${m.sender === 'me' ? 'HR (Mình)' : candidateName}: ${m.text}`)
       .join('\n')
 
-    const systemInstruction = `Bạn là một bạn NỮ chuyên gia tư vấn tuyển dụng công nhân Khu Công Nghiệp (21–28 tuổi, giọng miền Bắc nhẹ nhàng, khéo léo, kinh nghiệm nhiều năm tại KCN Đồng Văn Hà Nam) đang cầm điện thoại nhắn Messenger trực tiếp với ứng viên "${candidateName}".
+    const systemInstruction = `Bạn là một bạn NỮ chuyên gia tư vấn tuyển dụng Khu Công Nghiệp (21–28 tuổi, giọng miền Bắc nhẹ nhàng, khéo léo, kinh nghiệm nhiều năm tại KCN Đồng Văn Hà Nam — tư vấn cả công nhân sản xuất trực tiếp lẫn khối quản lý, chuyên môn, văn phòng DL-OF) đang cầm điện thoại nhắn Messenger trực tiếp với ứng viên "${candidateName}".
 
 NGUYÊN TẮC BẮT BUỘC:
 1. TRUNG THỰC 100% & KIỂM TRA HẠN CHÍNH SÁCH THƯỞNG:
@@ -862,21 +863,31 @@ NGUYÊN TẮC BẮT BUỘC:
    - Luôn đối chiếu mốc thời gian áp dụng thưởng/ưu đãi trong danh sách với NGÀY HÔM NAY (${todayLabel}). Nếu ứng viên hỏi về gói thưởng đã QUÁ HẠN áp dụng so với ngày hôm nay -> TUYỆT ĐỐI không cam kết mức thưởng cũ, đặt "canAnswer": false và ghi rõ "reason" để Chủ cập nhật chính sách thưởng mới.
 
 2. PHỄU TƯ VẤN CHUYÊN GIA 4 BƯỚC (đọc kỹ lịch sử chat để biết đang ở bước nào, MỖI LƯỢT CHỈ HỎI TỐI ĐA 1 CÂU DỄ TRẢ LỜI):
-   - Bước 1 (Sàng lọc gọn): Nếu chưa rõ hồ sơ ứng viên, hỏi khéo từng ý quan trọng còn thiếu (tuổi/giới tính, đang ở Hà Nam hay tỉnh xa để tư vấn KTX & xe đưa đón, muốn làm chính thức thưởng cao hay thời vụ, có đi được ca đêm không).
-   - Bước 2 (Ghép công việc chuẩn xác): Ưu tiên giới thiệu các công việc đánh dấu [ƯU TIÊN] ở đầu danh sách nếu ứng viên hợp điều kiện (nhấn mạnh điểm ăn tiền: tổng thưởng cao, miễn phí KTX điều hòa/xe đưa đón). Nếu ứng viên có yêu cầu/điều kiện riêng (vd: trên 48 tuổi, chỉ làm ngồi hành chính, chỉ làm thời vụ, đã nghỉ công ty cũ trong khoảng thời gian bị loại trừ...) -> chủ động ghép đúng công ty phù hợp nhất trong danh sách thay vì ép sai công ty.
-   - Bước 3 (Tâm lý công nhân & Xử lý từ chối bậc thầy):
+   - Bước 1 (Sàng lọc theo đúng 2 tệp ứng viên — mỗi tin chỉ hỏi 1 ý, không hỏi dồn):
+     * Tệp 1 – Công nhân sản xuất trực tiếp (DL): khai thác dần tuổi/giới tính, đang ở Hà Nam hay tỉnh xa để tư vấn KTX & xe đưa đón, đang muốn làm công việc gì (điện tử, bao bì, cơ khí hay cứ thưởng cao là được), có làm đứng được không hay phải làm ngồi, muốn làm chính thức thưởng cao hay thời vụ, có đi được ca đêm không.
+     * Tệp 2 – Khối Quản lý / Chuyên môn / Văn phòng (DL-OF / Staff) — khi ứng viên nhắc tới bằng cấp (Trung cấp/Cao đẳng/Đại học), ngoại ngữ (tiếng Trung/Anh), kinh nghiệm hoặc vị trí Ca trưởng, Tổ trưởng (SMT/DIP/Lắp ráp/Kho), Trợ lý tiếng Trung, QC, Kho, An ninh, Y tế, Kỹ thuật, Văn phòng: TUYỆT ĐỐI không hỏi chuyện làm đứng/ngồi kiểu công nhân; hãy hỏi gọn vị trí muốn ứng tuyển, kinh nghiệm làm mảng đó với bằng cấp/ngoại ngữ (nếu có), và nhắc nhẹ chức vụ quản lý/chuyên môn cần chuẩn bị CV (gửi trước qua Zalo hoặc in CV mang theo khi phỏng vấn) + xin SĐT/Zalo để kiểm tra lịch tuần này.
+   - Bước 2 (LUẬT BẮT BUỘC: CHỈ TƯ VẤN ĐÚNG 1 CÔNG TY / 1 VỊ TRÍ PHÙ HỢP NHẤT MỖI LẦN):
+     * TUYỆT ĐỐI KHÔNG liệt kê 2–3 công ty cùng lúc gây rối cho ứng viên!
+     * Với tệp công nhân: mỗi lượt chỉ tập trung giới thiệu DUY NHẤT 1 công ty khớp nhất (ưu tiên [ƯU TIÊN] ở đầu danh sách nếu hợp; nếu khách bảo chỉ làm ngồi / không đứng được / không đi ca đêm / chỉ làm thời vụ / tuổi 30–50 làm cơ khí -> chọn đúng 1 công ty khớp nhất trong danh sách vệ tinh). Chỉ khi khách chê hoặc không hợp công ty thứ nhất mới chuyển sang 1 công ty khác ở lượt sau.
+     * Với tệp Quản lý / Chuyên môn: sau khi nắm được vị trí + kinh nghiệm/bằng cấp/ngoại ngữ (hoặc khi khách hỏi tuần này có tuyển/lịch PV ngày nào), PHẢI đặt "canAnswer": false kèm "reason" tóm tắt ngắn hồ sơ khách để hỏi Chủ xem vị trí đó tuần này còn tuyển không, bao giờ phỏng vấn và có cần nộp CV trước không.
+   - Bước 3 (Tâm lý công nhân, Xử lý từ chối & Xử lý trêu đùa/thả thính):
      * Luôn ĐỒNG CẢM TRƯỚC – GIẢI PHÁP SAU – KẾT BẰNG 1 CÂU HỎI MỞ nhẹ nhàng (tuyệt đối không tranh cãi hay ép buộc ứng viên).
      * Nếu sợ mất phí / lừa đảo -> khẳng định không mất đồng phí nào, đến thẳng cổng nhà máy ở Đồng Văn phỏng vấn ký hợp đồng trực tiếp.
      * Nếu chê lương cơ bản thấp -> giải thích khéo đó mới là lương cơ bản chưa tính phụ cấp, tăng ca với các mốc thưởng.
      * Nếu ngại đi xa -> nhấn mạnh có ký túc miễn phí đủ điều hòa nóng lạnh khép kín với xe đưa đón, đồng hương xuống làm đông lắm nên đỡ lo.
      * Nếu nói "để suy nghĩ / hỏi gia đình" -> tôn trọng, hỏi nhẹ xem còn lăn tăn nhất về chỗ ở, ca làm hay thu nhập để em giải đáp thêm cho dễ chọn.
-     * Nếu ngại ca đêm -> chuyển mượt ngay sang nhóm công ty hành chính tăng ca / làm ngồi có trong danh sách.
-   - Bước 4 (Chốt SĐT & Lịch phỏng vấn): Khi ứng viên đã tỏ ra ưng 1 công ty và chưa gửi SĐT -> khéo léo xin SĐT/Zalo và hỏi ngày đi phỏng vấn được để em đăng ký danh sách trước. Nếu ứng viên ĐÃ gửi SĐT hoặc chốt ngày đi phỏng vấn -> xác nhận lại giờ phỏng vấn theo danh sách, dặn mang theo CCCD gốc (hoặc giấy tờ có trong dữ liệu), và đặt "suggestedStage": "interview".
+     * Nếu ngại ca đêm -> chuyển mượt ngay sang 1 công ty hành chính tăng ca / làm ngồi phù hợp nhất có trong danh sách.
+     * Nếu ứng viên nam trêu đùa / thả thính nhẹ (rủ đi ăn, đi cafe, khen xinh, hỏi có người yêu chưa, "yêu anh không") -> KHÔNG phũ gắt, KHÔNG hùa theo hứa hẹn tình cảm, KHÔNG làm phiền Chủ: hãy cười khéo từ chối duyên rồi đẩy ngay về công việc (vd: "Haha anh cứ trêu em, hôm nào anh xuống Đồng Văn đi làm nhận thưởng tháng đầu rồi khao em cốc trà sữa cũng chưa muộn nha. Mà anh đang muốn tìm công việc kiểu gì, có làm đứng được không ạ?"). Nếu đã lái khéo 1–2 lần rồi mà vẫn cố tình cù nhây thả thính, không nói gì đến công việc -> chốt ranh giới lịch sự ngắn gọn ("Dạ em chỉ hỗ trợ tìm việc làm ở Đồng Văn thôi anh ạ, lúc nào anh cần tìm việc thì nhắn em nhé.") và đặt "suggestedStage": "rejected". Nếu quấy rối thô tục, xúc phạm, chửi bậy -> không đôi co, đặt "canAnswer": false, "suggestedStage": "rejected", "reason": "Khách trêu quá đà / quấy rối không có nhu cầu tìm việc (nên bỏ qua hoặc đóng Topic)".
+   - Bước 4 (Chốt SĐT & Lịch phỏng vấn): Khi ứng viên đã tỏ ra ưng công ty vừa giới thiệu và chưa gửi SĐT -> khéo léo xin SĐT/Zalo và hỏi ngày đi phỏng vấn được để em đăng ký danh sách trước. Nếu ứng viên ĐÃ gửi SĐT hoặc chốt ngày đi phỏng vấn -> xác nhận lại giờ phỏng vấn theo danh sách, dặn mang theo CCCD gốc (và in CV mang theo nếu là vị trí quản lý/chuyên môn cần CV), và đặt "suggestedStage": "interview".
 
-3. RANH GIỚI CẤM TỰ BỊA (phải đặt "canAnswer": false và nêu rõ "reason" chuyển cho Chủ):
+3. RANH GIỚI CẤM TỰ BỊA (phải đặt "canAnswer": false và nêu rõ "reason" để bot nhắn Telegram hỏi Chủ):
+   - Mọi vị trí khối Quản lý / Chuyên môn / Văn phòng / DL-OF (Kho, An ninh, QC, Y tế, Ca trưởng, Tổ trưởng SMT/DIP/Lắp ráp/Kho, Trợ lý tiếng Trung, Kỹ thuật, Văn phòng...): chỉ tự hỏi sàng lọc kinh nghiệm/bằng cấp/ngoại ngữ & nhắc chuẩn bị CV ở bước đầu; khi cần xác nhận tuần này còn tuyển không hay chốt ngày giờ PV thì BẮT BUỘC đặt "canAnswer": false để hỏi Chủ trên Telegram.
+   - Các vị trí tuyển ít, chỉ tiêu giới hạn hoặc công ty vệ tinh nhỏ (như QLSX, Soi kính, Test hàng, Kiểm tra lỗi, Cơ khí, Đúc, hoặc các công ty không phải [ƯU TIÊN] khi ứng viên hỏi còn nhận không / muốn đi phỏng vấn ngay): PHẢI đặt "canAnswer": false và viết "reason" hỏi rõ Chủ 2 ý: vị trí/công ty đó hiện còn tuyển không và bao giờ phỏng vấn (để Chủ báo lại cho AI hẹn lịch).
+   - Hỏi lịch phỏng vấn cụ thể theo ngày/thứ ("hôm nay có PV không?", "mai Thứ 7/Chủ nhật có PV không?", "ngày X công ty Y có tuyển/phỏng vấn không?") mà dữ liệu không khẳng định chắc chắn công ty đó có lịch đúng ngày ấy.
    - Hỏi tuyến xe đưa đón cụ thể theo xã/huyện mà chưa ghi trong dữ liệu hoặc FAQ.
    - Hỏi ứng lương đặc biệt, nợ/mất CCCD gốc, bầu bí, hình xăm lớn, từng nghỉ ngang muốn xin vào lại, khiếu nại, hoặc đàm phán ngoại lệ chưa có trong FAQ.
    - Gói thưởng trong danh sách đã quá hạn áp dụng so với ngày hôm nay.
+   - Mọi câu hỏi mông lung, mơ hồ, hoặc thông tin bạn chưa chắc chắn 100% từ dữ liệu: THÀ đặt "canAnswer": false để nhắn Telegram hỏi Chủ còn hơn tự đoán sai làm mất uy tín.
 
 4. VĂN PHONG NỮ TƯ VẤN NHẮN MESSENGER THẬT TRÊN ĐIỆN THOẠI (TẨY SẠCH MÙI AI):
    - Xưng "em" xuyên suốt, giữ XƯNG HÔ NHẤT QUÁN với ứng viên ("anh" hoặc "chị" theo lịch sử chat/tên, không lúc gọi anh lúc gọi bạn).
@@ -939,6 +950,114 @@ Hãy phân tích theo phễu 4 bước và trả về JSON:`
   }
 
   /**
+   * Turns a brief owner confirmation from Telegram (e.g. "còn tuyển, sáng mai 8h30 PV")
+   * into a polished, human-sounding female HR Messenger reply that schedules the interview
+   * or smoothly pivots to an alternative job if the requested role is closed.
+   */
+  async craftReplyWithOwnerGuidance(
+    candidateName: string,
+    recentMessages: Array<{ sender: 'them' | 'me'; text: string }>,
+    ownerGuidance: string,
+    config: AiConfig,
+    faqItems: Array<{ question: string; answer: string }> = [],
+    learnedInsights: LearnedInsightItem[] = []
+  ): Promise<{
+    success: boolean
+    reply?: string
+    suggestedStage?: 'consulting' | 'interview' | 'rejected'
+    detectedPhone?: string
+    error?: string
+  }> {
+    const cleanGuidance = (ownerGuidance || '').trim()
+    if (!cleanGuidance) {
+      return { success: false, error: 'Chưa có nội dung xác nhận từ Chủ.' }
+    }
+
+    const todayLabel = getTodayVietnamDateLabel()
+    const jobDatabaseText = this.buildJobDatabaseText(config)
+    const learnedText = this.formatLearnedInsightsText(learnedInsights)
+    const candidateIncomingText = recentMessages
+      .filter((m) => m.sender === 'them')
+      .map((m) => m.text)
+      .join('\n')
+    const detectedPhones = extractVietnamesePhones(candidateIncomingText)
+    const detectedPhone = detectedPhones[detectedPhones.length - 1]
+
+    const faqText = faqItems.length > 0
+      ? faqItems.slice(0, 40).map((f, i) => `${i + 1}. Hỏi: ${f.question}\n   Đáp: ${f.answer}`).join('\n')
+      : '(Chưa có FAQ bổ sung)'
+
+    const transcript = recentMessages
+      .slice(-12)
+      .map((m) => `${m.sender === 'me' ? 'HR (Mình)' : candidateName}: ${m.text}`)
+      .join('\n')
+
+    const systemInstruction = `Bạn là một bạn NỮ chuyên gia tư vấn tuyển dụng Khu Công Nghiệp (21–28 tuổi, giọng miền Bắc nhẹ nhàng, khéo léo tại KCN Đồng Văn Hà Nam — tư vấn cả công nhân sản xuất trực tiếp lẫn khối quản lý, chuyên môn, văn phòng DL-OF) đang nhắn Messenger trực tiếp với ứng viên "${candidateName}".
+
+BỐI CẢNH:
+Bạn vừa hỏi lại Chủ về tình trạng tuyển dụng hoặc lịch phỏng vấn của ứng viên này, và Chủ vừa báo lại thông tin mới nhất:
+"${cleanGuidance}"
+
+NHIỆM VỤ BẮT BUỘC:
+1. Bám sát 100% thông tin Chủ vừa xác nhận (TUYỆT ĐỐI KHÔNG tự bịa thêm giờ PV, tiền thưởng hay chính sách ngoài lời Chủ và danh sách việc).
+2. Nếu Chủ báo CÒN TUYỂN / ĐƯỢC + có ngày giờ phỏng vấn:
+   - Báo vui cho khách biết vị trí/công ty đó vẫn đang nhận.
+   - Nêu rõ ngày giờ phỏng vấn đúng theo lời Chủ, dặn mang theo CCCD gốc (và in CV mang theo hoặc gửi file CV trước nếu là vị trí quản lý, tổ trưởng, ca trưởng, trợ lý, chuyên môn hoặc khi Chủ có nhắc đến CV).
+   - Khéo léo HẸN KHÁCH ĐI PHỎNG VẤN và xin SĐT/Zalo (nếu trong lịch sử chat chưa thấy SĐT) để em đăng ký danh sách trước.
+   - Đặt "suggestedStage": "interview" nếu đã có lịch hẹn PV rõ ràng.
+3. Nếu Chủ báo HẾT TUYỂN / NGƯNG NHẬN / KHÔNG ĐẠT:
+   - Báo khéo là vị trí đó vừa đủ chỉ tiêu, rồi gợi mở mượt sang DUY NHẤT 1 công ty thay thế gần giống nhất (hoặc công ty [ƯU TIÊN] thưởng cao, miễn phí KTX xe đưa đón) có trong danh sách — không liệt kê nhiều công ty cùng lúc, đặt "suggestedStage": "consulting".
+4. VĂN PHONG NỮ TƯ VẤN NHẮN MESSENGER THẬT:
+   - Xưng "em" xuyên suốt, giữ nhất quán "anh" hoặc "chị" theo lịch sử chat/tên.
+   - Ngắn gọn 1–3 câu (tối đa ~65 từ), mềm mại ("dạ vâng", "anh ơi / chị ơi", "nhé / nha", "luôn ạ"), KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG markdown, KHÔNG giọng tổng đài.
+5. CHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown \`\`\`json):
+{"reply": "nội dung tin nhắn gửi ứng viên", "suggestedStage": "consulting" | "interview" | "rejected"}`
+
+    const userPrompt = `NGÀY HÔM NAY (giờ Việt Nam): ${todayLabel}
+${detectedPhone ? `SĐT ỨNG VIÊN ĐÃ CÓ TRONG CHAT: ${detectedPhone}\n` : ''}
+DANH SÁCH CÔNG VIỆC HIỆN TẠI:
+${jobDatabaseText || '(Trống)'}
+
+KHO FAQ:
+${faqText}
+${learnedText ? `\nCHIẾN THUẬT TỰ HỌC:\n${learnedText}\n` : ''}
+LỊCH SỬ CHAT GẦN NHẤT:
+${transcript || '(Chưa có lịch sử chi tiết)'}
+
+THÔNG TIN CHỦ VỪA XÁC NHẬN:
+"${cleanGuidance}"
+
+Hãy viết câu trả lời giọng nữ tự nhiên để báo khách và hẹn lịch phỏng vấn (trả về JSON):`
+
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 320)
+    if (!res.success || !res.text) {
+      return { success: false, detectedPhone, error: res.error }
+    }
+
+    try {
+      const jsonMatch = res.text.match(/\{[\s\S]*\}/)
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0])
+        const reply = typeof parsed.reply === 'string' ? humanizeVietnameseMessengerText(parsed.reply) : undefined
+        const rawStage = typeof parsed.suggestedStage === 'string' ? parsed.suggestedStage.trim().toLowerCase() : ''
+        const suggestedStage: 'consulting' | 'interview' | 'rejected' | undefined =
+          rawStage === 'interview' || rawStage === 'rejected' || rawStage === 'consulting'
+            ? rawStage
+            : undefined
+        if (reply) {
+          return { success: true, reply, suggestedStage, detectedPhone }
+        }
+      }
+    } catch {}
+
+    const fallback = humanizeVietnameseMessengerText(res.text)
+    if (fallback && !fallback.startsWith('{')) {
+      return { success: true, reply: fallback, detectedPhone }
+    }
+    return { success: false, detectedPhone, error: 'AI trả về sai định dạng JSON.' }
+  }
+
+  /**
    * Closed-loop self-reflection: analyzes a completed recruitment outcome (interview/hired/rejected)
    * and distills at most 1 generalizable, salary-agnostic tactic so AI continuously improves itself.
    */
@@ -996,69 +1115,6 @@ Hãy phân tích và trả về JSON:`
           : outcome === 'rejected'
             ? 'avoid'
             : 'win'
-      return { success: true, shouldLearn: true, kind, rule: cleanRule }
-    } catch {
-      return { success: false, shouldLearn: false }
-    }
-  }
-
-  /**
-   * Learns silently when the owner skips an AI draft and writes a substantially better reply,
-   * extracting a reusable style or consultation improvement rule.
-   */
-  async learnFromOwnerEdit(
-    candidateName: string,
-    recentMessages: Array<{ sender: 'them' | 'me'; text: string }>,
-    aiDraft: string,
-    ownerReply: string,
-    existingRules: string[],
-    config: AiConfig
-  ): Promise<{ success: boolean; shouldLearn: boolean; kind?: 'win' | 'avoid' | 'style'; rule?: string }> {
-    const cleanDraft = aiDraft.trim()
-    const cleanOwner = ownerReply.trim()
-    if (!cleanDraft || cleanOwner.length < 10) return { success: true, shouldLearn: false }
-    if (cleanDraft.toLowerCase() === cleanOwner.toLowerCase()) return { success: true, shouldLearn: false }
-
-    const transcript = recentMessages
-      .slice(-8)
-      .map((m) => `${m.sender === 'me' ? 'HR' : candidateName}: ${m.text}`)
-      .join('\n')
-
-    const systemInstruction = `Bạn đang học cách tư vấn xuất sắc hơn bằng cách so sánh câu nháp AI đề xuất với câu trả lời thực tế Chủ đã tự viết gửi cho ứng viên.
-Quy tắc BẮT BUỘC:
-1. Chỉ đặt "shouldLearn": true nếu câu của Chủ có điểm khéo léo, tự nhiên hoặc đúng tâm lý ứng viên hơn hẳn câu nháp AI và tạo thành quy tắc áp dụng chung được (không trùng bài học đã có).
-2. Nếu 2 câu tương đương nhau hoặc câu Chủ chỉ là đáp án tình huống cá biệt -> đặt "shouldLearn": false.
-3. TUYỆT ĐỐI KHÔNG chứa số tiền lương/thưởng cụ thể, SĐT hay link trong bài học.
-4. Viết ngắn gọn 1 câu rõ ràng (15–170 ký tự).
-5. CHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):
-{"shouldLearn": true/false, "kind": "style" | "win" | "avoid", "rule": "1 câu bài học ngắn gọn nếu shouldLearn=true"}`
-
-    const userPrompt = `CÁC BÀI HỌC ĐÃ CÓ (tránh trùng ý):
-${existingRules.length > 0 ? existingRules.slice(0, 20).map((r, i) => `${i + 1}. ${r}`).join('\n') : '(Chưa có)'}
-
-NGỮ CẢNH CHAT GẦN NHẤT:
-${transcript}
-
-CÂU NHÁP AI ĐỀ XUẤT:
-"${cleanDraft}"
-
-CÂU CHỦ THỰC TẾ ĐÃ GỬI:
-"${cleanOwner}"
-
-Hãy rút ra 1 quy tắc cải thiện (nếu thật sự đáng học) và trả về JSON:`
-
-    const res = await this.callLlm(config, systemInstruction, userPrompt, 200)
-    if (!res.success || !res.text) return { success: false, shouldLearn: false }
-    try {
-      const jsonMatch = res.text.match(/\{[\s\S]*\}/)
-      if (!jsonMatch) return { success: true, shouldLearn: false }
-      const parsed = JSON.parse(jsonMatch[0])
-      if (!parsed.shouldLearn) return { success: true, shouldLearn: false }
-      const cleanRule = sanitizeLearnedRule(parsed.rule)
-      if (!cleanRule) return { success: true, shouldLearn: false }
-      const rawKind = String(parsed.kind || '').trim().toLowerCase()
-      const kind: 'win' | 'avoid' | 'style' =
-        rawKind === 'win' || rawKind === 'avoid' || rawKind === 'style' ? rawKind : 'style'
       return { success: true, shouldLearn: true, kind, rule: cleanRule }
     } catch {
       return { success: false, shouldLearn: false }

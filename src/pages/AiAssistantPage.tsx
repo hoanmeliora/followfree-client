@@ -42,7 +42,6 @@ export interface AiConfig {
   activeEndHour?: number
   browseAfterOutreachSeconds?: number
   maxConcurrentOutreach?: number
-  ownerNotifyUrl?: string
   pauseReplyMessage?: string
   outreachIntroOnly?: boolean
   outreachGreetingTemplate?: string
@@ -341,7 +340,6 @@ export function AiAssistantPage() {
             telegramEnabled: Boolean(savedConfig.telegramEnabled),
             telegramBotToken: savedConfig.telegramBotToken || '',
             telegramDefaultGroupId: savedConfig.telegramDefaultGroupId || '',
-            ownerNotifyUrl: savedConfig.ownerNotifyUrl || '',
             pauseReplyMessage: savedConfig.pauseReplyMessage || '',
             outreachIntroOnly: savedConfig.outreachIntroOnly ?? true,
             outreachMode: savedConfig.outreachMode || 'dm_and_friend',
@@ -2072,27 +2070,18 @@ export function AiAssistantPage() {
               </select>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginTop: '12px' }}>
-              <div className="ai-form-group" style={{ margin: 0 }}>
-                <label>📲 Link Messenger của Chủ (nhận báo câu hỏi khó)</label>
-                <input
-                  type="text"
-                  disabled={replyRunning}
-                  placeholder="https://www.facebook.com/messages/t/..."
-                  value={config.ownerNotifyUrl || ''}
-                  onChange={(e) => setConfig({ ...config, ownerNotifyUrl: e.target.value })}
-                />
-              </div>
-              <div className="ai-form-group" style={{ margin: 0 }}>
-                <label>⏳ Câu nhắn giữ chân khi gặp câu hỏi khó (tuỳ chọn)</label>
-                <input
-                  type="text"
-                  disabled={replyRunning}
-                  placeholder="Để trống nếu muốn AI im lặng chờ Chủ trả lời"
-                  value={config.pauseReplyMessage || ''}
-                  onChange={(e) => setConfig({ ...config, pauseReplyMessage: e.target.value })}
-                />
-              </div>
+            <div className="ai-form-group" style={{ marginTop: '12px' }}>
+              <label>⏳ Câu nhắn giữ chân khi gặp câu hỏi khó (tuỳ chọn)</label>
+              <input
+                type="text"
+                disabled={replyRunning}
+                placeholder="Để trống nếu muốn AI im lặng chờ Chủ trả lời"
+                value={config.pauseReplyMessage || ''}
+                onChange={(e) => setConfig({ ...config, pauseReplyMessage: e.target.value })}
+              />
+              <p className="ai-hint" style={{ margin: '6px 0 0 0' }}>
+                Mọi câu hỏi khó ngoài dữ liệu sẽ tự động gửi báo thẳng về Telegram (tag Chủ và nhắc lại sau 15 phút nếu chưa trả lời).
+              </p>
             </div>
 
             <div className="ai-form-group" style={{ marginTop: '12px', marginBottom: 0 }}>
@@ -2523,7 +2512,7 @@ export function AiAssistantPage() {
           <div className="ai-card" style={{ marginBottom: '16px' }}>
             <h3 style={{ margin: '0 0 6px 0' }}>⏳ Câu hỏi khó đang chờ Chủ trả lời ({pendingQuestions.length})</h3>
             <p className="ai-hint" style={{ margin: '0 0 14px 0' }}>
-              Khi gặp câu hỏi ngoài dữ liệu hoặc nhạy cảm, AI sẽ tạm dừng và đẩy về đây (đồng thời nhắn tới Messenger Chủ nếu bạn đã điền link).
+              Khi gặp câu hỏi ngoài dữ liệu hoặc nhạy cảm, AI sẽ tạm dừng và đẩy về đây (đồng thời báo thẳng về Telegram để bạn trả lời trực tiếp từ điện thoại).
             </p>
             {pendingQuestions.length === 0 ? (
               <div style={{ padding: '16px', background: '#f8fafc', borderRadius: '8px', border: '1px dashed #cbd5e1', color: '#64748b', fontSize: '13px', textAlign: 'center' }}>

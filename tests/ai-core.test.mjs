@@ -85,11 +85,14 @@ test('initial-jobs.json seed file is valid and prioritizes Qisda and WNC', () =>
   const seedPath = path.resolve('dist-electron/data/initial-jobs.json')
   const jobs = JSON.parse(fs.readFileSync(seedPath, 'utf8'))
   assert.equal(Array.isArray(jobs), true)
-  assert.equal(jobs.length, 4)
+  assert.equal(jobs.length, 5)
   assert.match(jobs[0].title, /\[ƯU TIÊN\].*QISDA/i)
   assert.match(jobs[1].title, /\[ƯU TIÊN\].*WNC/i)
+  assert.match(jobs[4].title, /QUẢN LÝ|DL-OF/i)
+  assert.match(jobs[4].requirements || '', /CV/i)
   for (const job of jobs) {
     assert.ok(job.id && job.title && job.status === 'active')
+    assert.equal(/phỏng vấn hằng ngày/i.test(job.interviewSchedule || ''), false)
   }
 })
 
@@ -104,11 +107,11 @@ test('sanitizeLearnedRule keeps tactical advice and rejects volatile money/phone
   assert.equal(sanitizeLearnedRule('Quá ngắn'), undefined)
 })
 
-test('initial-faqs.json seed file is emitted and contains 10 expert KCN recruitment scenarios', () => {
+test('initial-faqs.json seed file is emitted and contains 12 expert KCN recruitment scenarios', () => {
   const faqSeedPath = path.resolve('dist-electron/data/initial-faqs.json')
   const faqs = JSON.parse(fs.readFileSync(faqSeedPath, 'utf8'))
   assert.equal(Array.isArray(faqs), true)
-  assert.equal(faqs.length, 10)
+  assert.equal(faqs.length, 12)
   for (const item of faqs) {
     assert.ok(item.id && item.question && item.answer)
     assert.equal(/[–—]/.test(item.answer), false)

@@ -58,5 +58,17 @@
     "question": "Ứng viên đồng ý đi phỏng vấn và chốt ngày",
     "answer": "Dạ ok luôn ạ, mình cho em xin số điện thoại hoặc Zalo với ngày đi phỏng vấn nhé để em đăng ký danh sách trước. Sáng hôm đi em nhắn vị trí cổng rồi đón mình vào phỏng vấn cho nhanh gọn nha.",
     "source": "manual"
+  },
+  {
+    "id": "faq_expert_flirting_tease",
+    "question": "Ứng viên nam trêu đùa, rủ đi ăn/cafe hoặc hỏi có người yêu chưa, yêu anh không",
+    "answer": "Haha anh cứ trêu em, hôm nào anh xuống Đồng Văn đi làm nhận thưởng tháng đầu rồi khao em cốc trà sữa cũng chưa muộn nha. Mà anh đang muốn tìm công việc kiểu gì, có làm đứng được không hay muốn làm ngồi ạ?",
+    "source": "manual"
+  },
+  {
+    "id": "faq_expert_staff_cv_positions",
+    "question": "Em có bằng cấp / kinh nghiệm / tiếng Trung muốn ứng tuyển vị trí Quản lý, Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh hoặc Trợ lý có không? Có cần CV không?",
+    "answer": "Dạ có nha anh/chị ơi, bên em ở Đồng Văn ngoài công nhân còn tuyển nhiều vị trí khối quản lý với văn phòng theo từng tuần như kho, QC, y tế, an ninh, tổ trưởng, ca trưởng với trợ lý tiếng Trung nữa. Mấy chức vụ quản lý hay chuyên môn thường cần in CV mang theo khi phỏng vấn, mình có kinh nghiệm mảng nào rồi để em hỏi lịch tuần này cho mình nhé?",
+    "source": "manual"
   }
 ]

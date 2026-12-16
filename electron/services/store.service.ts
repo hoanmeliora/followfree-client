@@ -190,7 +190,6 @@ export interface AiConfig {
   maxOutreachPerDay?: number
   outreachDelayMinutes?: number
   replyCheckIntervalMinutes?: number
-  ownerNotifyUrl?: string
   pauseReplyMessage?: string
   outreachIntroOnly?: boolean
   outreachGreetingTemplate?: string
@@ -207,7 +206,9 @@ export interface AiConfig {
   telegramEnabled?: boolean
   telegramBotToken?: string
   telegramDefaultGroupId?: string
-  telegramSuggestDrafts?: boolean
+  telegramOwnerUserId?: number
+  telegramOwnerUsername?: string
+  telegramOwnerChatId?: string
   telegramAutoCheck?: boolean
   driveBackupDir?: string
   lastBackupAt?: number
@@ -226,6 +227,14 @@ export interface TelegramTopicBinding {
   baseTitle?: string // Tên Topic gốc (chưa kèm emoji trạng thái)
   pipelineStatus?: CandidatePipelineStatus
   pipelineUpdatedAt?: number
+}
+
+export interface TelegramOwnerQuestionRef {
+  key: string
+  threadKey: string
+  candidateName: string
+  reason: string
+  createdAt: number
 }
 
 export interface SystemAlert {
@@ -1343,7 +1352,6 @@ export class StoreService {
       telegramEnabled: false,
       telegramBotToken: '',
       telegramDefaultGroupId: '',
-      telegramSuggestDrafts: true,
       telegramAutoCheck: false,
       activeHoursEnabled: true,
       activeStartHour: 8,
@@ -1510,6 +1518,25 @@ export class StoreService {
     return all[threadKey] ?? []
   }
 
+  recordGlobalAiSentText(text: string): void {
+    const norm = this.normalizeLedgerText(text)
+    if (!norm) return
+    const list = ((this.store as any).get('aiGlobalSentTexts') as string[]) ?? []
+    if (!list.includes(norm)) {
+      list.push(norm)
+      if (list.length > 600) list.splice(0, list.length - 600)
+      ;(this.store as any).set('aiGlobalSentTexts', list)
+    }
+  }
+
+  isKnownAiSentText(threadKey: string, text: string): boolean {
+    const norm = this.normalizeLedgerText(text)
+    if (!norm) return false
+    if (this.getAiSentTexts(threadKey).includes(norm)) return true
+    const globalList = ((this.store as any).get('aiGlobalSentTexts') as string[]) ?? []
+    return globalList.includes(norm)
+  }
+
   recordAiSentText(threadKey: string, text: string): void {
     const norm = this.normalizeLedgerText(text)
     if (!threadKey || !norm) return
@@ -1525,6 +1552,7 @@ export class StoreService {
       delete all[keys[0]]
     }
     ;(this.store as any).set('aiSentLedger', all)
+    this.recordGlobalAiSentText(text)
   }
 
   // --- Paused Threads (Owner Takeover / Escalation) ---
@@ -2026,5 +2054,21 @@ export class StoreService {
       ;(this.store as any).set('telegramPendingLearns', map)
     }
     return found
+  }
+
+  saveTelegramOwnerQuestionRef(ref: TelegramOwnerQuestionRef): void {
+    if (!ref.key || !ref.threadKey) return
+    const map = ((this.store as any).get('telegramOwnerQuestionRefs') as Record<string, TelegramOwnerQuestionRef>) ?? {}
+    map[ref.key] = ref
+    const entries = Object.entries(map)
+      .sort((a, b) => b[1].createdAt - a[1].createdAt)
+      .slice(0, 250)
+    ;(this.store as any).set('telegramOwnerQuestionRefs', Object.fromEntries(entries))
+  }
+
+  getTelegramOwnerQuestionRef(key: string): TelegramOwnerQuestionRef | null {
+    if (!key) return null
+    const map = ((this.store as any).get('telegramOwnerQuestionRefs') as Record<string, TelegramOwnerQuestionRef>) ?? {}
+    return map[key] ?? null
   }
 }
