@@ -196,7 +196,7 @@ export class WorkerService {
       console.warn('[Worker] ⚠️ Mạng không có IPv6 – Tính năng tự động sẽ bị hạn chế')
       this.pushEvent('worker:warning', {
         title: 'Mạng không hỗ trợ IPv6',
-        message: 'Mạng Wifi hiện tại chưa bật IPv6. Tính năng cày tự động sẽ không chạy để bảo vệ tài khoản.\n\nVui lòng kết nối Wifi khác hoặc phát 4G từ điện thoại rồi bật lại Worker.',
+        message: 'Mạng Wifi/LAN hiện tại chưa có IPv6 ra Internet. Tính năng cày tự động sẽ không chạy để bảo vệ tài khoản.\n\nVui lòng bật IPv6 trên modem/router (cắm dây LAN hoặc Wifi đều được) hoặc phát 4G từ điện thoại rồi bật lại Worker.',
       })
     }
 

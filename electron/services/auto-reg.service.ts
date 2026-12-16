@@ -144,11 +144,11 @@ export class AutoRegService {
 
         // 0. Khởi tạo Proxy nội bộ (IPv6) nếu người dùng không điền Proxy
         if (!this.proxy || this.proxy.trim() === '') {
-            this.log('[Auto-Reg] Đang kiểm tra sóng IPv6 trên mạng Wifi của ngài...');
+            this.log('[Auto-Reg] Đang kiểm tra sóng IPv6 trên mạng Wifi/LAN của ngài...');
             this.localProxyService.start(8889); // Dùng cổng 8889 để tránh đụng độ với Worker (8888)
             const prefix = await this.ipv6Service.getBasePrefix();
             if (!prefix) {
-                this.log('[Auto-Reg] 🛑 Dừng khẩn cấp: Mạng Wifi hiện tại không hỗ trợ IPv6.');
+                this.log('[Auto-Reg] 🛑 Dừng khẩn cấp: Mạng Wifi/LAN hiện tại không hỗ trợ IPv6.');
                 this.log('[Auto-Reg] Vui lòng nhập Proxy vào giao diện hoặc đổi sang mạng có sóng IPv6.');
                 this.isRunning = false;
                 return; // Dừng hệ thống

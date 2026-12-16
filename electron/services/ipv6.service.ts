@@ -5,6 +5,62 @@ import * as net from 'net'
 
 const execAsync = promisify(exec)
 
+export interface Ipv6InterfaceCandidate {
+  interfaceName: string
+  address: string
+  prefix: string
+}
+
+/** Virtual / tunnel adapters that never carry the real LAN or Wi-Fi uplink. */
+const VIRTUAL_ADAPTER_PATTERN =
+  /(vethernet|hyper-v|virtualbox|vmware|vbox|loopback|pseudo|teredo|isatap|6to4|tailscale|zerotier|wireguard|openvpn|tap-|tun|wsl|docker|bluetooth|npcap|radmin|hamachi|utun|awdl|llw|bridge)/i
+
+/** Expands a (possibly `::`-compressed) IPv6 address into 8 hex blocks, or null if invalid. */
+export function expandIpv6(address: string): string[] | null {
+  const clean = address.replace(/%.*$/, '').toLowerCase()
+  if (!/^[0-9a-f:]+$/.test(clean) || (clean.match(/::/g) || []).length > 1) return null
+  const [head, tail] = clean.includes('::') ? clean.split('::') : [clean, undefined]
+  const headBlocks = head ? head.split(':') : []
+  const tailBlocks = tail ? tail.split(':') : []
+  const missing = 8 - headBlocks.length - tailBlocks.length
+  if (tail === undefined ? missing !== 0 : missing < 1) return null
+  const blocks = [...headBlocks, ...Array(tail === undefined ? 0 : missing).fill('0'), ...tailBlocks]
+  if (blocks.length !== 8 || blocks.some((b) => b.length === 0 || b.length > 4)) return null
+  return blocks.map((b) => b.replace(/^0+(?=.)/, ''))
+}
+
+/**
+ * Picks the physical interface that holds a public (global unicast 2000::/3) IPv6 address.
+ * Locale-independent (uses os.networkInterfaces instead of parsing localized `ipconfig` text)
+ * and prefers wired LAN over Wi-Fi when both are connected.
+ */
+export function pickIpv6Candidate(
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+): Ipv6InterfaceCandidate | null {
+  const candidates: Array<Ipv6InterfaceCandidate & { score: number }> = []
+  for (const [interfaceName, infos] of Object.entries(interfaces)) {
+    if (!infos || VIRTUAL_ADAPTER_PATTERN.test(interfaceName)) continue
+    for (const info of infos) {
+      const family = String(info.family)
+      if (info.internal || (family !== 'IPv6' && family !== '6')) continue
+      const blocks = expandIpv6(info.address)
+      if (!blocks || !/^[23]/.test(blocks[0]) || blocks[0].length < 4) continue
+      const address = info.address.replace(/%.*$/, '')
+      const isWired = /ethernet|^eth|^en[0-9]|(?<!w)lan|local area connection|kết nối cục bộ/i.test(interfaceName)
+      candidates.push({
+        interfaceName,
+        address,
+        prefix: blocks.slice(0, 4).join(':'),
+        score: isWired ? 2 : 1,
+      })
+    }
+  }
+  if (candidates.length === 0) return null
+  candidates.sort((a, b) => b.score - a.score)
+  const { interfaceName, address, prefix } = candidates[0]
+  return { interfaceName, address, prefix }
+}
+
 export class Ipv6Service {
   private basePrefix: string = ''
   private currentVirtualIp: string | null = null
@@ -28,13 +84,8 @@ export class Ipv6Service {
         this.networkInterfaceName = 'en0'
       }
     } else if (process.platform === 'win32') {
-      try {
-        const { stdout } = await execAsync('netsh interface ipv6 show address')
-        if (stdout.includes('Wi-Fi')) this.networkInterfaceName = 'Wi-Fi'
-        else if (stdout.includes('Ethernet')) this.networkInterfaceName = 'Ethernet'
-      } catch (e) {
-        console.error('Error detecting Windows network interface:', e)
-      }
+      const candidate = pickIpv6Candidate(os.networkInterfaces())
+      if (candidate) this.networkInterfaceName = candidate.interfaceName
     }
   }
 
@@ -158,24 +209,20 @@ export class Ipv6Service {
     return null
   }
 
+  /**
+   * Dò card mạng đang có IPv6 public trên Windows (LAN hoặc Wifi), không phụ thuộc ngôn ngữ
+   * Windows và tên card (Ethernet 2, Wi-Fi...). Đồng thời gán đúng tên card để netsh bind IP.
+   */
   private async detectWindowsBasePrefix(): Promise<string | null> {
-    const { stdout } = await execAsync('ipconfig')
-    const lines = stdout.split('\n')
-    for (const line of lines) {
-      if (line.includes('IPv6 Address')) {
-        const ipv6 = line.split(' : ')[1]?.trim()
-        if (!ipv6) continue
-        const blocks = ipv6.split(':')
-        if (blocks.length >= 4) {
-          // Chỉ lấy IPv6 Public (GUA) bắt đầu bằng 2 hoặc 3
-          if (!blocks[0].match(/^[23]/)) continue
-
-          this.basePrefix = blocks.slice(0, 4).join(':')
-          return this.basePrefix
-        }
-      }
+    const candidate = pickIpv6Candidate(os.networkInterfaces())
+    if (!candidate) {
+      console.warn('[IPv6] Không tìm thấy card mạng (LAN/Wifi) nào có IPv6 public.')
+      return null
     }
-    return null
+    this.networkInterfaceName = candidate.interfaceName
+    this.basePrefix = candidate.prefix
+    console.log(`[IPv6] ✅ Tìm thấy prefix ${candidate.prefix} trên card "${candidate.interfaceName}"`)
+    return this.basePrefix
   }
 
 
@@ -273,7 +320,11 @@ export class Ipv6Service {
       this.boundIps.add(ip)
       return true
     } catch (e: any) {
-      console.error('Error binding IPv6 (Run as Admin/Root required):', e.message)
+      const hint =
+        process.platform === 'win32'
+          ? 'Hãy chạy FollowFree bằng quyền Administrator (chuột phải -> Run as administrator)'
+          : 'Cần quyền root/sudo'
+      console.error(`[IPv6] Lỗi gán IPv6 vào card "${this.networkInterfaceName}" (${hint}):`, e.message)
       return false
     }
   }
