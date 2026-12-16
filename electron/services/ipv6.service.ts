@@ -29,6 +29,23 @@ export function expandIpv6(address: string): string[] | null {
   return blocks.map((b) => b.replace(/^0+(?=.)/, ''))
 }
 
+/** Checks whether a specific IPv6 address is already assigned to the given network adapter. */
+export function isIpv6AlreadyAssigned(
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+  interfaceName: string,
+  targetIp: string,
+): boolean {
+  const infos = interfaces[interfaceName]
+  if (!infos || infos.length === 0) return false
+  const targetNormalized = expandIpv6(targetIp)?.join(':')
+  if (!targetNormalized) return false
+  return infos.some((info) => {
+    const family = String(info.family)
+    if (info.internal || (family !== 'IPv6' && family !== '6')) return false
+    return expandIpv6(info.address)?.join(':') === targetNormalized
+  })
+}
+
 /**
  * Picks the physical interface that holds a public (global unicast 2000::/3) IPv6 address.
  * Locale-independent (uses os.networkInterfaces instead of parsing localized `ipconfig` text)
@@ -290,7 +307,7 @@ export class Ipv6Service {
     })
   }
 
-  private async waitUntilAddressUsable(ip: string, attempts = 3, intervalMs = 800): Promise<boolean> {
+  private async waitUntilAddressUsable(ip: string, attempts = 4, intervalMs = 900): Promise<boolean> {
     for (let i = 0; i < attempts; i++) {
       if (await this.canReachInternetViaIp(ip)) return true
       if (i < attempts - 1) {
@@ -301,14 +318,35 @@ export class Ipv6Service {
   }
 
   async bindIpToSystem(ip: string): Promise<boolean> {
+    if (!this.networkInterfaceName) {
+      await this.detectNetworkInterface()
+    }
     if (!this.networkInterfaceName) return false
     try {
-      console.log(`Binding IPv6 ${ip} to ${this.networkInterfaceName}...`)
-      if (process.platform === 'darwin') {
-        // Đã cấu hình NOPASSWD trong /etc/sudoers.d/ nên dùng sudo -n sẽ chạy ngầm mượt mà
-        await execAsync(`sudo -n ifconfig ${this.networkInterfaceName} inet6 ${ip}/64 alias`)
+      const alreadyAssigned =
+        process.platform === 'win32' && isIpv6AlreadyAssigned(os.networkInterfaces(), this.networkInterfaceName, ip)
+
+      if (alreadyAssigned) {
+        console.log(`[IPv6] IP ${ip} đã tồn tại sẵn trên card "${this.networkInterfaceName}", tái sử dụng luôn.`)
       } else {
-        await execAsync(`netsh interface ipv6 add address "${this.networkInterfaceName}" ${ip}`)
+        console.log(`Binding IPv6 ${ip} to ${this.networkInterfaceName}...`)
+        if (process.platform === 'darwin') {
+          // Đã cấu hình NOPASSWD trong /etc/sudoers.d/ nên dùng sudo -n sẽ chạy ngầm mượt mà
+          await execAsync(`sudo -n ifconfig ${this.networkInterfaceName} inet6 ${ip}/64 alias`)
+        } else {
+          try {
+            // Dùng store=active để IPv6 ảo chỉ tồn tại trong phiên chạy, tự sạch sau khi khởi động lại máy
+            await execAsync(`netsh interface ipv6 add address "${this.networkInterfaceName}" ${ip} store=active`)
+          } catch (addErr: any) {
+            const errText = `${addErr?.message || ''} ${addErr?.stdout || ''} ${addErr?.stderr || ''}`.toLowerCase()
+            const isDuplicate =
+              isIpv6AlreadyAssigned(os.networkInterfaces(), this.networkInterfaceName, ip) ||
+              errText.includes('already exists') ||
+              errText.includes('đã tồn tại')
+            if (!isDuplicate) throw addErr
+            console.log(`[IPv6] IP ${ip} đã có trên card "${this.networkInterfaceName}", tiếp tục xác thực kết nối.`)
+          }
+        }
       }
       // Địa chỉ mới có thể còn ở trạng thái tentative (DAD) vài trăm ms -> chờ tới khi bind được thật
       const usable = await this.waitUntilAddressUsable(ip)
@@ -336,7 +374,11 @@ export class Ipv6Service {
       if (process.platform === 'darwin') {
         await execAsync(`sudo -n ifconfig ${this.networkInterfaceName} inet6 ${ip}/64 -alias`)
       } else {
-        await execAsync(`netsh interface ipv6 delete address "${this.networkInterfaceName}" ${ip}`)
+        await execAsync(`netsh interface ipv6 delete address "${this.networkInterfaceName}" ${ip} store=active`).catch(
+          async () => {
+            await execAsync(`netsh interface ipv6 delete address "${this.networkInterfaceName}" ${ip}`)
+          },
+        )
       }
       this.boundIps.delete(ip)
       if (this.currentVirtualIp === ip) this.currentVirtualIp = null

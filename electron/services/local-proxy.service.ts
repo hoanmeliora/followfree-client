@@ -11,37 +11,81 @@ export class LocalProxyService {
 
   private attachConnectHandler(srv: http.Server, getBindIp: () => string | null) {
     srv.on('connect', (req, clientSocket, head) => {
-      const { port, hostname } = new URL(`http://${req.url}`)
+      const { port, hostname: rawHost } = new URL(`http://${req.url}`)
+      const hostname = rawHost.replace(/^\[|\]$/g, '')
+      const targetPort = Number(port || 443)
       const outboundIp = getBindIp()
+      const useIpv6 = Boolean(outboundIp && outboundIp.includes(':'))
+      const isIpv4Literal = net.isIPv4(hostname)
+      let activeUpstream: net.Socket | null = null
 
-      const serverSocket = net.connect({
-        port: Number(port || 443),
-        host: hostname,
-        localAddress: outboundIp || undefined,
-        family: outboundIp?.includes(':') ? 6 : undefined
-      }, () => {
-        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-        serverSocket.write(head)
-        serverSocket.pipe(clientSocket)
-        clientSocket.pipe(serverSocket)
+      clientSocket.once('error', () => {
+        activeUpstream?.destroy()
       })
 
-      serverSocket.setTimeout(10000)
+      const openUpstream = (tryIpv6First: boolean) => {
+        const useConfiguredIpv6 = tryIpv6First && useIpv6 && !isIpv4Literal
+        const serverSocket = net.connect(
+          useConfiguredIpv6
+            ? {
+                port: targetPort,
+                host: hostname,
+                localAddress: outboundIp!,
+                family: 6,
+              }
+            : isIpv4Literal || !tryIpv6First
+              ? {
+                  port: targetPort,
+                  host: hostname,
+                  family: 4,
+                }
+              : {
+                  port: targetPort,
+                  host: hostname,
+                  localAddress: outboundIp || undefined,
+                },
+          () => {
+            if (clientSocket.destroyed) {
+              serverSocket.destroy()
+              return
+            }
+            clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+            if (head.length > 0) serverSocket.write(head)
+            serverSocket.pipe(clientSocket)
+            clientSocket.pipe(serverSocket)
+          },
+        )
+        activeUpstream = serverSocket
 
-      serverSocket.on('timeout', () => {
-        console.error(`Proxy timeout for ${hostname} via ${outboundIp}`)
-        serverSocket.destroy()
-        clientSocket.end('HTTP/1.1 504 Gateway Timeout\r\n\r\n')
-      })
+        serverSocket.setTimeout(10000)
 
-      serverSocket.on('error', (err: any) => {
-        console.error(`Proxy connection error for ${hostname}:`, err.message)
-        clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
-      })
+        serverSocket.on('timeout', () => {
+          console.error(`Proxy timeout for ${hostname} via ${useConfiguredIpv6 ? outboundIp : 'IPv4-fallback'}`)
+          serverSocket.destroy()
+          if (!clientSocket.destroyed && clientSocket.writable) {
+            clientSocket.end('HTTP/1.1 504 Gateway Timeout\r\n\r\n')
+          }
+        })
 
-      clientSocket.on('error', () => {
-        serverSocket.end()
-      })
+        serverSocket.on('error', (err: any) => {
+          // Only fall back to IPv4 when the domain genuinely has no AAAA IPv6 DNS record
+          // (never fall back on IPv6 connection/bind failure to dual-stack hosts like Facebook).
+          const isMissingIpv6Dns =
+            useConfiguredIpv6 &&
+            (err?.code === 'ENOTFOUND' || err?.code === 'EAI_NODATA' || err?.code === 'EAI_NONAME')
+          if (isMissingIpv6Dns && !clientSocket.destroyed) {
+            serverSocket.destroy()
+            openUpstream(false)
+            return
+          }
+          console.error(`Proxy connection error for ${hostname}:`, err.message)
+          if (!clientSocket.destroyed && clientSocket.writable) {
+            clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+          }
+        })
+      }
+
+      openUpstream(true)
     })
   }
 

@@ -140,6 +140,7 @@ declare global {
         replyBusy?: boolean
         outreachRunning?: boolean
         outreachBusy?: boolean
+        autoReplyMessages?: boolean
         logs?: Array<{ time: string; message: string }>
       }>
       facebookToggleAutomations?: (enabled: boolean) => Promise<{ success: boolean; error?: string }>

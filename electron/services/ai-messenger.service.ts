@@ -89,6 +89,7 @@ export class AiMessengerService {
     replyBusy: boolean
     outreachRunning: boolean
     outreachBusy: boolean
+    autoReplyMessages: boolean
     logs: Array<{ time: string; message: string }>
   } {
     return {
@@ -98,6 +99,7 @@ export class AiMessengerService {
       replyBusy: this.replyBusy,
       outreachRunning: this.outreachRunning,
       outreachBusy: this.outreachBusy,
+      autoReplyMessages: Boolean(this.store.getAiConfig().autoReplyMessages),
       logs: this.recentLogs,
     }
   }
@@ -129,18 +131,31 @@ export class AiMessengerService {
   }
 
   startReply(): { success: boolean; error?: string } {
-    const check = this.validateAiSetup()
-    if (!check.ok) return { success: false, error: check.error }
     const config = this.store.getAiConfig()
-    const hasJobs = (config.jobList || []).some((j) => j.trim().length > 0) || Boolean(config.jobsText?.trim())
-    const hasFaqs = this.store.getAiFaqItems().length > 0
-    if (!hasJobs && !hasFaqs) {
-      return { success: false, error: 'Chế độ Trực Messenger cần có ít nhất 1 công việc hoặc mẫu FAQ để trả lời!' }
+    if (config.autoReplyMessages) {
+      const check = this.validateAiSetup()
+      if (!check.ok) return { success: false, error: check.error }
+      const hasJobs = (config.jobList || []).some((j) => j.trim().length > 0) || Boolean(config.jobsText?.trim())
+      const hasFaqs = this.store.getAiFaqItems().length > 0
+      if (!hasJobs && !hasFaqs) {
+        return { success: false, error: 'Chế độ AI tự trả lời cần có ít nhất 1 công việc hoặc mẫu FAQ để trả lời!' }
+      }
+    } else {
+      const fbAccounts = this.store
+        .getAiAccounts()
+        .filter((a) => (a.platform || '').toUpperCase() === 'FACEBOOK' && a.status === 'ACTIVE')
+      if (fbAccounts.length === 0) {
+        return { success: false, error: 'Chưa có tài khoản Facebook chính ACTIVE nào trong kho AI!' }
+      }
     }
     if (this.replyRunning) return { success: true }
     this.replyRunning = true
     this.pushEvent('ai:status', this.getStatus())
-    this.log('💬 Đã bật AI Trực & Trả Lời Tin Nhắn Messenger')
+    this.log(
+      config.autoReplyMessages
+        ? '💬 Đã bật AI Trực & Tự Động Trả Lời Tin Nhắn Messenger'
+        : '👀 Đã bật Trực Messenger (chỉ gom tin mới về App & Telegram, AI không tự trả lời)',
+    )
     this.scheduleReply(1000)
     return { success: true }
   }
@@ -153,6 +168,60 @@ export class AiMessengerService {
     }
     this.pushEvent('ai:status', this.getStatus())
     this.log('⏹️ Đã dừng AI Trực Messenger')
+  }
+
+  setAutoReplyFromRemote(enabled: boolean): {
+    success: boolean
+    error?: string
+    replyRunning: boolean
+    autoReplyMessages: boolean
+  } {
+    if (enabled) {
+      const check = this.validateAiSetup()
+      if (!check.ok) {
+        return {
+          success: false,
+          error: check.error,
+          replyRunning: this.replyRunning,
+          autoReplyMessages: Boolean(this.store.getAiConfig().autoReplyMessages),
+        }
+      }
+      const config = this.store.getAiConfig()
+      const hasJobs = (config.jobList || []).some((j) => j.trim().length > 0) || Boolean(config.jobsText?.trim())
+      const hasFaqs = this.store.getAiFaqItems().length > 0
+      if (!hasJobs && !hasFaqs) {
+        return {
+          success: false,
+          error: 'Chế độ AI tự trả lời cần có ít nhất 1 công việc hoặc mẫu FAQ!',
+          replyRunning: this.replyRunning,
+          autoReplyMessages: Boolean(config.autoReplyMessages),
+        }
+      }
+      this.store.updateAiConfig({ autoReplyMessages: true, telegramAutoCheck: false })
+      this.stopNotifyOnlyCheck()
+      if (!this.replyRunning) {
+        const started = this.startReply()
+        if (!started.success) {
+          return {
+            success: false,
+            error: started.error,
+            replyRunning: this.replyRunning,
+            autoReplyMessages: true,
+          }
+        }
+      } else {
+        this.log('🤖 [Telegram] Đã BẬT chế độ AI tự động trả lời tin nhắn ứng viên.')
+      }
+      this.pushEvent('ai:data_updated', {})
+      this.pushEvent('ai:status', this.getStatus())
+      return { success: true, replyRunning: this.replyRunning, autoReplyMessages: true }
+    }
+
+    this.store.updateAiConfig({ autoReplyMessages: false })
+    this.log('⚪ [Telegram] Đã TẮT chế độ AI tự động trả lời tin nhắn (chỉ trực & báo tin mới).')
+    this.pushEvent('ai:data_updated', {})
+    this.pushEvent('ai:status', this.getStatus())
+    return { success: true, replyRunning: this.replyRunning, autoReplyMessages: false }
   }
 
   startOutreach(): { success: boolean; error?: string } {
@@ -627,7 +696,8 @@ export class AiMessengerService {
           })
         }
 
-        if (!this.replyRunning || !config.autoReplyMessages) continue
+        const latestConfig = this.store.getAiConfig()
+        if (!this.replyRunning || !latestConfig.autoReplyMessages) continue
         if (this.store.isAiThreadPaused(threadKey)) continue
         if (convo.messages.length === 0) continue
 
@@ -668,7 +738,7 @@ export class AiMessengerService {
         const aiReply = await this.aiService.generateMessengerReply(
           convo.candidateName,
           textMessages,
-          config,
+          latestConfig,
           faqItems,
           learnedInsights,
         )
@@ -725,10 +795,10 @@ export class AiMessengerService {
           this.store.addAiRepliedSignature(sig)
           repliedSigs.add(sig)
 
-          if (!isRejectedSpam && config.pauseReplyMessage?.trim()) {
+          if (!isRejectedSpam && latestConfig.pauseReplyMessage?.trim()) {
             const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
             if (await inputBox.isVisible({ timeout: 2500 }).catch(() => false)) {
-              const holdMsg = config.pauseReplyMessage.trim()
+              const holdMsg = latestConfig.pauseReplyMessage.trim()
               await inputBox.click()
               await sleep(400)
               await page.keyboard.type(holdMsg, { delay: 20 })

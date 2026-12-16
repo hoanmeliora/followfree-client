@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
-const { pickIpv6Candidate, expandIpv6 } = require('../dist-electron/services/ipv6.service.js')
+const { pickIpv6Candidate, expandIpv6, isIpv6AlreadyAssigned } = require('../dist-electron/services/ipv6.service.js')
 
 const v6 = (address, extra = {}) => ({
   address,
@@ -53,4 +53,15 @@ test('pickIpv6Candidate returns null when only link-local / ULA / virtual adapte
     'Teredo Tunneling Pseudo-Interface': [v6('2001:0:2851:782c:1:2:3:4')],
   })
   assert.equal(result, null)
+})
+
+test('isIpv6AlreadyAssigned matches full, compressed, and uppercase IPv6 addresses on the target adapter', () => {
+  const ifaces = {
+    'Ethernet 2': [v6('fe80::1'), v6('2402:800:6b3a:0:0001:00ab:0000:0009')],
+    'Wi-Fi': [v6('2001:ee0:1:2:3:4:5:6')],
+  }
+  assert.equal(isIpv6AlreadyAssigned(ifaces, 'Ethernet 2', '2402:800:6b3a:0:1:ab:0:9'), true)
+  assert.equal(isIpv6AlreadyAssigned(ifaces, 'Ethernet 2', '2402:800:6B3A::1:AB:0:9'), true)
+  assert.equal(isIpv6AlreadyAssigned(ifaces, 'Ethernet 2', '2001:ee0:1:2:3:4:5:6'), false)
+  assert.equal(isIpv6AlreadyAssigned(ifaces, 'Ethernet', '2402:800:6b3a:0:1:ab:0:9'), false)
 })

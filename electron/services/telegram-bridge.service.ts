@@ -167,6 +167,7 @@ export class TelegramBridgeService {
         { command: 'watch', description: '👁️ Mở / Đóng trực Messenger từng nick' },
         { command: 'unwatch', description: '⏹️ Đóng nhanh nick đang trực' },
         { command: 'check', description: '🔄 Kiểm tra tin nhắn mới ngay' },
+        { command: 'aireply', description: '🤖 Bật / tắt AI tự động trả lời tin nhắn Messenger' },
         { command: 'autocheck', description: '🔔 Bật/tắt tự báo tin mỗi ~30p (không tự rep)' },
         { command: 'tuhoc', description: '🧬 Xem / xóa chiến thuật AI đã tự rút kinh nghiệm' },
         { command: 'bao', description: '🗣️ Báo nhanh còn tuyển/giờ PV để AI tự hẹn khách' },
@@ -315,6 +316,7 @@ export class TelegramBridgeService {
       `📈 Hôm nay: +${pipelineChangedToday.interview} hẹn PV, +${pipelineChangedToday.hired} đi làm, +${pipelineChangedToday.rejected} từ chối`,
       '',
       `🧠 AI đã học: ${learnedTotal} câu (hôm nay +${learnedToday}) · ❓ Chờ Chủ trả lời: ${pendingQuestions}`,
+      `🤖 AI tự trả lời Messenger: ${this.aiMessenger.getStatus().replyRunning && this.aiMessenger.getStatus().autoReplyMessages ? '🟢 Đang bật' : this.aiMessenger.getStatus().replyRunning ? '👀 Chỉ trực báo tin (tắt tự rep)' : '⚪ Đang tắt'}`,
       `👁️ Đang trực Messenger: ${watchedNames.length > 0 ? watchedNames.join(', ') : 'không có'}`,
     ]
     return lines.join('\n')
@@ -1163,13 +1165,19 @@ export class TelegramBridgeService {
           token,
           chatId,
           [
-            '📋 Hướng dẫn trả lời AI trong chat riêng:',
+            '📋 Hướng dẫn điều khiển AI trong chat riêng:',
+            '• /aireply — Bật / tắt AI tự động trả lời tin nhắn Messenger từ xa',
             '• Khi có tin ❓ AI cần hỏi Chủ (hoặc ⏰ Nhắc lại), bạn vuốt Reply trực tiếp vào tin đó để báo (vd: "còn tuyển, sáng mai 8h30 PV") -> AI tự viết tin nhắn hẹn khách sang Messenger.',
             '• Nếu chỉ có 1 ứng viên đang chờ hỏi, bạn có thể gõ nhanh: /bao <nội dung>.',
           ].join('\n'),
           0,
           msg.message_id,
         )
+        return
+      }
+
+      if (/^\/(?:aireply|autoreply)(?:@\S+)?(?:\s+|$)/i.test(text)) {
+        await this.handleAiReplyCommand(token, chatId, 0, msg.message_id, text)
         return
       }
 
@@ -1364,6 +1372,11 @@ export class TelegramBridgeService {
       return
     }
 
+    if (/^\/(?:aireply|autoreply)(?:@\S+)?(?:\s+|$)/i.test(text)) {
+      await this.handleAiReplyCommand(token, chatId, topicId, msg.message_id, text)
+      return
+    }
+
     if (text === '/autocheck' || text.startsWith('/autocheck@')) {
       const current = Boolean(this.store.getAiConfig().telegramAutoCheck)
       const next = !current
@@ -1439,6 +1452,7 @@ export class TelegramBridgeService {
           '• /watch — Bấm nút Mở / Đóng trực Messenger liên tục cho từng nick',
           '• /unwatch — Đóng nhanh nick đang trực Messenger',
           '• /check — Kiểm tra tin nhắn chưa đọc trên các nick chính ngay lập tức',
+          '• /aireply — Bật/tắt AI tự động trả lời tin nhắn Messenger từ xa (dùng được cả trong chat riêng)',
           '• /autocheck — Bật/tắt tự kiểm tra tin mới mỗi ~30p (chỉ báo Telegram, không tự rep)',
           '• /tuhoc — Xem các chiến thuật AI tự rút kinh nghiệm (/tuhoc xoa <số> để xóa)',
           '• /bao <nội dung> — (vuốt Reply tin ❓ trong chat riêng, hoặc trong Topic) Báo nhanh còn tuyển/giờ PV để AI tự hẹn khách',
@@ -1663,6 +1677,36 @@ export class TelegramBridgeService {
       return
     }
 
+    if (data.startsWith('ar:')) {
+      const isPrivateOwner =
+        query.message.chat.type === 'private' &&
+        Boolean(this.store.getAiConfig().telegramOwnerUserId) &&
+        query.from?.id === this.store.getAiConfig().telegramOwnerUserId
+      if (!isPrivateOwner && !this.isAllowedGroup(chatId)) return
+      const action = data.slice('ar:'.length)
+      let banner = ''
+      if (action === 'on') {
+        const res = this.aiMessenger.setAutoReplyFromRemote(true)
+        banner = res.success ? '🟢 Đã BẬT AI tự động trả lời tin nhắn Messenger!' : `⚠️ ${res.error || 'Chưa bật được AI tự trả lời.'}`
+      } else if (action === 'off') {
+        this.aiMessenger.setAutoReplyFromRemote(false)
+        banner = '⚪ Đã TẮT AI tự trả lời (chỉ trực & báo tin mới về App/Telegram).'
+      } else if (action === 'stop') {
+        this.aiMessenger.stopReply()
+        banner = '⏹️ Đã dừng hẳn luồng AI Trực Messenger.'
+      } else {
+        return
+      }
+      const panel = this.buildAiReplyPanel(banner)
+      await this.callApi(token, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: panel.text,
+        reply_markup: panel.replyMarkup,
+      }).catch(() => { })
+      return
+    }
+
     if (data.startsWith('w:') || data.startsWith('u:') || data.startsWith('watch:') || data.startsWith('unwatch:')) {
       const isStart = data.startsWith('w:') || data.startsWith('watch:')
       const accId = data.includes(':') ? data.slice(data.indexOf(':') + 1) : ''
@@ -1716,5 +1760,54 @@ export class TelegramBridgeService {
       text,
       replyMarkup: { inline_keyboard: keyboard },
     }
+  }
+
+  private buildAiReplyPanel(statusBanner?: string): { text: string; replyMarkup: Record<string, unknown> } {
+    const status = this.aiMessenger.getStatus()
+    const replyRunning = status.replyRunning
+    const autoReply = status.autoReplyMessages
+    const header = statusBanner ? `${statusBanner}\n\n` : ''
+    const text = [
+      `${header}🤖 Điều khiển AI Trực & Tự Trả Lời Messenger:`,
+      `• Luồng trực Messenger: ${replyRunning ? '🟢 Đang chạy' : '⚪ Đang tắt'}`,
+      `• AI tự trả lời tin nhắn: ${autoReply ? '🟢 ĐANG BẬT' : '⚪ ĐANG TẮT (chỉ báo tin mới)'}`,
+    ].join('\n')
+    const rows: Array<Array<{ text: string; callback_data: string }>> = []
+    if (replyRunning && autoReply) {
+      rows.push([{ text: '⚪ Tắt AI tự trả lời (chỉ báo tin)', callback_data: 'ar:off' }])
+    } else {
+      rows.push([{ text: '🟢 Bật AI tự động trả lời tin nhắn', callback_data: 'ar:on' }])
+    }
+    if (replyRunning) {
+      rows.push([{ text: '⏹️ Dừng hẳn Trực Messenger', callback_data: 'ar:stop' }])
+    }
+    return {
+      text,
+      replyMarkup: { inline_keyboard: rows },
+    }
+  }
+
+  private async handleAiReplyCommand(
+    token: string,
+    chatId: string,
+    topicId: number,
+    replyToMessageId: number,
+    rawText: string,
+  ): Promise<void> {
+    const argMatch = rawText.match(/^\/(?:aireply|autoreply)(?:@\S+)?\s+(\S+)/i)
+    const arg = (argMatch?.[1] || '').trim().toLowerCase()
+    let banner: string | undefined
+    if (arg === 'on' || arg === 'bat' || arg === 'bật' || arg === '1') {
+      const res = this.aiMessenger.setAutoReplyFromRemote(true)
+      banner = res.success ? '🟢 Đã BẬT AI tự động trả lời tin nhắn Messenger!' : `⚠️ ${res.error || 'Chưa bật được AI tự trả lời.'}`
+    } else if (arg === 'off' || arg === 'tat' || arg === 'tắt' || arg === '0') {
+      this.aiMessenger.setAutoReplyFromRemote(false)
+      banner = '⚪ Đã TẮT AI tự trả lời (chỉ trực & báo tin mới về App/Telegram).'
+    } else if (arg === 'stop' || arg === 'dung' || arg === 'dừng') {
+      this.aiMessenger.stopReply()
+      banner = '⏹️ Đã dừng hẳn luồng AI Trực Messenger.'
+    }
+    const panel = this.buildAiReplyPanel(banner)
+    await this.sendMessage(token, chatId, panel.text, topicId, replyToMessageId, panel.replyMarkup)
   }
 }

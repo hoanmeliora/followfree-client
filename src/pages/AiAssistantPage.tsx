@@ -410,11 +410,15 @@ export function AiAssistantPage() {
     })
     void refreshLearningData()
 
-    const onAiStatus = (s: { running?: boolean; replyRunning?: boolean; outreachRunning?: boolean }) => {
+    const onAiStatus = (s: { running?: boolean; replyRunning?: boolean; outreachRunning?: boolean; autoReplyMessages?: boolean }) => {
       if (s?.replyRunning !== undefined) setReplyRunning(Boolean(s.replyRunning))
       else if (s?.running !== undefined) setReplyRunning(Boolean(s.running))
       if (s?.outreachRunning !== undefined) setOutreachRunning(Boolean(s.outreachRunning))
       else if (s?.running !== undefined) setOutreachRunning(Boolean(s.running))
+      if (s?.autoReplyMessages !== undefined) {
+        const nextAuto = Boolean(s.autoReplyMessages)
+        setConfig((prev) => (prev.autoReplyMessages === nextAuto ? prev : { ...prev, autoReplyMessages: nextAuto }))
+      }
     }
     const onAiLog = (entry: { time: string; message: string }) => {
       if (!entry?.message) return
@@ -875,6 +879,38 @@ export function AiAssistantPage() {
     setTimeout(() => setSaveMessage(null), 3000)
   }
 
+  const handleToggleAutoReply = async (enabled: boolean) => {
+    const synced = buildSyncedConfig({ ...config, autoReplyMessages: enabled })
+    if (enabled) {
+      const provider = synced.provider || 'gemini'
+      if ((provider === 'gemini' || provider === 'openai') && !synced.apiKey?.trim()) {
+        setSaveMessage({ text: 'Chưa nhập API Key! Hãy nhập Gemini/OpenAI API Key ở phần cấu hình AI trước khi bật tự trả lời.', kind: 'error' })
+        setTimeout(() => setSaveMessage(null), 4500)
+        return
+      }
+      if (provider === 'custom' && !synced.customBaseUrl?.trim()) {
+        setSaveMessage({ text: 'Chưa nhập URL Server AI tự host!', kind: 'error' })
+        setTimeout(() => setSaveMessage(null), 4000)
+        return
+      }
+      const hasJobs = (synced.jobList || []).some((j) => j.trim().length > 0) || Boolean(synced.jobsText?.trim())
+      if (!hasJobs && faqItems.length === 0) {
+        setSaveMessage({ text: 'Cần có ít nhất 1 công việc đang tuyển hoặc 1 mẫu FAQ để AI tự trả lời!', kind: 'error' })
+        setTimeout(() => setSaveMessage(null), 4500)
+        return
+      }
+    }
+    setConfig(synced)
+    await window.electronAPI?.aiSaveConfig?.(synced)
+    setSaveMessage({
+      text: enabled
+        ? 'Đã BẬT AI tự động trả lời tin nhắn ứng viên!'
+        : 'Đã TẮT AI tự trả lời (chỉ trực & báo tin mới về App/Telegram).',
+      kind: 'success',
+    })
+    setTimeout(() => setSaveMessage(null), 3500)
+  }
+
   const handleToggleReply = async () => {
     if (replyRunning) {
       await window.electronAPI?.aiStopReply?.()
@@ -886,14 +922,19 @@ export function AiAssistantPage() {
       setTimeout(() => setSaveMessage(null), 4000)
       return
     }
-    const synced = buildSyncedConfig({ ...config, autoReplyMessages: true })
+    const synced = buildSyncedConfig(config)
     setConfig(synced)
     await window.electronAPI.aiSaveConfig(synced)
     const res = await window.electronAPI.aiStartReply()
     if (res?.success) {
       setReplyRunning(true)
-      setSaveMessage({ text: 'Đã bật AI Trực & Trả Lời Messenger!', kind: 'success' })
-      setTimeout(() => setSaveMessage(null), 3000)
+      setSaveMessage({
+        text: synced.autoReplyMessages
+          ? 'Đã bật AI Trực & Tự Động Trả Lời Messenger!'
+          : 'Đã bật Trực Messenger (chỉ báo tin mới, AI đang tắt tự trả lời).',
+        kind: 'success',
+      })
+      setTimeout(() => setSaveMessage(null), 3500)
     } else {
       setSaveMessage({ text: res?.error || 'Không thể bật AI Trực Messenger', kind: 'error' })
       setTimeout(() => setSaveMessage(null), 5000)
@@ -2053,6 +2094,51 @@ export function AiAssistantPage() {
               </span>
             </div>
 
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '12px',
+                flexWrap: 'wrap',
+                padding: '12px',
+                marginBottom: '12px',
+                background: config.autoReplyMessages ? '#f0fdf4' : '#f8fafc',
+                border: `1px solid ${config.autoReplyMessages ? '#bbf7d0' : '#e2e8f0'}`,
+                borderRadius: '8px',
+              }}
+            >
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', cursor: 'pointer', flex: '1 1 280px', margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(config.autoReplyMessages)}
+                  onChange={(e) => void handleToggleAutoReply(e.target.checked)}
+                  style={{ marginTop: '3px' }}
+                />
+                <span style={{ fontSize: '13px', color: '#0f172a', lineHeight: 1.45 }}>
+                  <strong>🤖 Bật AI tự động trả lời tin nhắn ứng viên</strong>
+                  <div style={{ fontSize: '12px', color: '#475569', marginTop: '2px' }}>
+                    {config.autoReplyMessages
+                      ? 'AI đang BẬT tự trả lời: tự tư vấn theo danh sách việc & FAQ, gặp câu khó sẽ inbox riêng Telegram hỏi Chủ.'
+                      : 'AI đang TẮT tự trả lời: chỉ trực kiểm tra & gom tin nhắn mới về App + Telegram để Chủ tự rep tay.'}
+                  </div>
+                </span>
+              </label>
+              <button
+                type="button"
+                className="ai-btn-primary"
+                style={{
+                  margin: 0,
+                  padding: '7px 14px',
+                  fontSize: '12px',
+                  background: config.autoReplyMessages ? '#16a34a' : '#475569',
+                }}
+                onClick={() => void handleToggleAutoReply(!config.autoReplyMessages)}
+              >
+                {config.autoReplyMessages ? '🟢 Đang bật tự trả lời (Bấm để tắt)' : '⚪ Bật trả lời tin nhắn'}
+              </button>
+            </div>
+
             <div className="ai-form-group">
               <label>💬 Tài khoản AI trực &amp; trả lời tin nhắn đến (Messenger)</label>
               <select
@@ -2080,7 +2166,7 @@ export function AiAssistantPage() {
                 onChange={(e) => setConfig({ ...config, pauseReplyMessage: e.target.value })}
               />
               <p className="ai-hint" style={{ margin: '6px 0 0 0' }}>
-                Mọi câu hỏi khó ngoài dữ liệu sẽ tự động gửi báo thẳng về Telegram (tag Chủ và nhắc lại sau 15 phút nếu chưa trả lời).
+                Mọi câu hỏi khó ngoài dữ liệu sẽ tự động gửi inbox riêng Telegram cho Chủ (nhắc lại sau 15 phút nếu chưa trả lời).
               </p>
             </div>
 
