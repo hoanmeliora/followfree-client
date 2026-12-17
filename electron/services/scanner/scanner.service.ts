@@ -3,6 +3,7 @@ import { createHash } from 'crypto'
 import { StoreService, ScannerConfig, ScrapedLead, isSameLead } from '../store.service'
 import { Ipv6Service } from '../ipv6.service'
 import { LocalProxyService } from '../local-proxy.service'
+import { humanClick, humanClickPoint, humanMoveTo, randomInt } from '../messenger/human-browser.utils'
 
 type PushEvent = (channel: string, data: unknown) => void
 type ScannerAccount = ReturnType<StoreService['getAccounts']>[number]
@@ -72,9 +73,9 @@ export function parsePostAgeDays(timeStr?: string, referenceDate: Date = new Dat
 
 const MIN_INTERVAL_MINUTES = 1
 const MAX_GROUPS = 50
+const MIN_GROUPS_PER_ACCOUNT_TURN = 3
+const MAX_GROUPS_PER_ACCOUNT_TURN = 6
 const TARGET_POSTS_PER_GROUP = 500
-const MAX_SCROLL_ROUNDS = 30
-const STALLED_ROUNDS_LIMIT = 2
 const BUSY_RETRY_MS = 60 * 1000
 const GROUP_URL_PATTERN = /^https:\/\/(www|m|web)\.facebook\.com\/groups\/[\w.-]+/i
 const NUMERIC_OR_SLUG_PATTERN = /^[\w.-]+$/
@@ -1133,10 +1134,129 @@ export function evaluateCandidateComment(
   return { matched: false, matchedKeywords: [] }
 }
 
+/**
+ * Normalizes a local proxy value returned by LocalProxyService (either a full URL
+ * like "http://127.0.0.1:8890" or a plain numeric port like "8890") into a valid
+ * proxy server URL without double-prefixing.
+ */
+export function normalizeLocalProxyUrl(raw?: string | number | null): string | undefined {
+  if (raw === null || raw === undefined) return undefined
+  const value = String(raw).trim()
+  if (!value) return undefined
+  if (/^(?:https?|socks[45]h?):\/\/[^\s/]+:\d{1,5}(?:\/.*)?$/i.test(value)) {
+    return value
+  }
+  if (/^\d{1,5}$/.test(value)) {
+    const portNum = Number(value)
+    if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) {
+      return `http://127.0.0.1:${portNum}`
+    }
+  }
+  return undefined
+}
+
+const SELLER_OR_SPAM_REJECT_MARKERS = [
+  'bán hàng',
+  'shop',
+  'xã hội',
+  'liệt sĩ',
+  'phòng trọ',
+  'nhà trọ',
+  'ở ghép',
+  'bất động sản',
+  'xe ghép',
+  'nhà xe',
+  'taxi',
+  'hành khách',
+  'vận tải',
+] as const
+
+export function isSellerOrSpamRejectReason(rejectReason?: string): boolean {
+  if (!rejectReason) return false
+  const lower = rejectReason.toLowerCase()
+  return SELLER_OR_SPAM_REJECT_MARKERS.some((marker) => lower.includes(marker))
+}
+
+/**
+ * Allows re-checking fresh candidate comments on previously seen HR/recruitment posts
+ * ONLY while the post is under 24 hours old (ageDays === 0: "vừa xong", "X phút", "X giờ").
+ * Posts 24h+ old (ageDays >= 1) or without a clear timestamp (null) are never re-scanned.
+ */
+export function shouldRescanHrPostComments(params: {
+  isPreviouslyScanned: boolean
+  ageDays: number | null
+  scanCommentsEnabled: boolean
+  postMatchedAsCandidate: boolean
+  rejectReason?: string
+}): boolean {
+  if (!params.isPreviouslyScanned) return false
+  if (!params.scanCommentsEnabled) return false
+  if (params.ageDays !== 0) return false
+  if (params.postMatchedAsCandidate) return false
+  if (isSellerOrSpamRejectReason(params.rejectReason)) return false
+  return true
+}
+
+export function computeNextGroupCursor(
+  totalGroups: number,
+  startCursor: number,
+  advancedCount: number,
+): { nextCursor: number; roundCompleted: boolean; remainingGroups: number } {
+  if (totalGroups <= 0) {
+    return { nextCursor: 0, roundCompleted: true, remainingGroups: 0 }
+  }
+  const safeStart = startCursor >= 0 && startCursor < totalGroups ? startCursor : 0
+  const nextRaw = safeStart + Math.max(0, Math.floor(advancedCount))
+  if (nextRaw >= totalGroups) {
+    return { nextCursor: 0, roundCompleted: true, remainingGroups: 0 }
+  }
+  return {
+    nextCursor: nextRaw,
+    roundCompleted: false,
+    remainingGroups: totalGroups - nextRaw,
+  }
+}
+
+export function selectNextScannerAccount<
+  T extends { id: string; platform?: string; status?: string },
+>(params: {
+  accounts: readonly T[]
+  pendingQueue: readonly string[]
+  isBusy: (accountId: string) => boolean
+  getStats: (accountId: string) => { scansToday: number; lastActiveAt?: number }
+  lastUsedAccountId?: string
+}): { account: T; fromQueue: boolean } | null {
+  const eligible = params.accounts.filter(
+    (a) => (a.platform || '').toUpperCase() === 'FACEBOOK' && a.status === 'ACTIVE' && !params.isBusy(a.id),
+  )
+  if (eligible.length === 0) return null
+
+  const pool =
+    params.lastUsedAccountId && eligible.length > 1
+      ? eligible.filter((a) => a.id !== params.lastUsedAccountId)
+      : eligible
+
+  for (const queuedId of params.pendingQueue) {
+    const match = pool.find((a) => a.id === queuedId)
+    if (match) return { account: match, fromQueue: true }
+  }
+
+  const sorted = [...pool].sort((a, b) => {
+    const statA = params.getStats(a.id)
+    const statB = params.getStats(b.id)
+    if (statA.scansToday !== statB.scansToday) return statA.scansToday - statB.scansToday
+    return (statA.lastActiveAt || 0) - (statB.lastActiveAt || 0)
+  })
+  return { account: sorted[0], fromQueue: false }
+}
+
 export class ScannerService {
   private timer: NodeJS.Timeout | null = null
   private cycleInProgress = false
   private offHoursLogged = false
+  private lastIpv6ProbeAt = 0
+  private groupScanCursor = 0
+  private lastScannedAccountId: string | undefined = undefined
 
   private isWithinActiveHours(): boolean {
     const aiCfg = this.store.getAiConfig()
@@ -1239,6 +1359,7 @@ export class ScannerService {
       intervalMinutes,
       notifyRecipient: notifyRecipient || undefined,
     })
+    this.groupScanCursor = 0
     return { success: true }
   }
 
@@ -1315,83 +1436,133 @@ export class ScannerService {
       return randomBetween(Math.max(60_000, baseMs - jitter), baseMs + jitter)
     }
 
-    if (this.cycleInProgress || this.isWorkerBusy() || !this.pickAccount()) {
-      if (this.isRunning() && !this.cycleInProgress && !this.isWorkerBusy() && !this.pickAccount()) {
+    if (this.cycleInProgress || this.isWorkerBusy()) {
+      this.scheduleNext(BUSY_RETRY_MS)
+      return
+    }
+
+    const account = this.claimAccount()
+    if (!account) {
+      if (this.isRunning()) {
         this.log('⏳ Hiện chưa có nick Facebook rảnh (đang chạy tác vụ khác), thử lại sau 1 phút...')
       }
       this.scheduleNext(BUSY_RETRY_MS)
       return
     }
 
-    let nextDelayMs = getNextDelayMs()
+    let turnResult: {
+      roundCompleted: boolean
+      groupsScanned: number
+      totalGroups: number
+      remainingGroups: number
+      aborted: boolean
+    } = {
+      roundCompleted: true,
+      groupsScanned: 0,
+      totalGroups: 0,
+      remainingGroups: 0,
+      aborted: false,
+    }
     this.cycleInProgress = true
     this.emitStatus()
     try {
-      await this.scanAllGroups()
+      turnResult = await this.scanAllGroups(account)
     } catch (err) {
       this.log(`❌ Lỗi khi quét: ${(err as Error).message}`)
     } finally {
       this.cycleInProgress = false
       this.currentContext = null
+      this.lastScannedAccountId = account.id
       this.emitStatus()
-      nextDelayMs = getNextDelayMs()
+
+      const hasAnotherReadyAccount = this.store
+        .getAccounts()
+        .some(
+          (a) =>
+            a.id !== account.id &&
+            (a.platform || '').toUpperCase() === 'FACEBOOK' &&
+            a.status === 'ACTIVE' &&
+            !this.isAccountBusy(a.id),
+        )
+
+      const shouldContinueRoundSoon =
+        !turnResult.roundCompleted &&
+        !turnResult.aborted &&
+        turnResult.groupsScanned > 0 &&
+        turnResult.totalGroups > 0
+
+      let nextDelayMs: number
+      if (shouldContinueRoundSoon) {
+        if (hasAnotherReadyAccount) {
+          // Vẫn còn nhóm trong vòng hiện tại và có nick khác rảnh -> nghỉ ngắn 25-55s rồi đổi nick quét nối tiếp
+          nextDelayMs = randomInt(25_000, 55_000)
+        } else {
+          // Chỉ có 1 nick duy nhất -> nghỉ 2-4 phút (không vượt chu kỳ) để tránh 1 nick chạy dồn dập
+          nextDelayMs = Math.max(90_000, Math.min(getNextDelayMs(), randomInt(120_000, 240_000)))
+        }
+      } else {
+        nextDelayMs = getNextDelayMs()
+      }
+
       if (this.isRunning()) {
         const totalSecs = Math.round(nextDelayMs / 1000)
         const minsPart = Math.floor(totalSecs / 60)
         const secsPart = totalSecs % 60
-        const waitText = secsPart > 0 ? `${minsPart} phút ${secsPart} giây` : `${minsPart} phút`
-        this.log(`⏳ Nghỉ ngẫu nhiên ${waitText} để thu hồi RAM & tránh checkpoint Facebook, sau đó sẽ tự động vào quét lượt tiếp theo...`)
+        const waitText = minsPart > 0
+          ? (secsPart > 0 ? `${minsPart} phút ${secsPart} giây` : `${minsPart} phút`)
+          : `${secsPart} giây`
+        if (shouldContinueRoundSoon) {
+          this.log(
+            hasAnotherReadyAccount
+              ? `🔄 Đã quét ${turnResult.groupsScanned} nhóm với ${account.username} (còn ${turnResult.remainingGroups}/${turnResult.totalGroups} nhóm trong vòng) → nghỉ ${waitText} rồi đổi nick khác quét nối tiếp...`
+              : `⏳ Đã quét ${turnResult.groupsScanned} nhóm (còn ${turnResult.remainingGroups}/${turnResult.totalGroups} nhóm trong vòng), nghỉ ${waitText} rồi quét tiếp...`,
+          )
+        } else {
+          this.log(`⏳ Nghỉ ngẫu nhiên ${waitText} để thu hồi RAM & tránh checkpoint Facebook, sau đó sẽ tự động vào vòng quét tiếp theo...`)
+        }
       }
       this.scheduleNext(nextDelayMs)
     }
   }
 
-  private pickAccount() {
-    const accounts = this.store
-      .getAccounts()
-      .filter((a) => (a.platform || '').toUpperCase() === 'FACEBOOK' && a.status === 'ACTIVE' && !this.isAccountBusy(a.id))
-    if (accounts.length === 0) return null
-
-    // Ưu tiên #1: nick vừa đăng bài xong đang xếp hàng chờ quét bài (FIFO)
-    const pendingQueue = this.store.getPendingScanQueue()
-    for (const queuedId of pendingQueue) {
-      const match = accounts.find((a) => a.id === queuedId)
-      if (match) {
-        this.store.dequeueAccountForScan(match.id)
-        return match
-      }
-    }
-
-    // Ưu tiên #2: xoay vòng công bằng theo nick ít quét nhất & nghỉ lâu nhất
-    const sorted = [...accounts].sort((a, b) => {
-      const statA = this.store.getAccountDailyStats(a.id)
-      const statB = this.store.getAccountDailyStats(b.id)
-      if (statA.scansToday !== statB.scansToday) return statA.scansToday - statB.scansToday
-      return (statA.lastActiveAt || 0) - (statB.lastActiveAt || 0)
+  private claimAccount(): ScannerAccount | null {
+    const selected = selectNextScannerAccount({
+      accounts: this.store.getAccounts(),
+      pendingQueue: this.store.getPendingScanQueue(),
+      isBusy: (id) => this.isAccountBusy(id),
+      getStats: (id) => this.store.getAccountDailyStats(id),
+      lastUsedAccountId: this.lastScannedAccountId,
     })
-    return sorted[0]
+    if (!selected) return null
+    if (selected.fromQueue) {
+      this.store.dequeueAccountForScan(selected.account.id)
+    }
+    return selected.account
   }
 
-  private async scanAllGroups(): Promise<void> {
+  private async scanAllGroups(
+    account: ScannerAccount,
+  ): Promise<{ roundCompleted: boolean; groupsScanned: number; totalGroups: number; remainingGroups: number; aborted: boolean }> {
     const config = this.store.getScannerConfig()
-    const account = this.pickAccount()
-    if (!account) {
-      this.log('⚠️ Không có tài khoản Facebook ACTIVE để quét')
-      return
-    }
+    const batchBudget = randomInt(MIN_GROUPS_PER_ACCOUNT_TURN, MAX_GROUPS_PER_ACCOUNT_TURN)
+    const isStartOfRound = this.groupScanCursor === 0
 
     this.store.incrementAccountDailyScan(account.id)
     const scanStats = this.store.getAccountDailyStats(account.id)
-    this.log(`🔍 Bắt đầu lượt quét ${config.groups.length} nhóm bằng tài khoản ${account.username} (lượt #${scanStats.scansToday} hôm nay)`)
+    this.log(`🔍 Bắt đầu lượt quét (tối đa ${batchBudget} nhóm/nick) bằng tài khoản ${account.username} (lượt #${scanStats.scansToday} hôm nay)`)
 
     let proxyUrl: string | undefined
-    if (!account.proxy && this.ipv6Service.isAvailable) {
-      const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
-      const bound = await this.ipv6Service.bindIpToSystem(fixedIp)
-      if (bound) {
-        const port = await this.localProxyService.ensureProxyForBindIp(fixedIp)
-        if (port) {
-          proxyUrl = `http://127.0.0.1:${port}`
+    if (!account.proxy) {
+      if (!this.ipv6Service.isAvailable && Date.now() - this.lastIpv6ProbeAt > 10 * 60_000) {
+        this.lastIpv6ProbeAt = Date.now()
+        await this.ipv6Service.getBasePrefix().catch(() => null)
+      }
+      if (this.ipv6Service.isAvailable) {
+        const fixedIp = this.ipv6Service.generateFixedIpv6ForAccount(account.id)
+        const bound = await this.ipv6Service.bindIpToSystem(fixedIp)
+        if (bound) {
+          const dedicatedProxy = await this.localProxyService.ensureProxyForBindIp(fixedIp)
+          proxyUrl = normalizeLocalProxyUrl(dedicatedProxy)
         }
       }
     }
@@ -1428,16 +1599,18 @@ export class ScannerService {
     let totalPostsRead = 0
     let groupsScanned = 0
     let finalGroupList: string[] = []
+    let roundCompleted = true
+    let remainingGroups = 0
 
     try {
       // 1. KIỂM TRA VÀ CHUYỂN NGAY VỀ TÀI KHOẢN CÁ NHÂN NẾU ĐANG KẸT Ở FANPAGE
       await this.ensurePersonalProfile(page)
 
-      // 2. Ưu tiên Quét Fanpage & Bài viết đối thủ trước (chỉ ~40-60s) để cập nhật ngay Kho Page Tiềm Năng
+      // 2. Ưu tiên Quét Fanpage & Bài viết đối thủ ở đầu mỗi vòng (hoặc khi chỉ quét Page đối thủ) để tránh lặp trên từng nick đổi phiên
       const pageKeywordPool = (config.competitorPageKeywords && config.competitorPageKeywords.length > 0)
         ? config.competitorPageKeywords
         : config.keywords
-      if ((config.scanCompetitorPages || (config.competitorPageKeywords && config.competitorPageKeywords.length > 0)) && this.isRunning() && !browserClosedExternally && pageKeywordPool.length > 0) {
+      if ((isStartOfRound || config.groups.length === 0) && (config.scanCompetitorPages || (config.competitorPageKeywords && config.competitorPageKeywords.length > 0)) && this.isRunning() && !browserClosedExternally && pageKeywordPool.length > 0) {
         const searchKeywords = pageKeywordPool.filter((k) => k.trim().length >= 3).slice(0, 5)
         if (searchKeywords.length > 0) {
           this.log(`🎯 Đang tìm Fanpage & Bài viết đối thủ (${searchKeywords.join(', ')})...`)
@@ -1541,8 +1714,8 @@ export class ScannerService {
               }
             }
             if (foundCount >= 15) break // Lấy tối đa 15 nhóm tốt nhất mỗi từ khóa
-            await page.evaluate(() => window.scrollBy(0, 1500))
-            await sleep(2000)
+            await this.humanWheelScroll(page, randomBetween(1150, 1650))
+            await sleep(randomBetween(1500, 2600))
           }
           if (foundForKeyword.length > 0) {
             this.keywordGroupCache.set(kwKey, { urls: foundForKeyword, cachedAt: Date.now() })
@@ -1554,9 +1727,18 @@ export class ScannerService {
       }
 
       finalGroupList = Array.from(targetGroupUrls)
-      this.log(`🚀 Bắt đầu quét tổng cộng ${finalGroupList.length} nhóm...`)
+      const startCursor = finalGroupList.length > 0 && this.groupScanCursor < finalGroupList.length ? this.groupScanCursor : 0
+      const remainingInRound = finalGroupList.slice(startCursor)
+      const maxAttempts = Math.min(remainingInRound.length, Math.max(batchBudget * 2, 8))
+      let advancedCount = 0
 
-      for (const groupUrl of finalGroupList) {
+      if (finalGroupList.length > 0) {
+        const previewEnd = Math.min(finalGroupList.length, startCursor + batchBudget)
+        this.log(`🚀 Lượt này ${account.username} quét tối đa ${batchBudget} nhóm (nhóm #${startCursor + 1}..#${previewEnd} / tổng ${finalGroupList.length} nhóm)...`)
+      }
+
+      for (const groupUrl of remainingInRound) {
+        if (groupsScanned >= batchBudget || advancedCount >= maxAttempts) break
         if (!this.isRunning()) break
         if (browserClosedExternally) {
           this.log('⚠️ Trình duyệt bị đóng giữa chừng, kết thúc lượt quét sớm')
@@ -1577,7 +1759,7 @@ export class ScannerService {
 
         // Giải phóng RAM định kỳ sau mỗi 2 nhóm qua V8 Garbage Collector mà KHÔNG cần đóng/mở tab mới
         if (groupsScanned > 0 && groupsScanned % 2 === 0) {
-          this.log(`🧹 Đang thu hồi bộ nhớ RAM (${groupsScanned}/${finalGroupList.length} nhóm)...`)
+          this.log(`🧹 Đang thu hồi bộ nhớ RAM (${groupsScanned}/${batchBudget} nhóm trong lượt)...`)
           try {
             const client = await page.context().newCDPSession(page).catch(() => null)
             if (client) {
@@ -1591,10 +1773,13 @@ export class ScannerService {
 
         try {
           const result = await this.scanGroup(page, groupUrl, config)
-          cycleLeads.push(...result.newLeads)
-          newLeads += result.newLeads.length
-          totalPostsRead += result.postsRead
-          groupsScanned++
+          advancedCount++
+          if (!result.skippedNotJoined) {
+            cycleLeads.push(...result.newLeads)
+            newLeads += result.newLeads.length
+            totalPostsRead += result.postsRead
+            groupsScanned++
+          }
 
           // BÁO NGAY VÀO NHÓM CHAT MESSENGER KHI TÌM ĐƯỢC KHÁCH MỚI Ở NHÓM NÀY:
           if (result.newLeads.length > 0 && config.notifyRecipient && this.isRunning() && !browserClosedExternally) {
@@ -1612,10 +1797,18 @@ export class ScannerService {
             this.store.updateAccountStatus(account.id, 'CHECKPOINT')
             break
           }
+          advancedCount++
           this.log(`⚠️ Bỏ qua nhóm ${groupUrl}: ${(err as Error).message}`)
         }
-        await sleep(randomBetween(2500, 4500))
+        if (groupsScanned < batchBudget && advancedCount < maxAttempts) {
+          await sleep(randomBetween(2500, 4500))
+        }
       }
+
+      const cursorState = computeNextGroupCursor(finalGroupList.length, startCursor, advancedCount)
+      this.groupScanCursor = cursorState.nextCursor
+      roundCompleted = cursorState.roundCompleted
+      remainingGroups = cursorState.remainingGroups
 
       if (this.isRunning() && !browserClosedExternally) {
         const cookies = await context.cookies()
@@ -1630,9 +1823,20 @@ export class ScannerService {
       }
     }
 
-    this.log(`✅ Xong lượt quét: ${groupsScanned}/${finalGroupList.length} nhóm đã xử lý, đọc ${totalPostsRead} bài, ${newLeads} khách mới`)
+    this.log(
+      roundCompleted
+        ? `✅ Xong trọn vòng quét: lượt này ${groupsScanned} nhóm (tổng ${finalGroupList.length} nhóm), đọc ${totalPostsRead} bài, ${newLeads} khách mới`
+        : `✅ Xong lượt nick ${account.username}: ${groupsScanned}/${batchBudget} nhóm, đọc ${totalPostsRead} bài, ${newLeads} khách mới (còn ${remainingGroups}/${finalGroupList.length} nhóm trong vòng)`,
+    )
     if (!browserClosedExternally && this.store.getAccounts().some((a) => a.id === account.id && a.status === 'ACTIVE')) {
       this.store.enqueueAccountForPost(account.id)
+    }
+    return {
+      roundCompleted,
+      groupsScanned,
+      totalGroups: finalGroupList.length,
+      remainingGroups,
+      aborted: browserClosedExternally || !this.isRunning(),
     }
   }
 
@@ -1661,9 +1865,9 @@ export class ScannerService {
             foundForKw.add(directUrl)
           } else {
             await page.goto(directUrl, { waitUntil: 'domcontentloaded', timeout: 25000 })
-            await sleep(2500)
-            await page.evaluate(() => window.scrollBy(0, 900)).catch(() => {})
-            await sleep(1500)
+            await sleep(randomBetween(2000, 3200))
+            await this.humanWheelScroll(page, randomBetween(750, 1100))
+            await sleep(randomBetween(1200, 2000))
             const postsOnDirectPage = await page.evaluate(() => {
               const out: string[] = []
               const links = Array.from(document.querySelectorAll('a[href]')) as HTMLAnchorElement[]
@@ -1723,8 +1927,8 @@ export class ScannerService {
             foundForKw.add(link)
           }
           if (foundForKw.size >= 5) break
-          await page.evaluate(() => window.scrollBy(0, 1200)).catch(() => {})
-          await sleep(1500)
+          await this.humanWheelScroll(page, randomBetween(950, 1400))
+          await sleep(randomBetween(1300, 2200))
         }
 
         // 2. Cuộn lấy FULL danh sách Fanpage đối thủ theo từ khoá & kiểm tra bài viết / video trong 2 tháng gần nhất (<= 60 ngày)
@@ -1772,8 +1976,8 @@ export class ScannerService {
           } else {
             noNewPagesRounds = 0
           }
-          await page.evaluate(() => window.scrollBy(0, 1400)).catch(() => {})
-          await sleep(1800)
+          await this.humanWheelScroll(page, randomBetween(1100, 1600))
+          await sleep(randomBetween(1500, 2500))
         }
 
         const pageLinks = Array.from(allPageLinks)
@@ -1783,9 +1987,9 @@ export class ScannerService {
           if (!this.isRunning() || page.isClosed()) break
           try {
             await page.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: 25000 })
-            await sleep(2500)
-            await page.evaluate(() => window.scrollBy(0, 1100)).catch(() => {})
-            await sleep(1500)
+            await sleep(randomBetween(2000, 3200))
+            await this.humanWheelScroll(page, randomBetween(850, 1300))
+            await sleep(randomBetween(1200, 2100))
             // Hover các thẻ thời gian để Facebook nhả link bài viết thật thay vì href="#"
             await this.revealLazyPostLinks(page)
 
@@ -1884,8 +2088,8 @@ export class ScannerService {
       try {
         const openCmtBtn = page.locator('div[aria-label="Bình luận"][role="button"], div[aria-label="Comment"][role="button"]').first()
         if (await openCmtBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-          await openCmtBtn.click({ force: true }).catch(() => {})
-          await sleep(1500)
+          await this.safeHumanClick(openCmtBtn)
+          await sleep(randomBetween(1100, 1800))
         }
       } catch {}
     }
@@ -1897,8 +2101,8 @@ export class ScannerService {
         hasText: /Xem thêm bình luận|View more comments|Xem bình luận trước/i,
       }).first()
       if (await viewMoreBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
-        await viewMoreBtn.click({ force: true }).catch(() => {})
-        await sleep(2000)
+        await this.safeHumanClick(viewMoreBtn)
+        await sleep(randomBetween(1500, 2400))
       }
     } catch {}
 
@@ -2053,17 +2257,16 @@ export class ScannerService {
           .first()
         if (!(await sortBtn.isVisible({ timeout: 1000 }).catch(() => false))) break
 
-        await sortBtn.scrollIntoViewIfNeeded({ timeout: 500 }).catch(() => {})
-        await sortBtn.click({ force: true }).catch(() => {})
-        await sleep(700)
+        await this.safeHumanClick(sortBtn)
+        await sleep(randomBetween(550, 950))
 
         const allCommentsItem = page
           .locator('div[role="menuitem"], div[role="menuitemradio"]')
           .filter({ hasText: /Tất cả bình luận|All comments/i })
           .first()
         if (await allCommentsItem.isVisible({ timeout: 1000 }).catch(() => false)) {
-          await allCommentsItem.click({ force: true }).catch(() => {})
-          await sleep(1200)
+          await this.safeHumanClick(allCommentsItem)
+          await sleep(randomBetween(950, 1550))
           continue
         }
 
@@ -2072,8 +2275,8 @@ export class ScannerService {
           .filter({ hasText: /Mới nhất|Newest/i })
           .first()
         if (await newestItem.isVisible({ timeout: 800 }).catch(() => false)) {
-          await newestItem.click({ force: true }).catch(() => {})
-          await sleep(1200)
+          await this.safeHumanClick(newestItem)
+          await sleep(randomBetween(950, 1550))
         } else {
           await page.keyboard.press('Escape').catch(() => {})
           break
@@ -2082,7 +2285,11 @@ export class ScannerService {
     } catch {}
   }
 
-  private async scanGroup(page: Page, groupUrl: string, config: ScannerConfig): Promise<{ postsRead: number; newLeads: ScrapedLead[] }> {
+  private async scanGroup(
+    page: Page,
+    groupUrl: string,
+    config: ScannerConfig,
+  ): Promise<{ postsRead: number; newLeads: ScrapedLead[]; skippedNotJoined?: boolean }> {
     if (page.isClosed()) throw new Error('PAGE_CLOSED')
     await page.goto(`${groupUrl}?sorting_setting=CHRONOLOGICAL`, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(async (err) => {
       if (err.message?.includes('crash') || err.message?.includes('Target closed') || page.isClosed()) {
@@ -2111,7 +2318,7 @@ export class ScannerService {
       }).catch(() => 'not_joined')
       if (membership !== 'joined') {
         this.log(`⏭️ Bỏ qua nhóm ${groupUrl}: tài khoản chưa tham gia hoặc yêu cầu vẫn đang chờ duyệt.`)
-        return { postsRead: 0, newLeads: [] }
+        return { postsRead: 0, newLeads: [], skippedNotJoined: true }
       }
     }
 
@@ -2131,35 +2338,7 @@ export class ScannerService {
     const newlyScannedIds: string[] = []
 
     const collect = async (): Promise<boolean> => {
-      try {
-        // Tối ưu hóa hiệu năng cao: Xử lý trực tiếp trong DOM trình duyệt bằng 1 lệnh duy nhất
-        // Giúp tốc độ quét nhanh gấp 100 lần, không còn bị đơ/lag/dừng giữa chừng
-        await page.evaluate(() => {
-          // 1. Tự động đóng và gỡ bỏ Popup / Modal nếu có để giải phóng giao diện
-          const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')) as HTMLElement[]
-          for (const dialog of dialogs) {
-            const closeBtn = dialog.querySelector('div[aria-label="Đóng"], div[aria-label="Close"], [role="button"][aria-label*="Đóng" i], [role="button"][aria-label*="Close" i], [role="button"][aria-label*="Thoát" i]') as HTMLElement | null
-            if (closeBtn) {
-              try { closeBtn.click() } catch { }
-            }
-            try { dialog.remove() } catch { }
-          }
-          if (document.body && document.body.style.overflow === 'hidden') document.body.style.overflow = ''
-          if (document.documentElement && document.documentElement.style.overflow === 'hidden') document.documentElement.style.overflow = ''
-
-          // 2. Tự động bấm "Xem thêm" / "See more" trên nội dung bài viết để mở bung toàn bộ chữ (chỉ bấm 1 lần duy nhất)
-          const buttons = Array.from(document.querySelectorAll('div[role="button"], span[role="button"]')) as HTMLElement[]
-          for (const btn of buttons) {
-            if (btn.getAttribute('data-agy-clicked')) continue
-            const txt = (btn.innerText || btn.textContent || '').trim().toLowerCase()
-            if (txt === 'xem thêm' || txt === 'see more') {
-              btn.setAttribute('data-agy-clicked', 'true')
-              try { btn.click() } catch { }
-            }
-          }
-        })
-        await sleep(100)
-      } catch (err) { }
+      await this.prepareFeedViewportNaturally(page)
 
       // 1. Quét bình luận trước để biết bài viết nào đang có người cmt xin việc
       const matchedCommentsByPostUrl = new Map<string, Array<{ authorName: string; authorUrl?: string; content: string; matchedKeywords: string[] }>>()
@@ -2190,7 +2369,8 @@ export class ScannerService {
         ...defaultCandidateCommentKws
       ]))
 
-      if (config.scanComments || (config.commentKeywords && config.commentKeywords.length > 0)) {
+      const scanCommentsEnabled = Boolean(config.scanComments || (config.commentKeywords && config.commentKeywords.length > 0))
+      if (scanCommentsEnabled) {
         await this.switchCommentsToAll(page, 2)
         const comments = await this.extractComments(page)
 
@@ -2215,6 +2395,30 @@ export class ScannerService {
         }
       }
 
+      const collectCandidateCommentsForPost = (post: RawPost, cleanUrl: string) => {
+        const out: Array<{ authorName: string; authorUrl?: string; content: string; matchedKeywords: string[] }> = []
+        if (post.comments && post.comments.length > 0) {
+          for (const cmt of post.comments) {
+            const evalCmt = evaluateCandidateComment(cmt.content, cmt.authorName, commentFilterKws, config.industryMode)
+            if (evalCmt.matched && evalCmt.matchedKeywords.length > 0) {
+              out.push({
+                authorName: cmt.authorName,
+                authorUrl: cmt.authorUrl,
+                content: cmt.content,
+                matchedKeywords: evalCmt.matchedKeywords,
+              })
+            }
+          }
+        }
+        const streamCmts = matchedCommentsByPostUrl.get(cleanUrl) || []
+        for (const sc of streamCmts) {
+          if (!out.some((c) => c.authorName === sc.authorName && c.content === sc.content)) {
+            out.push(sc)
+          }
+        }
+        return out
+      }
+
       await this.revealLazyPostLinks(page)
       const posts = await this.extractPosts(page)
       this.log(`[Debug] Lượt này bóc được ${posts.length} bài trên màn hình, tổng đã gom: ${collected.size + posts.length}`)
@@ -2236,7 +2440,8 @@ export class ScannerService {
           processedPostUrls.add(cleanUrl)
 
           // 1. NẾU BÀI NÀY ĐÃ TỪNG ĐƯỢC BẮT HOẶC ĐÃ QUÉT QUA Ở CÁC LƯỢT TRƯỚC:
-          // BỎ QUA NGAY LẬP TỨC! Tuyệt đối không quét lại bài cũ!
+          // - Bài HR đăng < 24h (ageDays === 0) khi bật quét bình luận: chỉ bóc thêm ứng viên bình luận MỚI (tuyệt đối không quét lại bài HR sau 24h).
+          // - Mọi bài khác hoặc đã quá 24h: bỏ qua ngay lập tức.
           const tempLead: ScrapedLead = {
             id,
             authorName: post.authorName,
@@ -2247,10 +2452,55 @@ export class ScannerService {
             matchedKeywords: [],
           }
           const isAlreadyInLeads = existingLeads.some(l => isSameLead(l, tempLead))
-
-          const isPreviouslyScanned = (postId && scannedPostIds.has(postId)) || isAlreadyInLeads
+          const isPreviouslyScanned = Boolean((postId && scannedPostIds.has(postId)) || isAlreadyInLeads)
+          const ageDays = parsePostAgeDays(post.postTimeText)
 
           if (isPreviouslyScanned) {
+            let addedFreshCommentLeads = 0
+            if (ageDays === 0 && scanCommentsEnabled) {
+              const postCandidateComments = collectCandidateCommentsForPost(post, cleanUrl)
+              if (postCandidateComments.length > 0) {
+                const prevEval = evaluatePostMatch(post.content, config, post.authorName, groupName)
+                if (
+                  shouldRescanHrPostComments({
+                    isPreviouslyScanned: true,
+                    ageDays,
+                    scanCommentsEnabled,
+                    postMatchedAsCandidate: prevEval.matched,
+                    rejectReason: prevEval.rejectReason,
+                  })
+                ) {
+                  for (const cmt of postCandidateComments) {
+                    const cmtLeadId = `fb_cmt_${createHash('sha1').update(`${cleanUrl}_${cmt.authorName}_${cmt.content}`).digest('hex').slice(0, 16)}`
+                    const cmtLead: ScrapedLead = {
+                      id: cmtLeadId,
+                      groupName,
+                      authorName: `💬 ${cmt.authorName}`,
+                      authorUrl: cmt.authorUrl || undefined,
+                      content: `[Ứng viên bình luận xin việc]: "${cmt.content}"\n\n📌 Bài viết gốc của HR: ${post.postUrl}`,
+                      postUrl: post.postUrl,
+                      postTimeText: post.postTimeText,
+                      matchedKeywords: ['Ứng viên bình luận xin việc', ...cmt.matchedKeywords],
+                      timestamp: Date.now(),
+                      status: 'new',
+                    }
+                    if (this.store.addLead(cmtLead)) {
+                      existingLeads.unshift(cmtLead)
+                      newLeads.push(cmtLead)
+                      addedFreshCommentLeads++
+                      this.pushEvent('scanner:new_lead', cmtLead)
+                      this.log(`🎯 [Bắt thêm ứng viên cmt mới trên bài HR <24h]: "${cmt.authorName}" - "${cmt.content.slice(0, 50)}"`)
+                    }
+                  }
+                }
+              }
+            }
+
+            if (addedFreshCommentLeads > 0) {
+              consecutiveOldOrScannedPosts = 0
+              continue
+            }
+
             consecutiveOldOrScannedPosts++
             this.log(`⏩ [Đã quét từ trước]: "${post.authorName}" (${consecutiveOldOrScannedPosts}/${MAX_CONSECUTIVE_OLD_POSTS} bài liên tiếp)`)
             if (consecutiveOldOrScannedPosts >= MAX_CONSECUTIVE_OLD_POSTS && collected.size >= 5) {
@@ -2261,7 +2511,6 @@ export class ScannerService {
           }
 
           // 2. Lọc thời gian đăng bài (bỏ qua nếu đăng cũ hơn maxAgeDays)
-          const ageDays = parsePostAgeDays(post.postTimeText)
           if (ageDays !== null && ageDays > maxAgeDays) {
             consecutiveOldOrScannedPosts++
             this.log(`⏳ [Bỏ qua bài cũ] "${post.authorName}" đăng ${post.postTimeText || `${ageDays} ngày trước`} (${consecutiveOldOrScannedPosts}/${MAX_CONSECUTIVE_OLD_POSTS} bài liên tiếp)`)
@@ -2279,28 +2528,7 @@ export class ScannerService {
           }
 
           // Thu thập ứng viên cmt từ cả post.comments (trực tiếp dưới bài) và matchedCommentsByPostUrl (từ feed stream)
-          const postCandidateComments: Array<{ authorName: string; authorUrl?: string; content: string; matchedKeywords: string[] }> = []
-
-          if (post.comments && post.comments.length > 0) {
-            for (const cmt of post.comments) {
-              const evalCmt = evaluateCandidateComment(cmt.content, cmt.authorName, commentFilterKws, config.industryMode)
-              if (evalCmt.matched && evalCmt.matchedKeywords.length > 0) {
-                postCandidateComments.push({
-                  authorName: cmt.authorName,
-                  authorUrl: cmt.authorUrl,
-                  content: cmt.content,
-                  matchedKeywords: evalCmt.matchedKeywords,
-                })
-              }
-            }
-          }
-
-          const streamCmts = matchedCommentsByPostUrl.get(cleanUrl) || []
-          for (const sc of streamCmts) {
-            if (!postCandidateComments.some(c => c.authorName === sc.authorName && c.content === sc.content)) {
-              postCandidateComments.push(sc)
-            }
-          }
+          const postCandidateComments = collectCandidateCommentsForPost(post, cleanUrl)
 
           const evalResult = evaluatePostMatch(post.content, config, post.authorName, groupName)
 
@@ -2344,23 +2572,7 @@ export class ScannerService {
           } else if (postCandidateComments.length > 0) {
             // NẾU BÀI VIẾT LÀ BÀI DÀI / BẢN TIN TUYỂN DỤNG CỦA HR:
             // BỎ QUA NGƯỜI ĐĂNG BÀI (HR), NHƯNG GIỮ LẠI TẤT CẢ ỨNG VIÊN BÌNH LUẬN XIN VIỆC BÊN DƯỚI!
-            const reason = evalResult.rejectReason || ''
-            const isSellerOrSpamPost =
-              reason.includes('bán hàng') ||
-              reason.includes('shop') ||
-              reason.includes('xã hội') ||
-              reason.includes('liệt sĩ') ||
-              reason.includes('phòng trọ') ||
-              reason.includes('nhà trọ') ||
-              reason.includes('ở ghép') ||
-              reason.includes('bất động sản') ||
-              reason.includes('xe ghép') ||
-              reason.includes('nhà xe') ||
-              reason.includes('taxi') ||
-              reason.includes('hành khách') ||
-              reason.includes('vận tải')
-
-            if (!isSellerOrSpamPost) {
+            if (!isSellerOrSpamRejectReason(evalResult.rejectReason)) {
               this.log(`🛡️ [Bỏ qua bài HR dài] "${post.authorName}": ${evalResult.rejectReason}. Giữ lại ${postCandidateComments.length} ứng viên cmt xin việc bên dưới.`)
               for (const cmt of postCandidateComments) {
                 const cmtLeadId = `fb_cmt_${createHash('sha1').update(`${cleanUrl}_${cmt.authorName}_${cmt.content}`).digest('hex').slice(0, 16)}`
@@ -2439,42 +2651,15 @@ export class ScannerService {
       if (!this.isRunning() || page.isClosed()) break
 
       const sizeBefore = collected.size
-      // Bước cuộn tối ưu cho màn hình desktop (1 bài viết / lần), chống nhảy cóc lướt qua bài viết
-      const scrollAmount = randomBetween(800, 1100)
+      // Cuộn tự nhiên bằng nhiều cú lăn chuột nhỏ giống người thật lướt bảng tin
+      const scrollAmount = randomBetween(760, 1140)
+      await this.humanWheelScroll(page, scrollAmount)
 
-      // 1. Đánh dấu bot đang phát lệnh cuộn để bộ cảm biến hoàn toàn bỏ qua các sự kiện cuộn này
-      await page.evaluate(() => {
-        const w = window as any;
-        w.__agy_bot_scrolling = true;
-        w.__agy_bot_scroll_until = Date.now() + 3000;
-        w.__agy_bot_acting = Date.now();
-      }).catch(() => { })
-
-      // 2. Cuộn trang mượt mà vừa vặn 1 bước bài viết bằng window.scrollBy (loại bỏ mouse.wheel gây cuộn gấp đôi)
-      await page.evaluate((amount) => {
-        // Gỡ bỏ triệt để Dialog nếu có để giải phóng lớp overlay chặn cuộn màn hình
-        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')) as HTMLElement[]
-        for (const dialog of dialogs) {
-          const closeBtn = dialog.querySelector('div[aria-label="Đóng"], div[aria-label="Close"], [role="button"][aria-label*="Đóng" i], [role="button"][aria-label*="Close" i], [role="button"][aria-label*="Thoát" i]') as HTMLElement | null
-          if (closeBtn) {
-            try { closeBtn.click() } catch { }
-          }
-          try { dialog.remove() } catch { }
-        }
-        if (document.body && document.body.style.overflow === 'hidden') document.body.style.overflow = ''
-        if (document.documentElement && document.documentElement.style.overflow === 'hidden') document.documentElement.style.overflow = ''
-
-        window.scrollBy({ top: amount, behavior: 'smooth' })
-
-        // Duy trì cờ bot_scroll_until thêm 2500ms để dập tắt hoàn toàn mọi trớn quán tính (momentum) của Chrome
-        const w = window as any;
-        w.__agy_bot_scrolling = false;
-        w.__agy_bot_scroll_until = Date.now() + 2500;
-        w.__agy_bot_acting = Date.now();
-      }, scrollAmount)
-
-      // Chờ trình duyệt render hoàn chỉnh DOM và hydrate nội dung bài viết mới
-      await sleep(randomBetween(750, 1150))
+      // Nhịp nghỉ tự nhiên giữa các lần lướt (thỉnh thoảng dừng lâu hơn như đang liếc đọc bài)
+      const pauseMs = Math.random() < 0.18
+        ? randomBetween(2100, 3400)
+        : randomBetween(1050, 1950)
+      await sleep(pauseMs)
 
       await this.checkUserPause(page)
 
@@ -2486,25 +2671,11 @@ export class ScannerService {
 
       stalledRounds = collected.size > sizeBefore ? 0 : stalledRounds + 1
 
-      // Nếu Facebook tải chậm làm nghẽn lượt bóc bài: tiếp tục cuộn xuống mạnh hơn
+      // Nếu Facebook tải chậm làm nghẽn lượt bóc bài: tiếp tục lăn chuột sâu hơn
       if (stalledRounds >= 3 && stalledRounds < 6) {
         await this.checkUserPause(page)
-        await page.evaluate(() => {
-          const w = window as any;
-          w.__agy_bot_scrolling = true;
-          w.__agy_bot_scroll_until = Date.now() + 3000;
-          w.__agy_bot_acting = Date.now();
-        }).catch(() => { })
-        await page.mouse.move(650, 450).catch(() => { })
-        await page.mouse.wheel(0, 2500)
-        await sleep(500)
-        await page.evaluate(() => {
-          const w = window as any;
-          w.__agy_bot_scrolling = false;
-          w.__agy_bot_scroll_until = Date.now() + 2500;
-          w.__agy_bot_acting = Date.now();
-        }).catch(() => { })
-        await sleep(1500)
+        await this.humanWheelScroll(page, randomBetween(1600, 2300))
+        await sleep(randomBetween(1300, 2100))
       }
 
       // Ngưỡng dừng cuộn: Nếu nhóm mới bóc được ít bài (< 25 bài), kiên nhẫn thử đến 10 lần cuộn
@@ -2682,6 +2853,14 @@ export class ScannerService {
           // 2. Bỏ qua các phím hệ thống bot có thể bấm (Escape, PageDown, PageUp)
           if (e && e.type === 'keydown' && ['Escape', 'PageDown', 'PageUp'].includes(e.key)) return
 
+          // 2.5. Bỏ qua cú click chuột thật do chính bot thực hiện (Xem thêm, bộ lọc bình luận, đóng popup)
+          if (e && e.type === 'mousedown') {
+            const botClickUntil = (window as any).__agy_bot_click_until || 0
+            if ((window as any).__agy_bot_clicking || Date.now() < botClickUntil) {
+              return
+            }
+          }
+
           // 3. Xử lý sự kiện WHEEL (cuộn chuột):
           if (e && e.type === 'wheel') {
             // NẾU NGƯỜI DÙNG CUỘN NGƯỢC LÊN TRÊN (deltaY < 0):
@@ -2754,7 +2933,7 @@ export class ScannerService {
     // Đóng các popup thông báo hoặc cookie nếu có
     const dismissButtons = page.locator('button:has-text("Đã hiểu"), button:has-text("Để sau"), button:has-text("Lúc khác"), button:has-text("Không phải bây giờ"), [aria-label="Đóng" i]')
     if ((await dismissButtons.count().catch(() => 0)) > 0) {
-      await dismissButtons.first().click().catch(() => { })
+      await this.safeHumanClick(dismissButtons.first())
     }
 
     // Tìm ô nhập tin nhắn Messenger (loại trừ ô tìm kiếm hội thoại)
@@ -2782,23 +2961,24 @@ export class ScannerService {
       await textbox.waitFor({ state: 'visible', timeout: 25000 })
     }
 
-    await sleep(randomBetween(1000, 2000))
-    await textbox?.click()
-    await sleep(500)
+    await sleep(randomBetween(900, 1800))
+    if (textbox) await this.safeHumanClick(textbox)
+    await sleep(randomBetween(380, 720))
 
     for (let i = 0; i < lines.length; i++) {
       if (i > 0) await page.keyboard.press('Shift+Enter')
       if (lines[i]) await page.keyboard.insertText(lines[i])
+      await sleep(randomBetween(55, 130))
     }
-    await sleep(randomBetween(1000, 1800))
+    await sleep(randomBetween(950, 1750))
     await page.keyboard.press('Enter')
-    await sleep(1500)
+    await sleep(randomBetween(1200, 1900))
 
     // Fallback: Nếu phím Enter chưa gửi đi, thử bấm nút Gửi (Send icon)
     const sendBtn = page.locator('div[aria-label="Nhấn Enter để gửi" i], div[aria-label*="Gửi" i][role="button"], div[aria-label*="Send" i][role="button"]').last()
     if (await sendBtn.isVisible().catch(() => false)) {
-      await sendBtn.click().catch(() => { })
-      await sleep(1500)
+      await this.safeHumanClick(sendBtn)
+      await sleep(randomBetween(1200, 1800))
     }
 
     await sleep(randomBetween(2000, 3000))
@@ -2815,31 +2995,193 @@ export class ScannerService {
   }
 
   /**
+   * Executes a real trusted mouse click while temporarily flagging bot activity so
+   * setupUserInteractionDetector does not misclassify the scanner's own click as user input.
+   */
+  private async safeHumanClickPoint(page: Page, x: number, y: number): Promise<void> {
+    if (page.isClosed()) return
+    await page.evaluate(() => {
+      const w = window as any
+      w.__agy_bot_clicking = true
+      w.__agy_bot_click_until = Date.now() + 1800
+      w.__agy_bot_acting = Date.now()
+    }).catch(() => {})
+    try {
+      await humanClickPoint(page, x, y)
+    } finally {
+      await page.evaluate(() => {
+        const w = window as any
+        w.__agy_bot_clicking = false
+        w.__agy_bot_click_until = Date.now() + 350
+        w.__agy_bot_acting = Date.now()
+      }).catch(() => {})
+    }
+  }
+
+  private async safeHumanClick(locator: Locator): Promise<boolean> {
+    const page = locator.page()
+    if (page.isClosed()) return false
+    await page.evaluate(() => {
+      const w = window as any
+      w.__agy_bot_clicking = true
+      w.__agy_bot_click_until = Date.now() + 2500
+      w.__agy_bot_acting = Date.now()
+    }).catch(() => {})
+    try {
+      return await humanClick(locator)
+    } finally {
+      await page.evaluate(() => {
+        const w = window as any
+        w.__agy_bot_clicking = false
+        w.__agy_bot_click_until = Date.now() + 350
+        w.__agy_bot_acting = Date.now()
+      }).catch(() => {})
+    }
+  }
+
+  /**
+   * Scrolls the page using segmented, variable-speed mouse wheel bursts inside the
+   * feed area rather than instantaneous JS window.scrollBy jumps.
+   */
+  private async humanWheelScroll(page: Page, totalDeltaY: number): Promise<void> {
+    if (page.isClosed()) return
+    const vp = page.viewportSize() ?? { width: 1366, height: 768 }
+    const targetX = randomBetween(Math.round(vp.width * 0.34), Math.round(vp.width * 0.66))
+    const targetY = randomBetween(Math.round(vp.height * 0.28), Math.round(vp.height * 0.68))
+
+    await page.evaluate(() => {
+      const w = window as any
+      w.__agy_bot_scrolling = true
+      w.__agy_bot_scroll_until = Date.now() + 4000
+      w.__agy_bot_acting = Date.now()
+    }).catch(() => {})
+
+    try {
+      await humanMoveTo(page, targetX, targetY)
+      const bursts = randomBetween(3, 6)
+      let remaining = Math.max(180, totalDeltaY)
+      for (let i = 0; i < bursts && remaining > 0; i++) {
+        if (page.isClosed()) break
+        const isLast = i === bursts - 1
+        const ideal = Math.round(remaining / (bursts - i))
+        const step = isLast
+          ? remaining
+          : Math.max(90, Math.min(remaining, Math.round(ideal * (0.7 + Math.random() * 0.6))))
+        remaining -= step
+        await page.mouse.wheel(0, step).catch(() => {})
+        await sleep(randomBetween(55, 145))
+      }
+    } finally {
+      await page.evaluate(() => {
+        const w = window as any
+        w.__agy_bot_scrolling = false
+        w.__agy_bot_scroll_until = Date.now() + 2500
+        w.__agy_bot_acting = Date.now()
+      }).catch(() => {})
+    }
+  }
+
+  /**
+   * Dismisses blocking modal dialogs with Escape / real close button click and expands
+   * up to 3 visible "Xem thêm / See more" buttons inside the current viewport via real mouse clicks.
+   */
+  private async prepareFeedViewportNaturally(page: Page): Promise<void> {
+    if (page.isClosed()) return
+    try {
+      // 1. Đóng popup/modal chắn giữa màn hình bằng nút Đóng thật hoặc phím Escape (tránh dialog.remove thô bạo)
+      const closePoint = await page.evaluate((): { x: number; y: number } | null => {
+        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')) as HTMLElement[]
+        for (const dialog of dialogs) {
+          const dRect = dialog.getBoundingClientRect()
+          if (dRect.width < 220 || dRect.height < 160) continue
+          const closeBtn = dialog.querySelector(
+            'div[aria-label="Đóng"], div[aria-label="Close"], [role="button"][aria-label*="Đóng" i], [role="button"][aria-label*="Close" i], [role="button"][aria-label*="Thoát" i]',
+          ) as HTMLElement | null
+          if (closeBtn) {
+            const r = closeBtn.getBoundingClientRect()
+            if (r.width > 4 && r.height > 4 && r.top >= 0 && r.bottom <= window.innerHeight) {
+              return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+            }
+          }
+        }
+        return null
+      }).catch(() => null)
+
+      if (closePoint) {
+        await this.safeHumanClickPoint(page, closePoint.x, closePoint.y)
+        await sleep(randomBetween(220, 420))
+      } else {
+        const hasBlockingModal = await page.evaluate(() => {
+          const dialogs = Array.from(document.querySelectorAll('div[aria-modal="true"]')) as HTMLElement[]
+          return dialogs.some((d) => {
+            const r = d.getBoundingClientRect()
+            return r.width > 260 && r.height > 200
+          })
+        }).catch(() => false)
+        if (hasBlockingModal) {
+          await page.keyboard.press('Escape').catch(() => {})
+          await sleep(randomBetween(180, 350))
+        }
+      }
+
+      // 2. Bấm tối đa 3 nút "Xem thêm / See more" đang nằm trong viewport bằng chuột thật
+      const seeMorePoints = await page.evaluate((): Array<{ x: number; y: number }> => {
+        const points: Array<{ x: number; y: number }> = []
+        const buttons = Array.from(document.querySelectorAll('div[role="button"], span[role="button"]')) as HTMLElement[]
+        for (const btn of buttons) {
+          if (points.length >= 3) break
+          if (btn.getAttribute('data-agy-clicked')) continue
+          const txt = (btn.innerText || btn.textContent || '').trim().toLowerCase()
+          if (txt !== 'xem thêm' && txt !== 'see more') continue
+          const r = btn.getBoundingClientRect()
+          if (r.width < 12 || r.height < 10) continue
+          if (r.top < 70 || r.bottom > window.innerHeight - 40) continue
+          btn.setAttribute('data-agy-clicked', 'true')
+          points.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 })
+        }
+        return points
+      }).catch(() => [] as Array<{ x: number; y: number }>)
+
+      for (const pt of seeMorePoints) {
+        if (page.isClosed()) break
+        await this.safeHumanClickPoint(page, pt.x, pt.y)
+        await sleep(randomBetween(160, 360))
+      }
+    } catch { }
+  }
+
+  /**
    * Facebook lazy-populates permalink hrefs on timestamp anchors ("1 phút", "2 giờ", ...)
-   * only after pointer hover/focus. Hover visible lazy timestamps so extractPosts gets exact post URLs.
+   * only after pointer hover/focus. Smoothly move cursor over visible lazy timestamps in viewport.
    */
   private async revealLazyPostLinks(page: Page): Promise<void> {
     if (page.isClosed()) return
     try {
-      const lazyAnchors = page.locator('div[role="article"] a[href="#"], div[aria-posinset] a[href="#"], div[role="article"] a[role="link"][tabindex="0"]')
-      const count = Math.min(await lazyAnchors.count(), 12)
-      let hovered = 0
-      for (let i = 0; i < count && hovered < 8; i++) {
-        const el = lazyAnchors.nth(i)
-        const info = await el.evaluate((a) => {
+      const hoverPoints = await page.evaluate((): Array<{ x: number; y: number }> => {
+        const anchors = Array.from(
+          document.querySelectorAll('div[role="article"] a[href="#"], div[aria-posinset] a[href="#"], div[role="article"] a[role="link"][tabindex="0"]'),
+        ) as HTMLAnchorElement[]
+        const pts: Array<{ x: number; y: number }> = []
+        for (const a of anchors) {
+          if (pts.length >= 5) break
           const href = a.getAttribute('href') || ''
-          if (/\/(?:posts|permalink)\/[a-zA-Z0-9]+/i.test(href)) return { needsHover: false }
+          if (/\/(?:posts|permalink)\/[a-zA-Z0-9]+/i.test(href)) continue
           const text = ((a.textContent || '') + ' ' + (a.getAttribute('aria-label') || '')).trim()
           const isTimestamp = /(?:vừa xong|just now|hôm qua|yesterday|\b\d+\s*(?:phút|giờ|ngày|tuần|tháng|mins?|hrs?|days?|m|h|d|w)\b)/i.test(text)
-          return { needsHover: isTimestamp }
-        }).catch(() => ({ needsHover: false }))
+          if (!isTimestamp) continue
+          const r = a.getBoundingClientRect()
+          if (r.width < 4 || r.height < 4) continue
+          if (r.top < 65 || r.bottom > window.innerHeight - 35) continue
+          pts.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 })
+        }
+        return pts
+      }).catch(() => [] as Array<{ x: number; y: number }>)
 
-        if (!info.needsHover) continue
-        await el.scrollIntoViewIfNeeded({ timeout: 500 }).catch(() => {})
-        await el.hover({ timeout: 500 }).catch(() => {})
-        hovered++
+      for (const pt of hoverPoints) {
+        if (page.isClosed()) break
+        await humanMoveTo(page, pt.x, pt.y)
+        await sleep(randomBetween(90, 210))
       }
-      if (hovered > 0) await sleep(200)
     } catch { }
   }
 
@@ -3040,7 +3382,7 @@ export class ScannerService {
             postTimeText = timeSpan.innerText.trim()
           }
         }
-        postTimeText = postTimeText.replace(/[·•🌐\n\r]/g, ' ').replace(/\s+/g, ' ').trim()
+        postTimeText = postTimeText.replace(/[·•🌐\n\r]/gu, ' ').replace(/\s+/g, ' ').trim()
 
         // 8. Bóc tách các bình luận trực tiếp bên dưới bài viết này (nếu có trên màn hình)
         const comments: RawComment[] = []
@@ -3204,11 +3546,21 @@ export class ScannerService {
       if (page.isClosed()) return false;
       this.log('👤 Đang kiểm tra để đảm bảo ở tư cách Tài khoản cá nhân...');
 
-      // Thử vào link tạo Page. Nếu đang ở Fanpage, Facebook sẽ báo "Bạn hiện không xem được nội dung này" (This content isn't available)
-      await page.goto('https://www.facebook.com/pages/creation/', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => { });
-      await sleep(2500);
+      // Mở trang chủ Facebook tự nhiên (không nhảy thẳng vào /pages/creation/ gây bất thường)
+      const currentUrl = page.url() || ''
+      if (!currentUrl.includes('facebook.com')) {
+        await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => { })
+        await sleep(randomBetween(1800, 3000))
+      }
 
-      const isPage = await page.getByText(/Bạn hiện không xem được nội dung này|This content isn't available right now/i).isVisible().catch(() => false);
+      // Kiểm tra dấu hiệu ĐẶC THÙ đang nhập vai Fanpage (New Pages Experience), tránh nhận nhầm nick cá nhân bật Chế độ chuyên nghiệp
+      const isPage = await page.evaluate(() => {
+        const navAreas = Array.from(
+          document.querySelectorAll('div[role="navigation"], div[role="banner"], aside'),
+        ) as HTMLElement[]
+        const navText = navAreas.map((el) => (el.innerText || el.textContent || '')).join(' \n ')
+        return /(?:quản lý trang|manage page|chuyển ngay sang trang cá nhân|switch to personal profile|bạn đang tương tác với tư cách|đang tương tác dưới tên|you're interacting as|interacting as your page)/i.test(navText)
+      }).catch(() => false)
 
       if (!isPage) {
         this.log('✅ Xác nhận: Đang ở sẵn Tài khoản cá nhân!');
@@ -3216,10 +3568,12 @@ export class ScannerService {
       }
 
       this.log('🔄 Phát hiện đang kẹt ở thân phận Fanpage! Tiến hành tráo đổi về Nick cá nhân...');
-      await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded' }).catch(() => { });
-      await sleep(3000);
+      if (!page.url().startsWith('https://www.facebook.com')) {
+        await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded' }).catch(() => { });
+        await sleep(randomBetween(2200, 3400));
+      }
 
-      // Bấm vào Menu Avatar (góc trên cùng bên phải)
+      // Bấm vào Menu Avatar (góc trên cùng bên phải) bằng di chuột cong tự nhiên
       const avatarSelectors = [
         'svg[aria-label="Trang cá nhân của bạn"]',
         'svg[aria-label="Your profile"]',
@@ -3235,7 +3589,7 @@ export class ScannerService {
         if (await el.isVisible().catch(() => false)) {
           const box = await el.boundingBox();
           if (box) {
-            await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+            await this.safeHumanClickPoint(page, box.x + box.width / 2, box.y + box.height / 2);
             clicked = true;
             break;
           }
@@ -3247,7 +3601,7 @@ export class ScannerService {
         return false;
       }
 
-      await sleep(2500);
+      await sleep(randomBetween(1800, 2800));
 
       // Khi ở Page, mở Menu ra thì Nick cá nhân chính luôn nằm ở vị trí thứ 2 (dưới tên Page hiện tại)
       const spans = await page.locator('div[role="dialog"] span[dir="auto"], div[role="menu"] span[dir="auto"]').all();
@@ -3283,12 +3637,12 @@ export class ScannerService {
         this.log(`👉 Bấm chọn chuyển sang Nick cá nhân: "${targetName}"...`);
         const box = await target.boundingBox();
         if (box) {
-          await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+          await this.safeHumanClickPoint(page, box.x + box.width / 2, box.y + box.height / 2);
         } else {
-          await target.click({ force: true }).catch(() => { });
+          await this.safeHumanClick(target);
         }
         await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 8000 }).catch(() => { });
-        await sleep(5000);
+        await sleep(randomBetween(3800, 5200));
         this.log(`✅ Đã chuyển thành công về Tài khoản cá nhân: "${targetName}"!`);
         return true;
       } else {

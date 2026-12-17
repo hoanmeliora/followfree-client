@@ -1039,12 +1039,14 @@ function setupIpcHandlers(
     (accountId) => workerService!.createManagedSession(accountId),
     (accountId) => workerService!.isProfileBusy(accountId),
     (channel, data) => mainWindow?.webContents.send(channel, data),
+    () => workerService!.getActiveProfileCount(),
   )
   aiMessengerServiceRef = aiMessengerService
   storeServiceRef = storeService
   const telegramBridgeService = new TelegramBridgeService(storeService, aiMessengerService, aiService)
   telegramBridgeServiceRef = telegramBridgeService
   aiMessengerService.setTelegramBridge(telegramBridgeService)
+  aiMessengerService.startNurturing()
   aiService.setQuotaAlertHandler((provider) => {
     storeService.emitSystemAlert({
       key: 'ai-quota',

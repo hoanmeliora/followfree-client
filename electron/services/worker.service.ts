@@ -987,6 +987,10 @@ export class WorkerService {
     return this.activeProfileIds.has(accountId)
   }
 
+  getActiveProfileCount(): number {
+    return this.activeProfileIds.size
+  }
+
   /**
    * Creates an isolated Playwright session for a specific Facebook account using its
    * OmniLogin fingerprint, proxy, and cookies. Returns null if the profile is currently busy.

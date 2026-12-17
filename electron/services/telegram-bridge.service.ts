@@ -168,6 +168,7 @@ export class TelegramBridgeService {
         { command: 'unwatch', description: '⏹️ Đóng nhanh nick đang trực' },
         { command: 'check', description: '🔄 Kiểm tra tin nhắn mới ngay' },
         { command: 'aireply', description: '🤖 Bật / tắt AI tự động trả lời tin nhắn Messenger' },
+        { command: 'nuoinick', description: '🌱 Bật / tắt & xem tiến độ tự nuôi toàn bộ nick Facebook' },
         { command: 'autocheck', description: '🔔 Bật/tắt tự báo tin mỗi ~30p (không tự rep)' },
         { command: 'tuhoc', description: '🧬 Xem / xóa chiến thuật AI đã tự rút kinh nghiệm' },
         { command: 'bao', description: '🗣️ Báo nhanh còn tuyển/giờ PV để AI tự hẹn khách' },
@@ -317,6 +318,7 @@ export class TelegramBridgeService {
       '',
       `🧠 AI đã học: ${learnedTotal} câu (hôm nay +${learnedToday}) · ❓ Chờ Chủ trả lời: ${pendingQuestions}`,
       `🤖 AI tự trả lời Messenger: ${this.aiMessenger.getStatus().replyRunning && this.aiMessenger.getStatus().autoReplyMessages ? '🟢 Đang bật' : this.aiMessenger.getStatus().replyRunning ? '👀 Chỉ trực báo tin (tắt tự rep)' : '⚪ Đang tắt'}`,
+      `🌱 Tự nuôi nick (Chính & Clone): ${this.aiMessenger.getNurtureStatus().enabled ? `🟢 Đang bật (hôm nay ${this.aiMessenger.getNurtureStatus().nurturedAccountsToday}/${this.aiMessenger.getNurtureStatus().totalEligibleAccounts} nick)` : '⚪ Đang tắt'}`,
       `👁️ Đang trực Messenger: ${watchedNames.length > 0 ? watchedNames.join(', ') : 'không có'}`,
     ]
     return lines.join('\n')
@@ -1167,6 +1169,7 @@ export class TelegramBridgeService {
           [
             '📋 Hướng dẫn điều khiển AI trong chat riêng:',
             '• /aireply — Bật / tắt AI tự động trả lời tin nhắn Messenger từ xa',
+            '• /nuoinick — Bật / tắt & xem tiến độ tự nuôi toàn bộ nick Facebook',
             '• Khi có tin ❓ AI cần hỏi Chủ (hoặc ⏰ Nhắc lại), bạn vuốt Reply trực tiếp vào tin đó để báo (vd: "còn tuyển, sáng mai 8h30 PV") -> AI tự viết tin nhắn hẹn khách sang Messenger.',
             '• Nếu chỉ có 1 ứng viên đang chờ hỏi, bạn có thể gõ nhanh: /bao <nội dung>.',
           ].join('\n'),
@@ -1178,6 +1181,11 @@ export class TelegramBridgeService {
 
       if (/^\/(?:aireply|autoreply)(?:@\S+)?(?:\s+|$)/i.test(text)) {
         await this.handleAiReplyCommand(token, chatId, 0, msg.message_id, text)
+        return
+      }
+
+      if (/^\/(?:nuoinick|nurture)(?:@\S+)?(?:\s+|$)/i.test(text)) {
+        await this.handleNurtureCommand(token, chatId, 0, msg.message_id, text)
         return
       }
 
@@ -1377,6 +1385,11 @@ export class TelegramBridgeService {
       return
     }
 
+    if (/^\/(?:nuoinick|nurture)(?:@\S+)?(?:\s+|$)/i.test(text)) {
+      await this.handleNurtureCommand(token, chatId, topicId, msg.message_id, text)
+      return
+    }
+
     if (text === '/autocheck' || text.startsWith('/autocheck@')) {
       const current = Boolean(this.store.getAiConfig().telegramAutoCheck)
       const next = !current
@@ -1453,6 +1466,7 @@ export class TelegramBridgeService {
           '• /unwatch — Đóng nhanh nick đang trực Messenger',
           '• /check — Kiểm tra tin nhắn chưa đọc trên các nick chính ngay lập tức',
           '• /aireply — Bật/tắt AI tự động trả lời tin nhắn Messenger từ xa (dùng được cả trong chat riêng)',
+          '• /nuoinick — Bật/tắt & xem tiến độ tự nuôi toàn bộ nick Facebook (Chính & Clone)',
           '• /autocheck — Bật/tắt tự kiểm tra tin mới mỗi ~30p (chỉ báo Telegram, không tự rep)',
           '• /tuhoc — Xem các chiến thuật AI tự rút kinh nghiệm (/tuhoc xoa <số> để xóa)',
           '• /bao <nội dung> — (vuốt Reply tin ❓ trong chat riêng, hoặc trong Topic) Báo nhanh còn tuyển/giờ PV để AI tự hẹn khách',
@@ -1677,6 +1691,41 @@ export class TelegramBridgeService {
       return
     }
 
+    if (data.startsWith('nr:')) {
+      const isPrivateOwner =
+        query.message.chat.type === 'private' &&
+        Boolean(this.store.getAiConfig().telegramOwnerUserId) &&
+        query.from?.id === this.store.getAiConfig().telegramOwnerUserId
+      if (!isPrivateOwner && !this.isAllowedGroup(chatId)) return
+      const action = data.slice('nr:'.length)
+      let banner = ''
+      if (action === 'on') {
+        this.aiMessenger.setAutoNurtureEnabled(true)
+        banner = '🟢 Đã BẬT Tự Nuôi Nick nền cho toàn bộ nick Chính & Clone!'
+      } else if (action === 'off') {
+        this.aiMessenger.setAutoNurtureEnabled(false)
+        banner = '⚪ Đã TẮT Tự Nuôi Nick nền.'
+      } else if (action === 'now') {
+        await this.callApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: '⏳ Đang mở 1 nick rảnh để chạy phiên nuôi tự nhiên (~2–3 phút)...',
+        }).catch(() => { })
+        const res = await this.aiMessenger.runNurtureNow()
+        banner = res.message
+      } else {
+        return
+      }
+      const panel = this.buildNurturePanel(banner)
+      await this.callApi(token, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: panel.text,
+        reply_markup: panel.replyMarkup,
+      }).catch(() => { })
+      return
+    }
+
     if (data.startsWith('ar:')) {
       const isPrivateOwner =
         query.message.chat.type === 'private' &&
@@ -1808,6 +1857,65 @@ export class TelegramBridgeService {
       banner = '⏹️ Đã dừng hẳn luồng AI Trực Messenger.'
     }
     const panel = this.buildAiReplyPanel(banner)
+    await this.sendMessage(token, chatId, panel.text, topicId, replyToMessageId, panel.replyMarkup)
+  }
+
+  private buildNurturePanel(statusBanner?: string): { text: string; replyMarkup: Record<string, unknown> } {
+    const st = this.aiMessenger.getNurtureStatus()
+    const header = statusBanner ? `${statusBanner}\n\n` : ''
+    const text = [
+      `${header}🌱 Tự Nuôi Nick Facebook (toàn bộ nick Chính & Clone):`,
+      `• Trạng thái nền: ${st.enabled ? '🟢 ĐANG BẬT (1 luồng nền trong khung giờ, max 2 phiên/nick/ngày)' : '⚪ ĐANG TẮT'}`,
+      `• Tiến độ hôm nay: ${st.nurturedAccountsToday}/${st.totalEligibleAccounts} nick (${st.totalSessionsToday} phiên)`,
+      ...(st.busy && st.currentAccountName ? [`• Đang nuôi lúc này: ${st.currentAccountName}`] : []),
+    ].join('\n')
+    const rows: Array<Array<{ text: string; callback_data: string }>> = [
+      [
+        st.enabled
+          ? { text: '⚪ Tắt tự nuôi nick', callback_data: 'nr:off' }
+          : { text: '🟢 Bật tự nuôi nick', callback_data: 'nr:on' },
+      ],
+    ]
+    if (!st.busy && st.totalEligibleAccounts > 0) {
+      rows.push([{ text: '🌱 Nuôi thử 1 nick ngay', callback_data: 'nr:now' }])
+    }
+    return {
+      text,
+      replyMarkup: { inline_keyboard: rows },
+    }
+  }
+
+  private async handleNurtureCommand(
+    token: string,
+    chatId: string,
+    topicId: number,
+    replyToMessageId: number,
+    rawText: string,
+  ): Promise<void> {
+    const argMatch = rawText.match(/^\/(?:nuoinick|nurture)(?:@\S+)?\s+(\S+)/i)
+    const arg = (argMatch?.[1] || '').trim().toLowerCase()
+    let banner: string | undefined
+    if (arg === 'on' || arg === 'bat' || arg === 'bật' || arg === '1') {
+      this.aiMessenger.setAutoNurtureEnabled(true)
+      banner = '🟢 Đã BẬT Tự Nuôi Nick nền cho toàn bộ nick Chính & Clone!'
+    } else if (arg === 'off' || arg === 'tat' || arg === 'tắt' || arg === '0') {
+      this.aiMessenger.setAutoNurtureEnabled(false)
+      banner = '⚪ Đã TẮT Tự Nuôi Nick nền.'
+    } else if (arg === 'now' || arg === 'ngay') {
+      await this.sendMessage(token, chatId, '⏳ Đang mở 1 nick rảnh để nuôi thử (~2–3 phút)...', topicId, replyToMessageId)
+      // Chạy nền để không chặn vòng lặp nhận tin nhắn & lệnh Telegram trong suốt 2-3 phút nuôi nick
+      void this.aiMessenger
+        .runNurtureNow()
+        .then(async (res) => {
+          const donePanel = this.buildNurturePanel(res.message)
+          await this.sendMessage(token, chatId, donePanel.text, topicId, undefined, donePanel.replyMarkup)
+        })
+        .catch(async (err) => {
+          await this.sendMessage(token, chatId, `⚠️ Lỗi khi nuôi thử nick: ${(err as Error)?.message || err}`, topicId)
+        })
+      return
+    }
+    const panel = this.buildNurturePanel(banner)
     await this.sendMessage(token, chatId, panel.text, topicId, replyToMessageId, panel.replyMarkup)
   }
 }

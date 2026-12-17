@@ -24,6 +24,7 @@ import {
 } from './messenger/messenger-dom.helpers'
 import { MessengerWatchService } from './messenger/messenger-watch.service'
 import { AiOutreachRunner } from './messenger/outreach.runner'
+import { AccountNurtureService, type NurtureStatusSummary } from './nurturing/account-nurture.service'
 
 type PushEvent = (channel: string, data: unknown) => void
 type CreateManagedSession = (accountId: string) => Promise<{ context: BrowserContext; page: Page } | null>
@@ -47,6 +48,7 @@ export class AiMessengerService {
 
   private readonly watchService: MessengerWatchService
   private readonly outreachRunner: AiOutreachRunner
+  private readonly nurtureService: AccountNurtureService
 
   constructor(
     private readonly store: StoreService,
@@ -54,6 +56,7 @@ export class AiMessengerService {
     private readonly createManagedSession: CreateManagedSession,
     private readonly isProfileBusy: (accountId: string) => boolean,
     private readonly pushEvent: PushEvent,
+    private readonly getActiveProfileCount: () => number = () => 0,
   ) {
     this.watchService = new MessengerWatchService(
       this.store,
@@ -71,6 +74,14 @@ export class AiMessengerService {
       () => this.outreachRunning,
       () => this.stopOutreach(),
       this.pushEvent,
+      (msg) => this.log(msg),
+    )
+    this.nurtureService = new AccountNurtureService(
+      this.store,
+      this.createManagedSession,
+      this.isProfileBusy,
+      (accountId) => this.watchService.isWatching(accountId),
+      this.getActiveProfileCount,
       (msg) => this.log(msg),
     )
   }
@@ -275,11 +286,32 @@ export class AiMessengerService {
     if (this.outreachRunning) this.stopOutreach()
   }
 
-  /** Gọi khi thoát hẳn phần mềm: dừng toàn bộ AI, đóng các phiên /watch và hủy hàng đợi gửi tin. */
+  /** Gọi khi thoát hẳn phần mềm: dừng toàn bộ AI, tự nuôi nick, đóng các phiên /watch và hủy hàng đợi gửi tin. */
   shutdown(): void {
     this.stop()
     this.stopNotifyOnlyCheck()
+    this.nurtureService.stop()
     this.watchService.shutdown()
+  }
+
+  startNurturing(): void {
+    this.nurtureService.start()
+  }
+
+  stopNurturing(): void {
+    this.nurtureService.stop()
+  }
+
+  setAutoNurtureEnabled(enabled: boolean): NurtureStatusSummary {
+    return this.nurtureService.setEnabled(enabled)
+  }
+
+  getNurtureStatus(): NurtureStatusSummary {
+    return this.nurtureService.getStatus()
+  }
+
+  async runNurtureNow(): Promise<{ success: boolean; message: string }> {
+    return this.nurtureService.runOneNow()
   }
 
   isNotifyOnlyCheckRunning(): boolean {

@@ -210,8 +210,15 @@ export interface AiConfig {
   telegramOwnerUsername?: string
   telegramOwnerChatId?: string
   telegramAutoCheck?: boolean
+  autoNurtureAccounts?: boolean
   driveBackupDir?: string
   lastBackupAt?: number
+}
+
+export interface AccountNurtureRecord {
+  lastNurturedAt: number
+  dayKey: string
+  countToday: number
 }
 
 export type CandidatePipelineStatus = 'new' | 'consulting' | 'interview' | 'hired' | 'rejected'
@@ -1353,6 +1360,7 @@ export class StoreService {
       telegramBotToken: '',
       telegramDefaultGroupId: '',
       telegramAutoCheck: false,
+      autoNurtureAccounts: true,
       activeHoursEnabled: true,
       activeStartHour: 8,
       activeEndHour: 21,
@@ -2070,5 +2078,23 @@ export class StoreService {
     if (!key) return null
     const map = ((this.store as any).get('telegramOwnerQuestionRefs') as Record<string, TelegramOwnerQuestionRef>) ?? {}
     return map[key] ?? null
+  }
+
+  getAccountNurtureStats(): Record<string, AccountNurtureRecord> {
+    return ((this.store as any).get('accountNurtureStats') as Record<string, AccountNurtureRecord>) ?? {}
+  }
+
+  recordAccountNurtured(accountId: string, now = Date.now()): AccountNurtureRecord {
+    const dayKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date(now))
+    const map = this.getAccountNurtureStats()
+    const prev = map[accountId]
+    const next: AccountNurtureRecord = {
+      lastNurturedAt: now,
+      dayKey,
+      countToday: prev && prev.dayKey === dayKey ? prev.countToday + 1 : 1,
+    }
+    map[accountId] = next
+    ;(this.store as any).set('accountNurtureStats', map)
+    return next
   }
 }
