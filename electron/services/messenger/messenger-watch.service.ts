@@ -150,13 +150,25 @@ export class MessengerWatchService {
     }
   }
 
-  async stopWatchAccount(accountId: string): Promise<{ success: boolean; accountName?: string }> {
+  async stopWatchAccount(
+    accountId: string,
+    skipCookieSave = false,
+  ): Promise<{ success: boolean; accountName?: string }> {
     const entry = this.watchSessions.get(accountId)
     const account = this.store.findAccountById(accountId)
     const label = account?.displayName || account?.username || accountId
     if (!entry) return { success: true, accountName: label }
     if (entry.timer) clearTimeout(entry.timer)
     this.watchSessions.delete(accountId)
+    if (!skipCookieSave && !entry.page.isClosed()) {
+      const latestCookies = await Promise.race([
+        entry.context.cookies().catch(() => []),
+        sleep(1500).then(() => []),
+      ])
+      if (latestCookies.length > 0) {
+        this.store.updateAccountCookie(accountId, JSON.stringify(latestCookies))
+      }
+    }
     await Promise.race([entry.context.close().catch(() => {}), sleep(3000)])
     this.log(`⏹️ [${label}] Đã đóng chế độ trực Messenger.`)
     return { success: true, accountName: label }
@@ -189,7 +201,7 @@ export class MessengerWatchService {
         const label = account.displayName || account.username
         this.log(`🚨 [${label}] Hết phiên đăng nhập giữa lúc đang trực /watch -> đánh dấu CHECKPOINT & đóng trực!`)
         this.store.updateAccountStatus(account.id, 'CHECKPOINT')
-        await this.stopWatchAccount(accountId)
+        await this.stopWatchAccount(accountId, true)
         return
       }
 

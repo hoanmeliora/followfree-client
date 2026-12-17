@@ -29,6 +29,69 @@ import { AccountNurtureService, type NurtureStatusSummary } from './nurturing/ac
 type PushEvent = (channel: string, data: unknown) => void
 type CreateManagedSession = (accountId: string) => Promise<{ context: BrowserContext; page: Page } | null>
 
+/**
+ * Builds a context-aware deduplication signature for the latest incoming candidate turn.
+ * Includes the immediately preceding outgoing ("me") message plus the entire trailing
+ * contiguous block of incoming ("them") messages, so short repeated answers like
+ * "Dạ vâng" / "Ok ạ" / "Có ạ" after a NEW question from AI are never swallowed.
+ */
+export function buildReplyMessageSignature(
+  threadKey: string,
+  messages: ReadonlyArray<{ sender: 'me' | 'them'; text: string }>,
+): string {
+  const trailingThem: string[] = []
+  let prevMe = ''
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    const norm = (msg.text || '').replace(/\s+/g, ' ').trim()
+    if (!norm) continue
+    if (msg.sender === 'them') {
+      trailingThem.unshift(norm)
+    } else {
+      prevMe = norm.slice(0, 160)
+      break
+    }
+  }
+  const themBlock = trailingThem.slice(-4).join('\n')
+  return createHash('sha1').update(`${threadKey}|${prevMe}|${themBlock}`).digest('hex').slice(0, 16)
+}
+
+/**
+ * Picks all eligible active AI Facebook accounts to check during one reply cycle.
+ * In "auto" mode, rotates the starting index fairly and returns all idle accounts so
+ * every main account is checked once per cycle (~30m) instead of waiting N × 30m.
+ */
+export function pickReplyAccountsForCycle<
+  T extends { id: string; platform?: string; status?: string },
+>(params: {
+  accounts: readonly T[]
+  replyAccountId?: string
+  rotationIndex: number
+  isBusy: (accountId: string) => boolean
+  isWatching: (accountId: string) => boolean
+}): { targets: T[]; nextRotationIndex: number } {
+  const activeFb = params.accounts.filter(
+    (a) => (a.platform || '').toUpperCase() === 'FACEBOOK' && a.status === 'ACTIVE',
+  )
+  if (activeFb.length === 0) return { targets: [], nextRotationIndex: params.rotationIndex }
+
+  const specificId = (params.replyAccountId || '').trim()
+  if (specificId && specificId !== 'auto') {
+    const exact = activeFb.find((a) => a.id === specificId)
+    if (exact) {
+      const ready = !params.isBusy(exact.id) && !params.isWatching(exact.id)
+      return { targets: ready ? [exact] : [], nextRotationIndex: params.rotationIndex }
+    }
+  }
+
+  const available = activeFb.filter((a) => !params.isBusy(a.id) && !params.isWatching(a.id))
+  if (available.length === 0) return { targets: [], nextRotationIndex: params.rotationIndex }
+
+  const start = ((params.rotationIndex % available.length) + available.length) % available.length
+  const targets = [...available.slice(start), ...available.slice(0, start)]
+  return { targets, nextRotationIndex: (start + 1) % available.length }
+}
+
 export class AiMessengerService {
   private replyRunning = false
   private replyBusy = false
@@ -422,7 +485,28 @@ export class AiMessengerService {
     this.replyBusy = true
     this.pushEvent('ai:status', this.getStatus())
     try {
-      await this.runInboxReplyCycle()
+      const { targets, nextRotationIndex } = pickReplyAccountsForCycle({
+        accounts: this.store.getAiAccounts(),
+        replyAccountId: config.replyAccountId,
+        rotationIndex: this.replyRotationIndex,
+        isBusy: (id) => this.isProfileBusy(id),
+        isWatching: (id) => this.watchService.isWatching(id),
+      })
+      this.replyRotationIndex = nextRotationIndex
+
+      if (targets.length === 0) {
+        this.log('⏳ Chưa có tài khoản chính rảnh để kiểm tra Messenger lúc này, chờ lượt sau...')
+      } else {
+        for (let idx = 0; idx < targets.length; idx++) {
+          if (!this.replyRunning) break
+          const target = targets[idx]
+          if (this.isProfileBusy(target.id) || this.watchService.isWatching(target.id)) continue
+          await this.runInboxReplyCycle(false, target.id)
+          if (idx < targets.length - 1 && this.replyRunning) {
+            await sleep(randomInt(15_000, 30_000))
+          }
+        }
+      }
     } catch (err: any) {
       this.log(`⚠️ Lỗi luồng Trực Messenger: ${err?.message || err}`)
     } finally {
@@ -617,6 +701,7 @@ export class AiMessengerService {
     const session = await this.createManagedSession(account.id)
     if (!session) return 0
     const { context, page } = session
+    let isCheckpoint = false
 
     try {
       this.log(`💬 [${account.displayName || account.username}] Đang kiểm tra tin nhắn Messenger mới đến...`)
@@ -625,6 +710,7 @@ export class AiMessengerService {
       await recoverMessengerHistory(page, account.messengerPin)
 
       if (await checkLoginScreen(page)) {
+        isCheckpoint = true
         this.log(`🚨 Tài khoản ${account.username} hết phiên đăng nhập -> đánh dấu CHECKPOINT`)
         this.store.updateAccountStatus(account.id, 'CHECKPOINT')
         return 0
@@ -785,7 +871,7 @@ export class AiMessengerService {
             .join(' | ') || lastMsg.text
         if (lastMsg.sender === 'me') continue
 
-        const sig = createHash('sha1').update(`${threadKey}|${lastMsg.text}`).digest('hex').slice(0, 16)
+        const sig = buildReplyMessageSignature(threadKey, textMessages)
         if (repliedSigs.has(sig)) continue
 
         const learnedInsights = this.store.getAiLearnedInsights()
@@ -938,6 +1024,12 @@ export class AiMessengerService {
       }
       return unreadThreads.length
     } finally {
+      if (!isCheckpoint && !page.isClosed()) {
+        const latestCookies = await context.cookies().catch(() => [])
+        if (latestCookies.length > 0) {
+          this.store.updateAccountCookie(account.id, JSON.stringify(latestCookies))
+        }
+      }
       await context.close().catch(() => {})
     }
   }
