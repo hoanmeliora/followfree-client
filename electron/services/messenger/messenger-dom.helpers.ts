@@ -8,6 +8,61 @@ export interface SidebarThreadPreview {
   preview: string
 }
 
+const SIDEBAR_NOISE_LINE =
+  /^(đoạn chat|chats?|chưa đọc|unread|tin nhắn chưa đọc\s*:?|unread messages?\s*:?|đang hoạt động|active now|tin nhắn mới|·)$/i
+
+const SIDEBAR_TIMESTAMP_LINE =
+  /^(?:\d+\s*(?:giây|phút|giờ|ngày|tuần|tháng|năm|s|m|h|d|w|y)|vừa xong|just now|hôm qua|yesterday|\d{1,2}:\d{2}(?:\s*(?:am|pm|sa|ch))?)$/i
+
+const SIDEBAR_INLINE_NOISE_PREFIX = /^(?:tin nhắn chưa đọc|unread messages?)\s*:\s*/i
+
+/**
+ * Returns true if a Messenger sidebar preview does NOT represent a new candidate message
+ * (e.g. our own outgoing "Bạn:" / "You:", friend-connection notices, or message reactions).
+ */
+export function isOutgoingPreviewText(text: string): boolean {
+  const clean = (text || '').replace(SIDEBAR_INLINE_NOISE_PREFIX, '').trim()
+  if (!clean) return false
+  return (
+    /(?:^|•\s*)(?:bạn|you)\s*:/i.test(clean) ||
+    /(?:^|•\s*)(?:bạn đã gửi|you sent|bạn đã bày tỏ cảm xúc|you reacted|bạn đã gọi|you called)\b/i.test(clean) ||
+    /các bạn hiện đã kết nối trên messenger|you(?:'re| are) now connected on messenger/i.test(clean) ||
+    /(?:đã bày tỏ cảm xúc|reacted\b).*(?:tin nhắn của bạn|your message)/i.test(clean) ||
+    /^(?:đã bỏ cảm xúc|removed a reaction)\b/i.test(clean)
+  )
+}
+
+/**
+ * Parses raw sidebar row lines from Facebook Messenger into a clean candidate name,
+ * clean preview snippet (stripping hidden accessibility prefixes like "Tin nhắn chưa đọc:"
+ * and relative timestamps like "2 phút"), and whether the preview should be ignored.
+ */
+export function parseSidebarThreadPreview(
+  rawLines: string[],
+  avatarAlt = '',
+): { label: string; preview: string; isOutgoing: boolean } {
+  const cleanedLines = rawLines
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !SIDEBAR_NOISE_LINE.test(line))
+    .map((line) => line.replace(SIDEBAR_INLINE_NOISE_PREFIX, '').trim())
+    .filter((line) => line.length > 0 && !SIDEBAR_NOISE_LINE.test(line))
+
+  const cleanAvatarAlt = avatarAlt.trim()
+  const label =
+    (cleanedLines[0] && !SIDEBAR_NOISE_LINE.test(cleanedLines[0]) ? cleanedLines[0] : '') ||
+    (cleanAvatarAlt && !SIDEBAR_NOISE_LINE.test(cleanAvatarAlt) ? cleanAvatarAlt : '') ||
+    'Ứng viên'
+
+  const previewLines = cleanedLines
+    .slice(1)
+    .filter((line) => !SIDEBAR_TIMESTAMP_LINE.test(line))
+    .slice(0, 2)
+  const preview = previewLines.join(' • ')
+  const isOutgoing = previewLines.some((l) => isOutgoingPreviewText(l)) || isOutgoingPreviewText(preview)
+
+  return { label, preview, isOutgoing }
+}
+
 export interface ActiveChatPanelData {
   candidateName: string
   presenceStatus: string
@@ -157,14 +212,19 @@ export async function scanUnreadSidebarThreads(
   inUnreadTab: boolean,
   allowClickFallback = false,
 ): Promise<SidebarThreadPreview[]> {
-  const unreadThreads = await page
+  const rawThreads = await page
     .evaluate((isInUnreadTab: boolean) => {
-      const results: Array<{ href: string; label: string; preview: string }> = []
+      const results: Array<{
+        href: string
+        rawLines: string[]
+        avatarAlt: string
+        hasUnreadSignal: boolean
+        seenIndex: number
+      }> = []
       const links = Array.from(
         document.querySelectorAll('a[href*="/messages/t/"], a[href*="/messages/e2ee/t/"]'),
       ) as HTMLAnchorElement[]
       let seenIndex = 0
-      const ignoreLabel = /^(đoạn chat|chats?|chưa đọc|unread|đang hoạt động|active now|tin nhắn mới|·)$/i
 
       for (const a of links) {
         if (a.closest('div[role="main"]')) continue
@@ -177,23 +237,15 @@ export async function scanUnreadSidebarThreads(
 
         const row = a.closest('[role="row"]') || a
         const rawText = (row as HTMLElement).innerText || a.innerText || ''
-        const lines = rawText
+        const rawLines = rawText
           .split('\n')
           .map((line) => line.trim())
-          .filter((line) => line.length > 0 && !ignoreLabel.test(line))
+          .filter(Boolean)
         const avatarAlt = (row.querySelector('img[alt]')?.getAttribute('alt') || '').trim()
-        const candidateLabel =
-          (lines[0] && !ignoreLabel.test(lines[0]) ? lines[0] : '') ||
-          (avatarAlt && !ignoreLabel.test(avatarAlt) ? avatarAlt : '') ||
-          'Ứng viên'
-        const preview = lines.slice(1, 3).join(' • ') || ''
 
         if (isInUnreadTab) {
-          results.push({
-            href,
-            label: candidateLabel,
-            preview: preview || 'Có tin nhắn mới',
-          })
+          results.push({ href, rawLines, avatarAlt, hasUnreadSignal: true, seenIndex })
+          seenIndex += 1
           continue
         }
 
@@ -231,54 +283,57 @@ export async function scanUnreadSidebarThreads(
           }
         }
 
-        const isOutgoingPreview = /^(bạn|you)\s*:/i.test(preview)
-        const isTopIncoming = seenIndex < 3 && preview.length > 0 && !isOutgoingPreview
+        const hasUnreadSignal = aria.includes('chưa đọc') || aria.includes('unread') || hasUnreadBadge || hasBoldOrDot
+        results.push({ href, rawLines, avatarAlt, hasUnreadSignal, seenIndex })
         seenIndex += 1
-
-        const isUnread =
-          aria.includes('chưa đọc') || aria.includes('unread') || hasUnreadBadge || hasBoldOrDot || isTopIncoming
-        if (isUnread) {
-          results.push({
-            href,
-            label: candidateLabel,
-            preview: preview || 'Có tin nhắn mới',
-          })
-        }
       }
-      const unique = new Map<string, { href: string; label: string; preview: string }>()
-      for (const r of results) if (!unique.has(r.href)) unique.set(r.href, r)
-      return Array.from(unique.values())
+      return results
     }, inUnreadTab)
-    .catch(() => [] as SidebarThreadPreview[])
+    .catch(() => [] as Array<{ href: string; rawLines: string[]; avatarAlt: string; hasUnreadSignal: boolean; seenIndex: number }>)
+
+  const unique = new Map<string, SidebarThreadPreview>()
+  for (const item of rawThreads) {
+    const parsed = parseSidebarThreadPreview(item.rawLines, item.avatarAlt)
+    // Bỏ qua các hội thoại mà tin nhắn mới nhất là do chính nick mình gửi ("Bạn: ..." / "You: ...")
+    if (parsed.isOutgoing) continue
+    const isTopIncoming = !inUnreadTab && item.seenIndex < 3 && parsed.preview.length > 0
+    if (!inUnreadTab && !item.hasUnreadSignal && !isTopIncoming) continue
+    if (!unique.has(item.href)) {
+      unique.set(item.href, {
+        href: item.href,
+        label: parsed.label,
+        preview: parsed.preview || 'Có tin nhắn mới',
+      })
+    }
+  }
+  const unreadThreads = Array.from(unique.values())
 
   // Fallback nếu Facebook dùng click JS trên [role="row"] thay vì gắn URL đầy đủ vào thẻ <a>
   if (allowClickFallback && inUnreadTab && unreadThreads.length === 0) {
     const rowTexts = await page
       .evaluate(() => {
         const rows = Array.from(document.querySelectorAll('[role="row"], [role="listitem"]')) as HTMLElement[]
-        const out: Array<{ idx: number; label: string; preview: string }> = []
+        const out: Array<{ idx: number; rawLines: string[] }> = []
         for (let i = 0; i < rows.length; i++) {
           const r = rows[i]
           if (r.closest('div[role="main"]')) continue
           const rect = r.getBoundingClientRect()
           if (rect.left > window.innerWidth * 0.45 || rect.top < 110 || rect.height < 44 || rect.width < 120) continue
-          const lines = (r.innerText || '')
+          const rawLines = (r.innerText || '')
             .split('\n')
             .map((s) => s.trim())
             .filter(Boolean)
-          if (lines.length === 0) continue
-          out.push({
-            idx: i,
-            label: lines[0] || 'Ứng viên',
-            preview: lines.slice(1, 3).join(' • ') || 'Có tin nhắn mới',
-          })
-          if (out.length >= 4) break
+          if (rawLines.length === 0) continue
+          out.push({ idx: i, rawLines })
+          if (out.length >= 6) break
         }
         return out
       })
-      .catch(() => [] as Array<{ idx: number; label: string; preview: string }>)
+      .catch(() => [] as Array<{ idx: number; rawLines: string[] }>)
 
     for (const item of rowTexts) {
+      const parsed = parseSidebarThreadPreview(item.rawLines)
+      if (parsed.isOutgoing) continue
       await page
         .evaluate((idx: number) => {
           const rows = Array.from(document.querySelectorAll('[role="row"], [role="listitem"]')) as HTMLElement[]
@@ -292,7 +347,8 @@ export async function scanUnreadSidebarThreads(
       await sleep(1800)
       const currentUrl = page.url().split('?')[0]
       if (/\/messages\/(?:e2ee\/)?t\/[a-zA-Z0-9._-]+/i.test(currentUrl)) {
-        unreadThreads.push({ href: currentUrl, label: item.label, preview: item.preview })
+        unreadThreads.push({ href: currentUrl, label: parsed.label, preview: parsed.preview || 'Có tin nhắn mới' })
+        if (unreadThreads.length >= 4) break
       }
     }
   }

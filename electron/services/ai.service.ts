@@ -99,13 +99,22 @@ export function humanizeVietnameseMessengerText(raw: string): string {
     .trim()
 }
 
-/** Sanitizes and validates first-touch outreach text (blocks URLs/phone numbers & abnormal lengths). */
+/**
+ * Sanitizes and validates first-touch outreach text:
+ * - Blocks URLs/phone numbers & abnormal lengths.
+ * - Requires a polite Vietnamese greeting at the start ("Chào...", "Em chào...", "Dạ chào...").
+ * - Rejects blunt teen abbreviations ("lm", "kh", "ko", "k", "dc", "đc", "ntn").
+ */
 export function sanitizeOutreachMessage(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
   const cleaned = humanizeVietnameseMessengerText(raw)
   if (cleaned.length < 10 || cleaned.length > 240) return undefined
   // Chặn gửi link hoặc SĐT ở tin nhắn mở lời đầu tiên để tránh dính spam tin nhắn chờ Facebook
   if (/https?:\/\/|www\.|zalo\.me|\b0\d{8,10}\b/i.test(cleaned)) return undefined
+  // Bắt buộc mở đầu bằng lời chào lịch sự trước khi hỏi
+  if (!/^(?:dạ\s+)?(?:em\s+)?chào\b/i.test(cleaned)) return undefined
+  // Chặn viết tắt cộc lủn / thiếu lịch sự
+  if (/(?<!\p{L})(?:lm|kh|ko|k|dc|đc|ntn)(?!\p{L})/iu.test(cleaned)) return undefined
   return cleaned
 }
 
@@ -596,10 +605,10 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
     if (regionScope === 'remote_province') {
       const remotePool = [
         'Em chào {xung_ho} ạ, không biết {xung_ho} có xuống Đồng Văn Hà Nam làm được không? Bên em đang có cty thưởng cao, miễn phí ký túc điều hòa với xe đưa đón đi làm luôn ý.',
-        '{xung_ho} ơi, mình tìm việc quanh nhà hay có đi làm ở KCN Đồng Văn Hà Nam được không ạ? Chỗ em hỗ trợ ký túc miễn phí với xe đưa đón đi làm luôn nha.',
+        'Chào {xung_ho} nha, mình tìm việc quanh nhà hay có đi làm ở KCN Đồng Văn Hà Nam được không ạ? Chỗ em hỗ trợ ký túc miễn phí với xe đưa đón đi làm luôn nha.',
         'Chào {xung_ho} nha, bên em ở Đồng Văn Hà Nam đang có đợt cty tuyển thưởng cao, có chỗ ở với xe đưa đón đi làm, không biết {xung_ho} có đi xa được không ạ?',
         'Dạ em chào {xung_ho}, nếu mình đi làm ở Đồng Văn Hà Nam được thì nhắn em nhé, bên em hỗ trợ sẵn chỗ ở với xe đưa đón đi làm luôn ạ.',
-        'Chào {xung_ho}, em thấy {xung_ho} đang tìm việc, không biết mình có định xuống Đồng Văn Hà Nam làm không ạ? Bên em có cty miễn phí ký túc với xe đưa đón đi làm luôn.',
+        'Em chào {xung_ho}, em thấy {xung_ho} đang tìm việc, không biết mình có định xuống Đồng Văn Hà Nam làm không ạ? Bên em có cty miễn phí ký túc với xe đưa đón đi làm luôn.',
       ]
       const chosenRemote = remotePool[Math.floor(Math.random() * remotePool.length)]
       return chosenRemote.replace(/\{xung_ho\}/g, pronoun).replace(/\{ten\}/g, cleanName)
@@ -608,10 +617,10 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
     if (regionScope === 'local_hanam') {
       const localHaNamPool = [
         'Em chào {xung_ho}, ở Đồng Văn bên em đang có mấy cty tuyển thưởng cao, cả chính thức lẫn thời vụ, {xung_ho} muốn làm ca ngày hay đi ca ạ?',
-        '{xung_ho} ơi, mình đang tìm việc chính thức hay thời vụ ở Đồng Văn thế ạ? Bên em có mấy cty thưởng tốt với có xe đưa đón đi làm luôn nha.',
+        'Chào {xung_ho} ạ, mình đang tìm việc chính thức hay thời vụ ở Đồng Văn thế ạ? Bên em có mấy cty thưởng tốt với có xe đưa đón đi làm luôn nha.',
         'Chào {xung_ho} nha, ở Đồng Văn bên em nhiều cty hành chính làm ngồi với cty xoay ca thưởng cao lắm, {xung_ho} đang muốn tìm việc kiểu nào ạ?',
         'Dạ em chào {xung_ho}, bên em đang tuyển nhiều cty ở Đồng Văn, có cty thưởng rất cao luôn, {xung_ho} đã chọn được chỗ làm ưng ý chưa ạ?',
-        'Chào {xung_ho}, không biết {xung_ho} đang tìm việc hành chính đi làm luôn hay muốn vào cty chính thức thưởng cao ở Đồng Văn ạ?',
+        'Em chào {xung_ho}, không biết {xung_ho} đang tìm việc hành chính đi làm luôn hay muốn vào cty chính thức thưởng cao ở Đồng Văn ạ?',
       ]
       const chosenLocal = localHaNamPool[Math.floor(Math.random() * localHaNamPool.length)]
       return chosenLocal.replace(/\{xung_ho\}/g, pronoun).replace(/\{ten\}/g, cleanName)
@@ -619,22 +628,25 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
 
     const extraNaturalPool = [
       'Em chào {xung_ho}, em thấy {xung_ho} đang tìm việc, không biết mình đang muốn làm quanh khu vực nào ạ?',
-      '{xung_ho} ơi, mình đang tìm việc làm ca ngày hay đi ca thế ạ?',
+      'Em chào {xung_ho} nha, mình đang tìm việc làm ca ngày hay đi ca thế ạ?',
       'Em chào {xung_ho} nha, mình đã tìm được chỗ làm ưng ý chưa ạ?',
       'Dạ em chào {xung_ho}, {xung_ho} đang cần tìm việc đi làm luôn ở khu vực nào thế ạ?',
       'Chào {xung_ho} nha, không biết mình đang muốn làm thời vụ hay vào chính thức lâu dài ạ?',
       'Em chào {xung_ho}, hiện mình đang ở gần khu vực nào để em xem có cty nào hợp nhất ạ?',
-      '{xung_ho} ơi, bên em có mấy cty đi làm ngay, mình đang tìm công việc kiểu gì thế ạ?',
+      'Dạ em chào {xung_ho}, bên em có mấy cty đi làm ngay, mình đang tìm công việc kiểu gì thế ạ?',
       'Dạ chào {xung_ho}, mình đang tìm việc quanh đâu thế ạ?',
       'Chào {xung_ho}, em thấy mình đang tìm việc, không biết {xung_ho} muốn làm giờ hành chính hay đi ca ạ?',
       'Em chào {xung_ho} nhé, mình đã chọn được chỗ làm phù hợp chưa ạ?',
     ]
-    const configuredPool =
+    const rawConfiguredPool =
       pronoun === 'anh'
         ? (config.outreachMaleGreetings || []).map((s) => s.trim()).filter(Boolean)
         : pronoun === 'chị'
           ? (config.outreachFemaleGreetings || []).map((s) => s.trim()).filter(Boolean)
           : []
+    const configuredPool = rawConfiguredPool.filter((tpl) =>
+      Boolean(sanitizeOutreachMessage(tpl.replace(/\{xung_ho\}/g, pronoun).replace(/\{ten\}/g, cleanName))),
+    )
     const combinedPool = Array.from(new Set([...configuredPool, ...extraNaturalPool]))
     const chosen = combinedPool[Math.floor(Math.random() * combinedPool.length)]
     return chosen.replace(/\{xung_ho\}/g, pronoun).replace(/\{ten\}/g, cleanName)
@@ -646,11 +658,11 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
 
   private pickOpeningStyleHint(): string {
     const styles = [
-      'Mở đầu gọn bằng "Chào anh/chị," rồi đi thẳng vào ý bài họ đăng',
-      'Mở đầu thân mật bằng "Anh/chị ơi," hỏi nhẹ nhu cầu hoặc khu vực làm việc',
-      'Mở đầu lịch sự bằng "Em chào anh/chị," hỏi xem đã tìm được việc ưng ý chưa',
-      'Mở đầu tự nhiên bằng "Dạ chào anh/chị," nhắc nhẹ chi tiết họ quan tâm (ca làm / khu vực / loại việc)',
-      'Mở đầu ngắn gọn hỏi thẳng họ đang tìm việc ca ngày hay đi ca ở khu vực gần đó',
+      'Bắt buộc mở đầu bằng lời chào "Chào anh/chị," rồi mới hỏi nhẹ bám theo ý bài họ đăng',
+      'Bắt buộc mở đầu bằng lời chào "Em chào anh/chị nha," rồi mới hỏi nhẹ nhu cầu hoặc khu vực làm việc',
+      'Bắt buộc mở đầu bằng lời chào "Em chào anh/chị," rồi mới hỏi xem đã tìm được việc ưng ý chưa',
+      'Bắt buộc mở đầu bằng lời chào "Dạ chào anh/chị," rồi mới nhắc nhẹ chi tiết họ quan tâm (ca làm / khu vực / loại việc)',
+      'Bắt buộc mở đầu bằng lời chào "Dạ em chào anh/chị," rồi mới hỏi nhẹ xem họ muốn làm ca ngày hay đi ca',
     ]
     return styles[Math.floor(Math.random() * styles.length)]
   }
@@ -699,7 +711,7 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
       ...(config.outreachFemaleGreetings || []).slice(0, 2),
     ]
       .map((s) => s.trim())
-      .filter(Boolean)
+      .filter((s) => Boolean(s && sanitizeOutreachMessage(s.replace(/\{xung_ho\}/g, 'anh').replace(/\{ten\}/g, 'bạn'))))
       .join(' | ')
 
     if (introOnly) {
@@ -714,6 +726,7 @@ Nhiệm vụ gồm 3 bước:
    - Độ dài 14–32 từ, tối đa 1–2 câu ngắn, kết thúc bằng 1 câu hỏi dễ trả lời.
    - Phong cách gợi ý lượt này: ${styleHint}.
    - QUY TẮC TẨY MÙI AI & CHỐNG SPAM BẮT BUỘC:
+     * BẮT BUỘC phải CHÀO TRƯỚC rồi mới hỏi (mở đầu bằng "Em chào anh/chị...", "Dạ em chào anh/chị...", "Chào anh/chị nha..."). TUYỆT ĐỐI KHÔNG nhảy thẳng vào hỏi cộc lốc kiểu "chị đang tìm việc đúng không ạ" khi chưa chào, KHÔNG dùng viết tắt thiếu lịch sự ("lm", "kh", "ko", "dc", "đc"), và KHÔNG copy lặp nguyên 1 câu giống hệt nhau cho nhiều người.
      * TUYỆT ĐỐI KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG viết hoa toàn bộ (MIỄN PHÍ), KHÔNG dùng ngoặc đơn giải thích dài kiểu văn bản.
      * TUYỆT ĐỐI KHÔNG gửi danh sách công việc dài, KHÔNG kèm số điện thoại/Zalo/link, KHÔNG lặp 2 chữ "ạ" trong cùng 1 câu ngắn, KHÔNG dùng giọng tổng đài/quảng cáo ("Kính chào quý ứng viên", "Cơ hội hấp dẫn", "Đáp ứng điều kiện", "Tuyệt đối miễn phí 100%").
      * Dùng ngôn ngữ đời thường mềm mại của nữ HR miền Bắc ("dạ", "anh ơi / chị ơi", "nhé / nha", "luôn ạ", "cty"), viết khác biệt tự nhiên mỗi lần.${config.systemPrompt?.trim() ? `\n   - Ghi chú phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
@@ -724,7 +737,7 @@ Nhiệm vụ gồm 3 bước:
 - Nhóm Facebook nguồn: ${cleanGroup || '(Chưa rõ tên nhóm)'}
 - Khu vực & công việc bên mình đang tuyển (chỉ dùng để bám lợi thế và nhu cầu, KHÔNG gửi bảng chi tiết ở tin đầu):
 ${outreachJobSummary || '(Chưa nạp danh sách công việc)'}
-${learnedText ? `- Kinh nghiệm đã tự học từ thực tế (áp dụng khéo léo):\n${learnedText}\n` : ''}${sampleStyle ? `- Giọng văn tham khảo của Chủ: ${sampleStyle}` : ''}
+${learnedText ? `- Kinh nghiệm đã tự học từ thực tế (áp dụng khéo léo):\n${learnedText}\n` : ''}${sampleStyle ? `- Giọng văn tham khảo của Chủ (chỉ tham khảo nhẹ, KHÔNG copy lặp nguyên xi, vẫn BẮT BUỘC chào trước rồi mới hỏi và không viết tắt lm/kh): ${sampleStyle}` : ''}
 
 ỨNG VIÊN CẦN THẨM ĐỊNH:
 - Tên: ${cleanName}
@@ -768,7 +781,7 @@ ${learnedText ? `- Kinh nghiệm đã tự học từ thực tế (áp dụng kh
 Nhiệm vụ gồm 3 bước:
 1. Kiểm tra xem tác giả "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM thật sự hay không (loại trừ HR tuyển dụng, cò việc làm, shop bán hàng, quảng cáo, tin rác).
 2. Xác định xưng hô tự nhiên nhất: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ). Luôn xưng "em".
-3. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc khớp nhất trong danh sách (nếu bài đăng nhắc bằng cấp, ngoại ngữ hoặc vị trí quản lý/chuyên môn/văn phòng như Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh, Trợ lý... thì tuyệt đối KHÔNG gọi là làm công nhân; nếu là công nhân phổ thông thì ưu tiên các công việc [ƯU TIÊN] ở đầu danh sách nếu hợp, còn bài đăng có yêu cầu riêng thì chọn đúng cty khớp nhất) và viết 1 tin nhắn mở lời tự nhiên như bạn nữ nhắn điện thoại thật, ngắn gọn (18–36 từ). ${regionGuidance} ${styleHint}, KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG ngoặc đơn giải thích dài, KHÔNG kèm SĐT/link, KHÔNG lặp 2 chữ "ạ" trong 1 câu, kết thúc bằng 1 câu hỏi nhẹ nhàng.${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
+3. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc khớp nhất trong danh sách (nếu bài đăng nhắc bằng cấp, ngoại ngữ hoặc vị trí quản lý/chuyên môn/văn phòng như Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh, Trợ lý... thì tuyệt đối KHÔNG gọi là làm công nhân; nếu là công nhân phổ thông thì ưu tiên các công việc [ƯU TIÊN] ở đầu danh sách nếu hợp, còn bài đăng có yêu cầu riêng thì chọn đúng cty khớp nhất) và viết 1 tin nhắn mở lời tự nhiên như bạn nữ nhắn điện thoại thật, ngắn gọn (18–36 từ), BẮT BUỘC chào trước rồi mới hỏi (vd "Em chào anh/chị..."), KHÔNG viết tắt cụt lủn ("lm", "kh", "ko", "dc"), KHÔNG lặp cùng 1 mẫu cho mọi người. ${regionGuidance} ${styleHint}, KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG ngoặc đơn giải thích dài, KHÔNG kèm SĐT/link, KHÔNG lặp 2 chữ "ạ" trong 1 câu, kết thúc bằng 1 câu hỏi nhẹ nhàng.${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
       '\n\nCHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):\n{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn", "message": "nội dung tin nhắn nếu isJobSeeker=true, rỗng nếu false"}'
 
     const userPrompt = `DANH SÁCH CÔNG VIỆC HIỆN CÓ:

@@ -15,6 +15,7 @@ import {
   checkLoginScreen,
   countUnreadMessengerBadges,
   detectOwnFacebookName,
+  isOutgoingPreviewText,
   readActiveChatPanel,
   recoverMessengerHistory,
   scanUnreadSidebarThreads,
@@ -673,17 +674,24 @@ export class AiMessengerService {
             messages: normalizedMsgs.slice(-25),
           })
           this.pushEvent('ai:data_updated', {})
-          await this.telegramBridge?.syncThreadMessages({
-            threadKey,
-            threadUrl: thread.href,
-            candidateProfileUrl: convo.profileUrl,
-            presenceStatus: convo.presenceStatus,
-            accountId: account.id,
-            accountLabel,
-            candidateName: convo.candidateName,
-            messages: normalizedMsgs.slice(-15),
-          })
-        } else {
+          if (latestMsg.sender === 'them') {
+            await this.telegramBridge?.syncThreadMessages({
+              threadKey,
+              threadUrl: thread.href,
+              candidateProfileUrl: convo.profileUrl,
+              presenceStatus: convo.presenceStatus,
+              accountId: account.id,
+              accountLabel,
+              candidateName: convo.candidateName,
+              messages: normalizedMsgs.slice(-15),
+            })
+          }
+        } else if (!isOutgoingPreviewText(thread.preview)) {
+          if (thread.href.includes('/e2ee/') && !account.messengerPin?.trim()) {
+            this.log(
+              `🔐 [${accountLabel}] Đoạn chat "${convo.candidateName || thread.label}" đang mã hóa đầu cuối (E2EE) nhưng nick chưa điền mã PIN 6 số -> hãy nhập PIN Messenger 6 số cho nick này trong tab Trợ lý AI để đọc đủ tin nhắn & tự tư vấn!`,
+            )
+          }
           await this.telegramBridge?.syncThreadMessages({
             threadKey,
             threadUrl: thread.href,

@@ -14,6 +14,10 @@ const {
   getTodayVietnamDateLabel,
 } = require('../dist-electron/services/ai.service.js')
 const { normalizeThreadKey } = require('../dist-electron/services/messenger/human-browser.utils.js')
+const {
+  parseSidebarThreadPreview,
+  isOutgoingPreviewText,
+} = require('../dist-electron/services/messenger/messenger-dom.helpers.js')
 const { normalizeFacebookProfileLink } = require('../dist-electron/services/store.service.js')
 
 test('detectRegionScope classifies Ha Nam, remote provinces, and unknown regions accurately', () => {
@@ -51,6 +55,11 @@ test('sanitizeOutreachMessage blocks links/phones and enforces clean length boun
     'Chào anh, bên em ở Đồng Văn, đang tuyển ạ',
   )
   assert.equal(sanitizeOutreachMessage('a'.repeat(245)), undefined)
+  // Must start with a polite greeting and must not contain blunt abbreviations
+  assert.equal(sanitizeOutreachMessage('chị đang cần tìm việc lm đúng kh ạ'), undefined)
+  assert.equal(sanitizeOutreachMessage('Chị đang tìm việc làm ở khu vực nào ạ?'), undefined)
+  assert.equal(sanitizeOutreachMessage('Em chào chị, chị đang tìm việc lm đúng không ạ?'), undefined)
+  assert.equal(sanitizeOutreachMessage('Dạ em chào chị ạ, không biết chị đang tìm việc quanh đâu thế ạ?'), 'Dạ em chào chị ạ, không biết chị đang tìm việc quanh đâu thế ạ?')
 })
 
 test('extractVietnamesePhones extracts mobile numbers and ignores salaries, years, dates, and FB IDs', () => {
@@ -117,4 +126,44 @@ test('initial-faqs.json seed file is emitted and contains 12 expert KCN recruitm
     assert.equal(/[–—]/.test(item.answer), false)
     assert.equal(/tuyệt đối miễn phí 100%|thu nhập thực nhận|quý ứng viên/i.test(item.answer), false)
   }
+})
+
+test('parseSidebarThreadPreview strips unread accessibility labels and detects outgoing "Bạn:" previews', () => {
+  const outgoingCase = parseSidebarThreadPreview([
+    'Đồng P.Anh',
+    'Tin nhắn chưa đọc:',
+    'Bạn: chị đang cần tìm việc lm đúng kh ạ',
+  ])
+  assert.equal(outgoingCase.label, 'Đồng P.Anh')
+  assert.equal(outgoingCase.preview, 'Bạn: chị đang cần tìm việc lm đúng kh ạ')
+  assert.equal(outgoingCase.isOutgoing, true)
+  assert.equal(isOutgoingPreviewText('Tin nhắn chưa đọc: • Bạn: chị đang cần tìm việc lm đúng kh ạ'), true)
+
+  const incomingCase = parseSidebarThreadPreview([
+    'Minh Tuấn',
+    'Tin nhắn chưa đọc:',
+    'Em ở Nghệ An muốn xin việc Đồng Văn',
+    '2 phút',
+  ])
+  assert.equal(incomingCase.label, 'Minh Tuấn')
+  assert.equal(incomingCase.preview, 'Em ở Nghệ An muốn xin việc Đồng Văn')
+  assert.equal(incomingCase.isOutgoing, false)
+  assert.equal(isOutgoingPreviewText(incomingCase.preview), false)
+
+  const englishOutgoing = parseSidebarThreadPreview(['John Doe', 'Unread message:', 'You: Hi there'])
+  assert.equal(englishOutgoing.isOutgoing, true)
+
+  const connectedNotice = parseSidebarThreadPreview([
+    'Lan Anh',
+    'Các bạn hiện đã kết nối trên Messenger',
+    'Vừa xong',
+  ])
+  assert.equal(connectedNotice.isOutgoing, true)
+
+  const reactionNotice = parseSidebarThreadPreview([
+    'Huy Hoàng',
+    'Đã bày tỏ cảm xúc 👍 về tin nhắn của bạn',
+    '5 phút',
+  ])
+  assert.equal(reactionNotice.isOutgoing, true)
 })

@@ -5,6 +5,7 @@ import { humanClick, normalizeThreadKey, randomInt, sleep } from './human-browse
 import {
   checkLoginScreen,
   detectOwnFacebookName,
+  isOutgoingPreviewText,
   readActiveChatPanel,
   recoverMessengerHistory,
   scanUnreadSidebarThreads,
@@ -265,6 +266,12 @@ export class MessengerWatchService {
 
         const convo = await readActiveChatPanel(page, thread.label, false)
         const textMsgs = convo.messages.filter((m) => m.text.length > 0).map(({ sender, text }) => ({ sender, text }))
+        if (textMsgs.length > 0) {
+          const latestMsg = textMsgs[textMsgs.length - 1]
+          if (latestMsg?.sender !== 'them') continue
+        } else if (isOutgoingPreviewText(thread.preview)) {
+          continue
+        }
         const finalMsgs = textMsgs.length > 0 ? textMsgs : [{ sender: 'them' as const, text: thread.preview }]
         this.store.upsertAiInboxItem({
           threadKey,
