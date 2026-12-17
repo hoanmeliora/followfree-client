@@ -1,6 +1,6 @@
 import type { Page } from 'playwright'
 import type { SocialAccount, StoreService } from '../store.service'
-import { humanClick, humanType, randomInt, sleep } from './human-browser.utils'
+import { humanClick, humanClickPoint, humanType, randomInt, sleep } from './human-browser.utils'
 
 export interface SidebarThreadPreview {
   href: string
@@ -83,7 +83,7 @@ export async function checkLoginScreen(page: Page): Promise<boolean> {
 export async function recoverMessengerHistory(page: Page, pin?: string): Promise<void> {
   if (!pin?.trim()) return
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    await sleep(1200)
+    await sleep(randomInt(950, 1500))
     const dialog = page.locator('[role="dialog"]:visible').last()
     if ((await dialog.count().catch(() => 0)) === 0) continue
     const dialogText = await dialog.innerText().catch(() => '')
@@ -94,18 +94,28 @@ export async function recoverMessengerHistory(page: Page, pin?: string): Promise
     if (inputCount >= 6) {
       const digits = cleanPin.split('')
       for (let i = 0; i < Math.min(6, digits.length); i += 1) {
-        await inputs.nth(i).fill(digits[i]).catch(() => {})
+        const box = inputs.nth(i)
+        await humanClick(box).catch(() => {})
+        await sleep(randomInt(80, 180))
+        await page.keyboard.type(digits[i], { delay: randomInt(70, 160) }).catch(() => {})
       }
     } else if (inputCount > 0) {
-      await inputs.first().click().catch(() => {})
-      await page.keyboard.type(cleanPin, { delay: 80 }).catch(() => {})
+      await humanClick(inputs.first()).catch(() => {})
+      await sleep(randomInt(180, 360))
+      for (const d of cleanPin) {
+        await page.keyboard.type(d, { delay: randomInt(90, 210) }).catch(() => {})
+      }
     }
+    await sleep(randomInt(300, 650))
     const confirmButton = dialog
       .getByRole('button', { name: /tiếp tục|khôi phục|xác nhận|continue|restore|confirm|done/i })
       .last()
-    if (await confirmButton.isVisible().catch(() => false)) await confirmButton.click().catch(() => {})
-    else await page.keyboard.press('Enter').catch(() => {})
-    await sleep(4000)
+    if (await confirmButton.isVisible().catch(() => false)) {
+      await humanClick(confirmButton).catch(() => {})
+    } else {
+      await page.keyboard.press('Enter').catch(() => {})
+    }
+    await sleep(randomInt(3200, 4600))
     return
   }
 }
@@ -172,7 +182,7 @@ export async function detectOwnFacebookName(
     await page
       .goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 30000 })
       .catch(() => {})
-    await sleep(3000)
+    await sleep(randomInt(2400, 3600))
   }
 
   if (detected) {
@@ -182,7 +192,7 @@ export async function detectOwnFacebookName(
 }
 
 export async function switchToUnreadTab(page: Page, skipIfAlreadySelected = false): Promise<boolean> {
-  return page
+  const located = await page
     .evaluate((skipSelected: boolean) => {
       const candidates = Array.from(
         document.querySelectorAll('[role="button"], [role="tab"], button, a, span'),
@@ -197,14 +207,22 @@ export async function switchToUnreadTab(page: Page, skipIfAlreadySelected = fals
         if (skipSelected) {
           const pressed =
             target.getAttribute('aria-selected') === 'true' || target.getAttribute('aria-pressed') === 'true'
-          if (pressed) return true
+          if (pressed) return { alreadySelected: true, point: null as { x: number; y: number } | null }
         }
-        target.click()
-        return true
+        const tRect = target.getBoundingClientRect()
+        return {
+          alreadySelected: false,
+          point: { x: tRect.left + tRect.width * 0.5, y: tRect.top + tRect.height * 0.5 },
+        }
       }
-      return false
+      return { alreadySelected: false, point: null as { x: number; y: number } | null }
     }, skipIfAlreadySelected)
-    .catch(() => false)
+    .catch(() => ({ alreadySelected: false, point: null as { x: number; y: number } | null }))
+
+  if (located.alreadySelected) return true
+  if (!located.point) return false
+  await humanClickPoint(page, located.point.x, located.point.y)
+  return true
 }
 
 export async function scanUnreadSidebarThreads(
@@ -334,17 +352,21 @@ export async function scanUnreadSidebarThreads(
     for (const item of rowTexts) {
       const parsed = parseSidebarThreadPreview(item.rawLines)
       if (parsed.isOutgoing) continue
-      await page
+      const rowPoint = await page
         .evaluate((idx: number) => {
           const rows = Array.from(document.querySelectorAll('[role="row"], [role="listitem"]')) as HTMLElement[]
           const target = rows[idx]
-          if (target) {
-            const clickable = (target.querySelector('a, [role="link"], [role="button"]') as HTMLElement) || target
-            clickable.click()
-          }
+          if (!target) return null
+          const clickable = (target.querySelector('a, [role="link"], [role="button"]') as HTMLElement) || target
+          const rect = clickable.getBoundingClientRect()
+          if (rect.width < 10 || rect.height < 10) return null
+          return { x: rect.left + rect.width * 0.45, y: rect.top + rect.height * 0.5 }
         }, item.idx)
-        .catch(() => {})
-      await sleep(1800)
+        .catch(() => null)
+      if (rowPoint) {
+        await humanClickPoint(page, rowPoint.x, rowPoint.y)
+      }
+      await sleep(randomInt(1500, 2400))
       const currentUrl = page.url().split('?')[0]
       if (/\/messages\/(?:e2ee\/)?t\/[a-zA-Z0-9._-]+/i.test(currentUrl)) {
         unreadThreads.push({ href: currentUrl, label: parsed.label, preview: parsed.preview || 'Có tin nhắn mới' })
@@ -557,7 +579,7 @@ export async function typeAndSendReplyOnPage(
       const leftLink = page.locator(`a[href*="/t/${threadId}"]`).first()
       if (await leftLink.isVisible({ timeout: 1200 }).catch(() => false)) {
         await humanClick(leftLink)
-        await sleep(2000)
+        await sleep(randomInt(1600, 2500))
         await recoverMessengerHistory(page, account.messengerPin)
         await tryFindComposer(1200)
       }
@@ -568,9 +590,9 @@ export async function typeAndSendReplyOnPage(
       await page
         .waitForSelector('div[role="main"], div[role="textbox"][contenteditable="true"]', { timeout: 10000 })
         .catch(() => {})
-      await sleep(randomInt(2000, 3000))
+      await sleep(randomInt(1800, 2900))
       await recoverMessengerHistory(page, account.messengerPin)
-      await sleep(800)
+      await sleep(randomInt(650, 1200))
 
       if (await checkLoginScreen(page)) {
         deps.store.updateAccountStatus(account.id, 'CHECKPOINT')
@@ -585,17 +607,19 @@ export async function typeAndSendReplyOnPage(
         `🔎 [${account.displayName || account.username}] Vào /messages/t/ để mở đúng đoạn chat của "${item.candidateName}"...`,
       )
       await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 30000 })
-      await sleep(3500)
+      await sleep(randomInt(2800, 4200))
       await recoverMessengerHistory(page, account.messengerPin)
 
-      const clickedLeft = await page
+      const leftPoint = await page
         .evaluate(
           ({ tid, targetName }: { tid: string; targetName: string }) => {
             if (tid) {
               const byId = document.querySelector(`a[href*="/t/${tid}"]`) as HTMLElement | null
               if (byId && !byId.closest('div[role="main"]')) {
-                byId.click()
-                return true
+                const r = byId.getBoundingClientRect()
+                if (r.width > 10 && r.height > 10) {
+                  return { x: r.left + r.width * 0.45, y: r.top + r.height * 0.5 }
+                }
               }
             }
             const cleanTarget = targetName.trim().toLowerCase()
@@ -608,19 +632,22 @@ export async function typeAndSendReplyOnPage(
                 const txt = (r.innerText || '').toLowerCase()
                 if (txt.includes(cleanTarget)) {
                   const target = (r.querySelector('a') as HTMLElement) || r
-                  target.click()
-                  return true
+                  const tr = target.getBoundingClientRect()
+                  if (tr.width > 10 && tr.height > 10) {
+                    return { x: tr.left + tr.width * 0.45, y: tr.top + tr.height * 0.5 }
+                  }
                 }
               }
             }
-            return false
+            return null
           },
           { tid: threadId, targetName: item.candidateName },
         )
-        .catch(() => false)
+        .catch(() => null)
 
-      if (clickedLeft) {
-        await sleep(2500)
+      if (leftPoint) {
+        await humanClickPoint(page, leftPoint.x, leftPoint.y)
+        await sleep(randomInt(2000, 3100))
         await recoverMessengerHistory(page, account.messengerPin)
         await tryFindComposer(1500)
       }
@@ -629,12 +656,11 @@ export async function typeAndSendReplyOnPage(
         const searchInput = page
           .locator('input[type="search"], input[placeholder*="Tìm kiếm" i], input[placeholder*="Search" i]')
           .first()
-        if (await searchInput.isVisible({ timeout: 2000 }).catch(() => false)) {
-          await searchInput.click()
-          await sleep(300)
-          await searchInput.fill(item.candidateName)
-          await sleep(2200)
-          const clickedSearch = await page
+        if (await humanClick(searchInput)) {
+          await sleep(randomInt(260, 520))
+          await humanType(page, item.candidateName)
+          await sleep(randomInt(1800, 2800))
+          const searchOptPoint = await page
             .evaluate((targetName: string) => {
               const cleanTarget = targetName.trim().toLowerCase()
               const options = Array.from(
@@ -643,15 +669,18 @@ export async function typeAndSendReplyOnPage(
               for (const opt of options) {
                 const txt = (opt.innerText || '').toLowerCase()
                 if (txt.includes(cleanTarget)) {
-                  opt.click()
-                  return true
+                  const r = opt.getBoundingClientRect()
+                  if (r.width > 10 && r.height > 10) {
+                    return { x: r.left + r.width * 0.45, y: r.top + r.height * 0.5 }
+                  }
                 }
               }
-              return false
+              return null
             }, item.candidateName)
-            .catch(() => false)
-          if (clickedSearch) {
-            await sleep(2500)
+            .catch(() => null)
+          if (searchOptPoint) {
+            await humanClickPoint(page, searchOptPoint.x, searchOptPoint.y)
+            await sleep(randomInt(2000, 3000))
             await recoverMessengerHistory(page, account.messengerPin)
             await tryFindComposer(1500)
           }

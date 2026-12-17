@@ -5,6 +5,7 @@ import { StoreService, type SocialAccount } from './store.service'
 import type { TelegramBridgeService } from './telegram-bridge.service'
 import {
   humanClick,
+  humanReadDelay,
   humanType,
   isWithinConfiguredHours,
   normalizeThreadKey,
@@ -588,7 +589,7 @@ export class AiMessengerService {
     try {
       this.log(`💬 [${account.displayName || account.username}] Đang kiểm tra tin nhắn Messenger mới đến...`)
       await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 35000 })
-      await sleep(4000)
+      await sleep(randomInt(3200, 4800))
       await recoverMessengerHistory(page, account.messengerPin)
 
       if (await checkLoginScreen(page)) {
@@ -603,7 +604,7 @@ export class AiMessengerService {
       const switchedToUnreadTab = await switchToUnreadTab(page, false)
       if (switchedToUnreadTab) {
         this.log(`🔎 [${accountLabel}] Đã chuyển sang tab "Chưa đọc" để kiểm tra tin nhắn mới.`)
-        await sleep(2500)
+        await sleep(randomInt(1900, 3100))
       }
 
       const unreadThreads = await scanUnreadSidebarThreads(page, switchedToUnreadTab, true)
@@ -632,18 +633,31 @@ export class AiMessengerService {
       const repliedSigs = new Set(this.store.getAiRepliedSignatures())
       const faqItems = this.store.getAiFaqItems()
 
+      let sentAnyInCycle = false
       for (const thread of threadsToProcess) {
         if ((!this.replyRunning && !forceManualCheck) || page.isClosed()) break
         const threadKey = normalizeThreadKey(thread.href)
 
-        await page.goto(thread.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
+        // Ưu tiên di chuột bấm trực tiếp vào cuộc trò chuyện ở cột trái (giống người thật, không reload cả trang)
+        const tidMatch = thread.href.match(/\/messages\/(?:e2ee\/)?t\/([a-zA-Z0-9._-]+)/i)
+        const tid = tidMatch?.[1] || ''
+        let clickedSidebar = false
+        if (tid && page.url().includes('/messages/')) {
+          const sidebarLink = page.locator(`a[href*="/t/${tid}"]`).first()
+          if (await sidebarLink.isVisible({ timeout: 1500 }).catch(() => false)) {
+            clickedSidebar = await humanClick(sidebarLink)
+          }
+        }
+        if (!clickedSidebar) {
+          await page.goto(thread.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
+        }
         await page.waitForSelector('div[role="main"]', { timeout: 8000 }).catch(() => {})
-        await sleep(2500)
+        await sleep(randomInt(1900, 3100))
         await recoverMessengerHistory(page, account.messengerPin)
         await page
           .waitForSelector('div[role="main"] div[role="row"], div[role="textbox"][contenteditable="true"]', { timeout: 6000 })
           .catch(() => {})
-        await sleep(1000)
+        await sleep(randomInt(850, 1500))
 
         const convo = await readActiveChatPanel(page, thread.label, true)
         const normalizedMsgs = convo.messages
@@ -807,13 +821,16 @@ export class AiMessengerService {
             const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
             if (await inputBox.isVisible({ timeout: 2500 }).catch(() => false)) {
               const holdMsg = latestConfig.pauseReplyMessage.trim()
-              await inputBox.click()
-              await sleep(400)
-              await page.keyboard.type(holdMsg, { delay: 20 })
-              await sleep(400)
-              await page.keyboard.press('Enter')
-              await sleep(1000)
-              this.store.recordAiSentText(threadKey, holdMsg)
+              await humanReadDelay(lastMsg.text.length)
+              if (await humanClick(inputBox)) {
+                await sleep(randomInt(320, 680))
+                await humanType(page, holdMsg)
+                await sleep(randomInt(420, 820))
+                await page.keyboard.press('Enter')
+                await sleep(randomInt(1300, 2200))
+                this.store.recordAiSentText(threadKey, holdMsg)
+                sentAnyInCycle = true
+              }
             }
           }
 
@@ -840,46 +857,52 @@ export class AiMessengerService {
 
         const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
         if (await inputBox.isVisible({ timeout: 3000 }).catch(() => false)) {
-          await humanClick(inputBox)
-          await sleep(randomInt(400, 800))
-          await humanType(page, aiReply.reply)
-          await sleep(randomInt(450, 900))
-          await page.keyboard.press('Enter')
-          await sleep(randomInt(1200, 2000))
-          this.store.recordAiSentText(threadKey, aiReply.reply)
-          this.store.addAiRepliedSignature(sig)
-          repliedSigs.add(sig)
-          if (aiReply.suggestedStage === 'rejected') {
-            this.store.pauseAiThread({
+          await humanReadDelay(lastMsg.text.length)
+          if (await humanClick(inputBox)) {
+            await sleep(randomInt(400, 850))
+            await humanType(page, aiReply.reply)
+            await sleep(randomInt(480, 960))
+            await page.keyboard.press('Enter')
+            await sleep(randomInt(1600, 2900))
+            sentAnyInCycle = true
+            this.store.recordAiSentText(threadKey, aiReply.reply)
+            this.store.addAiRepliedSignature(sig)
+            repliedSigs.add(sig)
+            if (aiReply.suggestedStage === 'rejected') {
+              this.store.pauseAiThread({
+                threadKey,
+                threadUrl: thread.href,
+                candidateName: convo.candidateName,
+                reason: 'hard_question',
+              })
+            }
+            this.store.upsertAiInboxItem({
               threadKey,
               threadUrl: thread.href,
+              accountId: account.id,
+              accountUsername: accountLabel,
               candidateName: convo.candidateName,
-              reason: 'hard_question',
+              lastMessage: lastCandidateSnippet,
+              status: 'ai_replied',
+              updatedAt: Date.now(),
+              messages: [...textMessages.slice(-24), { sender: 'me', text: aiReply.reply }],
             })
+            this.pushEvent('ai:data_updated', {})
+            await this.telegramBridge?.syncThreadMessages({
+              threadKey,
+              threadUrl: thread.href,
+              accountId: account.id,
+              accountLabel,
+              candidateName: convo.candidateName,
+              messages: [...textMessages.slice(-10), { sender: 'me', text: aiReply.reply }],
+              suggestedStage: aiReply.suggestedStage,
+            })
+            this.log(`✅ AI đã trả lời "${convo.candidateName}": "${aiReply.reply}"`)
           }
-          this.store.upsertAiInboxItem({
-            threadKey,
-            threadUrl: thread.href,
-            accountId: account.id,
-            accountUsername: accountLabel,
-            candidateName: convo.candidateName,
-            lastMessage: lastCandidateSnippet,
-            status: 'ai_replied',
-            updatedAt: Date.now(),
-            messages: [...textMessages.slice(-24), { sender: 'me', text: aiReply.reply }],
-          })
-          this.pushEvent('ai:data_updated', {})
-          await this.telegramBridge?.syncThreadMessages({
-            threadKey,
-            threadUrl: thread.href,
-            accountId: account.id,
-            accountLabel,
-            candidateName: convo.candidateName,
-            messages: [...textMessages.slice(-10), { sender: 'me', text: aiReply.reply }],
-            suggestedStage: aiReply.suggestedStage,
-          })
-          this.log(`✅ AI đã trả lời "${convo.candidateName}": "${aiReply.reply}"`)
         }
+      }
+      if (sentAnyInCycle && !page.isClosed()) {
+        await sleep(randomInt(1800, 3400))
       }
       return unreadThreads.length
     } finally {
@@ -900,10 +923,10 @@ export class AiMessengerService {
     const { context, page } = session
     try {
       await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 35000 })
-      await sleep(3500)
+      await sleep(randomInt(2800, 4200))
       if (await checkLoginScreen(page)) return { count: 0, error: 'Phiên Facebook đã hết hạn' }
       await recoverMessengerHistory(page, account.messengerPin)
-      await sleep(1500)
+      await sleep(randomInt(1200, 2100))
       const count = await countUnreadMessengerBadges(page)
       return { count }
     } catch (error: any) {

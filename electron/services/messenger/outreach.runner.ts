@@ -7,13 +7,19 @@ import {
   type StoreService,
   normalizeFacebookProfileLink,
 } from '../store.service'
-import { humanClick, humanType, normalizeThreadKey, randomInt, sleep } from './human-browser.utils'
+import { humanClick, humanMoveTo, humanType, normalizeThreadKey, randomInt, sleep } from './human-browser.utils'
 import { checkLoginScreen } from './messenger-dom.helpers'
 
 type CreateManagedSession = (accountId: string) => Promise<{ context: BrowserContext; page: Page } | null>
 type PushEvent = (channel: string, data: unknown) => void
 
-const OUTREACH_MESSAGES_PER_ACCOUNT_TURN = 2
+/** Picks a natural 1-3 outreach count per browser session (25% -> 1, 55% -> 2, 20% -> 3). */
+function pickTurnMessageBudget(): number {
+  const r = Math.random()
+  if (r < 0.25) return 1
+  if (r < 0.8) return 2
+  return 3
+}
 
 export class AiOutreachRunner {
   private readonly inFlightOutreachAccounts = new Set<string>()
@@ -132,7 +138,7 @@ export class AiOutreachRunner {
       .first()
     if (await dismissBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
       await humanClick(dismissBtn).catch(() => {})
-      await sleep(1500)
+      await sleep(randomInt(1200, 2100))
     }
 
     this.store.markAiAccountFriendLimited(account.id, 24)
@@ -235,6 +241,9 @@ export class AiOutreachRunner {
       const endAt = Date.now() + totalMs
       while (Date.now() < endAt && this.isOutreachRunning()) {
         await page.mouse.wheel(0, randomInt(260, 680)).catch(() => {})
+        if (Math.random() < 0.35) {
+          await humanMoveTo(page, randomInt(240, 880), randomInt(180, 560)).catch(() => {})
+        }
         const remaining = endAt - Date.now()
         if (remaining <= 0) break
         await sleep(Math.min(remaining, randomInt(2400, 5600)))
@@ -393,7 +402,7 @@ export class AiOutreachRunner {
 
     if (accounts.length > 1) {
       this.log(
-        `⚡ Chạy song song ${accounts.length} luồng nick chính (mỗi nick nhắn ${OUTREACH_MESSAGES_PER_ACCOUNT_TURN} người/lượt): ${accounts.map((a) => a.username).join(', ')}`,
+        `⚡ Chạy song song ${accounts.length} luồng nick chính (mỗi nick nhắn ngẫu nhiên 1–3 người/lượt): ${accounts.map((a) => a.username).join(', ')}`,
       )
     }
 
@@ -463,11 +472,12 @@ export class AiOutreachRunner {
         return { sent: 0, rejected, idle: false, error: 1 }
       }
 
+      const turnBudget = pickTurnMessageBudget()
       let currentCandidate:
         | { lead: ReturnType<StoreService['getLeads']>[number]; message: string; pronoun: string; verdictId: string }
         | null = firstCandidate
 
-      while (currentCandidate && sent < OUTREACH_MESSAGES_PER_ACCOUNT_TURN && this.isOutreachRunning()) {
+      while (currentCandidate && sent < turnBudget && this.isOutreachRunning()) {
         const candidate = currentCandidate
         currentCandidate = null
 
@@ -493,7 +503,7 @@ export class AiOutreachRunner {
           this.accountLastOutreachAt.set(account.id, Date.now())
           const maxPerDay = config.maxOutreachPerDay ?? 10
           const sentToday = this.store.getAccountDailyStats(account.id).outreachToday ?? 0
-          if (sent >= OUTREACH_MESSAGES_PER_ACCOUNT_TURN || sentToday >= maxPerDay || !this.isOutreachRunning()) {
+          if (sent >= turnBudget || sentToday >= maxPerDay || !this.isOutreachRunning()) {
             break
           }
           await this.browseLikeHumanAfterChat(page, account.username, config.browseAfterOutreachSeconds ?? 50)
@@ -504,7 +514,7 @@ export class AiOutreachRunner {
             rejected += nextCandidate.rejectedCount
             currentCandidate = nextCandidate
             this.log(
-              `🔄 [${account.username}] Tiếp tục nhắn ứng viên thứ ${sent + 1}/${OUTREACH_MESSAGES_PER_ACCOUNT_TURN} trong cùng phiên rồi đổi nick khác...`,
+              `🔄 [${account.username}] Tiếp tục nhắn ứng viên thứ ${sent + 1}/${turnBudget} trong cùng phiên rồi đổi nick khác...`,
             )
           } else {
             rejected += nextCandidate.rejectedCount

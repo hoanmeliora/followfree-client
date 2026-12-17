@@ -105,7 +105,7 @@ export class MessengerWatchService {
 
     try {
       await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 35000 })
-      await sleep(3500)
+      await sleep(randomInt(2800, 4200))
       await recoverMessengerHistory(page, account.messengerPin)
 
       if (await checkLoginScreen(page)) {
@@ -182,7 +182,7 @@ export class MessengerWatchService {
       const { page } = entry
       if (!page.url().includes('/messages/t')) {
         await page.goto('https://www.facebook.com/messages/t/', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
-        await sleep(2500)
+        await sleep(randomInt(2000, 3200))
       }
 
       if (await checkLoginScreen(page)) {
