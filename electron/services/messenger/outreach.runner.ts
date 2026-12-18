@@ -156,9 +156,61 @@ export function isPostCommentComposerLabel(ariaLabel?: string, placeholder?: str
 }
 
 /**
+ * Replaces the full word "Zalo" with "zl" in public Facebook comments so Facebook's
+ * off-platform keyword filter does not hide or throttle recruitment comments.
+ */
+export function sanitizePublicCommentText(text: string): string {
+  return (text || '')
+    .replace(/(?<!\p{L})zalo(?!\p{L})/giu, 'zl')
+    .replace(/\bzl\s+zl\b/gi, 'zl')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+export const MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY = 4
+export const MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS = 15 * 60 * 1000
+
+/** Extracts the canonical Facebook group root URL from a group post/permalink URL. */
+export function extractGroupRootUrlFromPostUrl(postUrl?: string): string | null {
+  const raw = (postUrl || '').trim()
+  if (!raw) return null
+  const match = raw.match(/facebook\.com\/groups\/([^/?#]+)/i)
+  if (!match?.[1]) return null
+  const slug = match[1].trim()
+  if (!slug || /^(?:feed|discover|joins|notifications|search)$/i.test(slug)) return null
+  return `https://www.facebook.com/groups/${slug}/`
+}
+
+/**
+ * Enforces human-paced group-join safety caps for main accounts so joining a group
+ * to comment on an anonymous job seeker never triggers Facebook join-spam restrictions.
+ */
+export function canAccountJoinGroupNow(
+  stats: { groupJoinsToday?: number; lastGroupJoinAt?: number },
+  now = Date.now(),
+): { allowed: boolean; reason?: string } {
+  const joinsToday = stats.groupJoinsToday ?? 0
+  if (joinsToday >= MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY) {
+    return {
+      allowed: false,
+      reason: `Nick chính đã tham gia đủ ${joinsToday}/${MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY} nhóm hôm nay (giới hạn an toàn)`,
+    }
+  }
+  const lastJoinAt = stats.lastGroupJoinAt ?? 0
+  if (lastJoinAt > 0 && now - lastJoinAt < MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS) {
+    const remainMins = Math.max(1, Math.ceil((MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS - (now - lastJoinAt)) / 60_000))
+    return {
+      allowed: false,
+      reason: `Nick chính vừa tham gia nhóm khác, chờ giãn cách thêm ~${remainMins} phút cho an toàn`,
+    }
+  }
+  return { allowed: true }
+}
+
+/**
  * Selects and formats a natural public comment for anonymous job-seeker posts
  * (or fallback comments when DM is unavailable), avoiding nonsensical
- * "check tin nhắn chờ" wording on anonymous posts where DM cannot be sent.
+ * "check tin nhắn chờ" wording on anonymous posts and never outputting the word "Zalo".
  */
 export function formatOutreachCommentText(
   templates: readonly string[] | undefined,
@@ -196,12 +248,13 @@ export function formatOutreachCommentText(
 
   const resolvedPronoun = (pronoun || 'anh/chị').trim() || 'anh/chị'
   const capitalizedPronoun = resolvedPronoun.charAt(0).toUpperCase() + resolvedPronoun.slice(1)
-  return chosen
+  const replaced = chosen
     .replace(/^\{xung_ho\}/i, capitalizedPronoun)
     .replace(/([.!?]\s*)\{xung_ho\}/gi, `$1${capitalizedPronoun}`)
     .replace(/\{xung_ho\}/gi, resolvedPronoun)
     .replace(/\s+/g, ' ')
     .trim()
+  return sanitizePublicCommentText(replaced)
 }
 
 /**
@@ -1100,6 +1153,221 @@ export class AiOutreachRunner {
   }
 
   /**
+   * Finds the primary "Tham gia nhóm / Join group" button for the current group page/post
+   * (strictly ignoring small "Tham gia" buttons inside suggested-group sidebars).
+   */
+  private async findPrimaryGroupJoinButton(page: Page) {
+    const candidates = page
+      .locator('div[role="button"], a[role="button"], button')
+      .filter({ hasText: /^\s*(?:Tham gia nhóm|Join group|Tham gia|Join)\s*$/i })
+    const count = Math.min(12, await candidates.count().catch(() => 0))
+    const vp = page.viewportSize() ?? { width: 1280, height: 800 }
+
+    let exactFullMatch: ReturnType<Page['locator']> | null = null
+    let fallbackMainBtn: ReturnType<Page['locator']> | null = null
+
+    for (let i = 0; i < count; i++) {
+      const loc = candidates.nth(i)
+      if (!(await loc.isVisible({ timeout: 300 }).catch(() => false))) continue
+      const box = await loc.boundingBox().catch(() => null)
+      if (!box || box.width < 64 || box.height < 26) continue
+      // Ignore top nav bar and narrow right-hand suggested-groups sidebar
+      if (box.y < 70 || box.y > 760) continue
+      if (box.x > vp.width * 0.78 && box.width < 115) continue
+      const text = ((await loc.innerText().catch(() => '')) || '').trim()
+      if (/^(?:tham gia nhóm|join group)$/i.test(text)) {
+        exactFullMatch = loc
+        break
+      }
+      if (!fallbackMainBtn && box.y <= 580) {
+        fallbackMainBtn = loc
+      }
+    }
+    return exactFullMatch || fallbackMainBtn
+  }
+
+  private async detectGroupMembershipState(page: Page): Promise<'joined' | 'pending' | 'not_joined'> {
+    const hasJoinedBtn = await page
+      .locator('div[role="button"], button')
+      .filter({ hasText: /^\s*(?:Đã tham gia|Joined)\s*$/i })
+      .first()
+      .isVisible({ timeout: 600 })
+      .catch(() => false)
+    if (hasJoinedBtn) return 'joined'
+
+    const hasPendingBtn = await page
+      .locator('div[role="button"], button')
+      .filter({ hasText: /^\s*(?:Hủy yêu cầu|Cancel request|Đang chờ|Pending)\s*$/i })
+      .first()
+      .isVisible({ timeout: 600 })
+      .catch(() => false)
+    if (hasPendingBtn) return 'pending'
+
+    const bodyPending = await page
+      .evaluate(() => {
+        const text = (document.body?.innerText || '').toLowerCase()
+        return (
+          text.includes('yêu cầu tham gia của bạn đang chờ phê duyệt') ||
+          text.includes('đang chờ quản trị viên phê duyệt') ||
+          text.includes('your request to join is pending') ||
+          text.includes('membership is pending')
+        )
+      })
+      .catch(() => false)
+    if (bodyPending) return 'pending'
+
+    return 'not_joined'
+  }
+
+  /**
+   * Naturally handles Facebook's group membership questions / rules modal if one pops up
+   * after clicking "Tham gia nhóm / Join group" (human typing + rules agreement + Submit).
+   */
+  private async handleGroupJoinModalNaturally(page: Page): Promise<void> {
+    const dialog = page.locator('div[role="dialog"]').last()
+    if (!(await dialog.isVisible({ timeout: 1400 }).catch(() => false))) return
+
+    const dialogText = ((await dialog.innerText().catch(() => '')) || '').toLowerCase()
+    const isJoinDialog =
+      dialogText.includes('câu hỏi') ||
+      dialogText.includes('quy tắc nhóm') ||
+      dialogText.includes('trả lời') ||
+      dialogText.includes('answer questions') ||
+      dialogText.includes('group rules') ||
+      dialogText.includes('đồng ý với quy tắc')
+    if (!isJoinDialog) return
+
+    await sleep(randomInt(1200, 2200))
+
+    // 1. Agree to group rules checkbox if present
+    const agreeCheckbox = dialog
+      .locator('input[type="checkbox"], div[role="checkbox"]')
+      .first()
+    if (await agreeCheckbox.isVisible({ timeout: 500 }).catch(() => false)) {
+      const checked =
+        (await agreeCheckbox.getAttribute('aria-checked').catch(() => '')) === 'true' ||
+        (await agreeCheckbox.isChecked().catch(() => false))
+      if (!checked) {
+        await humanClick(agreeCheckbox).catch(() => {})
+        await sleep(randomInt(600, 1100))
+      }
+    }
+
+    // 2. Answer short open-text questions naturally if required
+    const answerPool = [
+      'Mình muốn tham khảo thông tin việc làm quanh khu vực ạ',
+      'Mình ở gần khu vực này muốn tìm hiểu thêm thông tin việc làm ạ',
+      'Mình cam kết tuân thủ quy định của nhóm ạ',
+    ]
+    const textareas = dialog.locator('textarea, input[type="text"]')
+    const taCount = Math.min(3, await textareas.count().catch(() => 0))
+    for (let i = 0; i < taCount; i++) {
+      const field = textareas.nth(i)
+      if (!(await field.isVisible({ timeout: 400 }).catch(() => false))) continue
+      if (await humanClick(field)) {
+        await sleep(randomInt(400, 800))
+        const answer = answerPool[i % answerPool.length]
+        await humanType(page, answer)
+        await sleep(randomInt(600, 1200))
+      }
+    }
+
+    // 3. Select first radio choice for multiple-choice questions if any
+    const radios = dialog.locator('div[role="radio"], input[type="radio"]')
+    if ((await radios.count().catch(() => 0)) > 0) {
+      const firstRadio = radios.first()
+      if (await firstRadio.isVisible({ timeout: 400 }).catch(() => false)) {
+        await humanClick(firstRadio).catch(() => {})
+        await sleep(randomInt(500, 950))
+      }
+    }
+
+    // 4. Submit answers with natural pause
+    const submitBtn = dialog
+      .locator('div[role="button"], button')
+      .filter({ hasText: /^\s*(?:Gửi|Submit|Gửi câu trả lời)\s*$/i })
+      .last()
+    if (await submitBtn.isVisible({ timeout: 800 }).catch(() => false)) {
+      await sleep(randomInt(900, 1700))
+      await humanClick(submitBtn).catch(() => {})
+      await sleep(randomInt(2200, 3400))
+    }
+  }
+
+  /**
+   * When a main account cannot see the comment box on a group post because it has not
+   * joined the group yet, visits the group naturally, reads briefly, clicks "Tham gia nhóm"
+   * like a real human (respecting daily/interval safety caps), and reports whether the
+   * account joined immediately (auto-approved) or is awaiting admin approval.
+   */
+  private async tryJoinGroupNaturallyForComment(
+    page: Page,
+    account: SocialAccount,
+    postUrl: string,
+  ): Promise<'joined' | 'pending_approval' | 'already_member' | 'rate_limited' | 'not_needed' | 'checkpoint'> {
+    const groupRootUrl = extractGroupRootUrlFromPostUrl(postUrl)
+    if (!groupRootUrl) return 'not_needed'
+
+    const initialState = await this.detectGroupMembershipState(page)
+    if (initialState === 'pending') return 'pending_approval'
+    if (initialState === 'joined') return 'already_member'
+
+    let joinBtn = await this.findPrimaryGroupJoinButton(page)
+    if (!joinBtn) {
+      // Open the group's main page naturally to inspect membership & find the Join button
+      await page.goto(groupRootUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
+      await sleep(randomInt(2200, 3600))
+      if (await checkLoginScreen(page)) return 'checkpoint'
+      await this.checkSecurityWarningPopup(page, account)
+
+      const groupPageState = await this.detectGroupMembershipState(page)
+      if (groupPageState === 'pending') return 'pending_approval'
+      if (groupPageState === 'joined') return 'already_member'
+
+      // Browse the group intro / top posts briefly like a real user before joining
+      const vp = page.viewportSize() ?? { width: 1280, height: 800 }
+      await humanMoveTo(page, randomInt(260, Math.round(vp.width * 0.65)), randomInt(190, 420)).catch(() => {})
+      await page.mouse.wheel(0, randomInt(220, 460)).catch(() => {})
+      await sleep(randomInt(1800, 3100))
+      await humanScrollUpToTop(page)
+      await sleep(randomInt(1000, 1800))
+
+      joinBtn = await this.findPrimaryGroupJoinButton(page)
+      if (!joinBtn) return 'not_needed'
+    }
+
+    const dailyStats = this.store.getAccountDailyStats(account.id)
+    const joinGate = canAccountJoinGroupNow(dailyStats)
+    if (!joinGate.allowed) {
+      this.log(`🛡️ [${account.username}] Chưa bấm tham gia nhóm mới để bình luận: ${joinGate.reason}`)
+      return 'rate_limited'
+    }
+
+    this.log(`👥 [${account.username}] Nick chính chưa vào nhóm -> đang thao tác tham gia nhóm tự nhiên để bình luận bài ẩn danh...`)
+    await sleep(randomInt(900, 1700))
+    if (!(await humanClick(joinBtn))) {
+      return 'not_needed'
+    }
+    await sleep(randomInt(2400, 4000))
+    await this.handleGroupJoinModalNaturally(page)
+    if (await checkLoginScreen(page)) return 'checkpoint'
+    await this.checkSecurityWarningPopup(page, account)
+    this.store.incrementAccountDailyGroupJoin(account.id)
+
+    const postJoinState = await this.detectGroupMembershipState(page)
+    if (postJoinState === 'pending') {
+      this.log(`⏳ [${account.username}] Đã gửi yêu cầu tham gia nhóm (đang chờ quản trị viên duyệt).`)
+      return 'pending_approval'
+    }
+
+    // Brief human pause scrolling inside the newly joined group before navigating back to comment
+    await page.mouse.wheel(0, randomInt(180, 360)).catch(() => {})
+    await sleep(randomInt(2000, 3400))
+    this.log(`✅ [${account.username}] Đã tham gia nhóm thành công -> quay lại bài viết để bình luận!`)
+    return 'joined'
+  }
+
+  /**
    * Finds the actual Messenger chat composer textbox (popup on regular/locked profile or /messages/t/),
    * strictly excluding wall comment/post composer boxes so outreach never posts
    * a private DM text onto a public comment box.
@@ -1223,7 +1491,7 @@ export class AiOutreachRunner {
 
       if (isAnonymous) {
         this.log(
-          `👤 [${account.username}] Ứng viên "${cleanAuthorName}" đăng bài ẩn danh -> mở thẳng bài viết để bình luận mời inbox / Zalo...`,
+          `👤 [${account.username}] Ứng viên "${cleanAuthorName}" đăng bài ẩn danh -> mở thẳng bài viết để bình luận mời ib / zl...`,
         )
       } else if (lead.authorUrl && lead.authorUrl.includes('facebook.com')) {
         const navState = await this.visitPostAndOpenAuthorProfile(
@@ -1381,7 +1649,32 @@ export class AiOutreachRunner {
           await this.checkSecurityWarningPopup(page, account)
 
           const commentText = this.pickOutreachCommentText(config, pronoun, message, isAnonymous)
-          const commentOutcome = await this.openAndSubmitPostComment(page, commentText)
+          let commentOutcome = await this.openAndSubmitPostComment(page, commentText)
+
+          // Nếu chưa thấy ô bình luận trên bài viết trong nhóm -> kiểm tra nick chính đã vào nhóm chưa;
+          // nếu chưa vào thì tham gia nhóm tự nhiên như người thật rồi quay lại bình luận ngay!
+          if (commentOutcome === 'not_found' && extractGroupRootUrlFromPostUrl(lead.postUrl)) {
+            const joinOutcome = await this.tryJoinGroupNaturallyForComment(page, account, lead.postUrl)
+            if (joinOutcome === 'checkpoint') {
+              this.store.updateAccountStatus(account.id, 'CHECKPOINT')
+              return 'checkpoint'
+            }
+            if (joinOutcome === 'joined') {
+              await page.goto(lead.postUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
+              await sleep(randomInt(2400, 3800))
+              if (await checkLoginScreen(page)) {
+                this.store.updateAccountStatus(account.id, 'CHECKPOINT')
+                return 'checkpoint'
+              }
+              await this.checkSecurityWarningPopup(page, account)
+              commentOutcome = await this.openAndSubmitPostComment(page, commentText)
+            } else if (joinOutcome === 'pending_approval') {
+              commentFailureReason = 'Đã gửi yêu cầu tham gia nhóm, đang chờ QTV duyệt nên chưa bình luận được ngay'
+            } else if (joinOutcome === 'rate_limited') {
+              commentFailureReason = 'Nick chính đã đạt giới hạn an toàn vào nhóm lúc này (tạm nghỉ để giữ nick)'
+            }
+          }
+
           if (commentOutcome === 'sent') {
             sent = true
             sentVia = 'comment'
@@ -1391,7 +1684,7 @@ export class AiOutreachRunner {
           } else if (commentOutcome === 'comments_disabled') {
             commentFailureReason = 'Bài viết đã tắt tính năng bình luận'
             this.log(`🔒 [${account.username}] Bài viết của "${cleanAuthorName}" đã tắt tính năng bình luận.`)
-          } else {
+          } else if (!commentFailureReason) {
             commentFailureReason = 'Không tìm thấy hoặc không gửi được ô bình luận trên bài viết'
           }
         }

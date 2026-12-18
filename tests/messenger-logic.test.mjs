@@ -19,6 +19,11 @@ const {
   isAnonymousLead,
   isPostCommentComposerLabel,
   formatOutreachCommentText,
+  sanitizePublicCommentText,
+  extractGroupRootUrlFromPostUrl,
+  canAccountJoinGroupNow,
+  MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY,
+  MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS,
 } = require('../dist-electron/services/messenger/outreach.runner.js')
 const {
   DEFAULT_OUTREACH_COMMENT_TEMPLATES,
@@ -765,17 +770,28 @@ test('anonymous job-seeker posts route to public commenting with Zalo contact, s
   assert.equal(isPostCommentComposerLabel('Bạn viết gì đi...', ''), false)
   assert.equal(isPostCommentComposerLabel('Reply to HR Tuyển Dụng', ''), false)
 
-  // Default comment templates must include Zalo 0888928522 and never tell anonymous users to check DM requests
+  // Default comment templates must include 0888928522, NEVER contain the full word "Zalo", and never tell anonymous users to check DM requests
   assert.equal(DEFAULT_OUTREACH_COMMENT_TEMPLATES.length, 5)
   for (const tpl of DEFAULT_OUTREACH_COMMENT_TEMPLATES) {
-    assert.ok(tpl.includes('0888928522'), `Default template missing Zalo 0888928522: ${tpl}`)
+    assert.ok(tpl.includes('0888928522'), `Default template missing 0888928522: ${tpl}`)
+    assert.equal(/zalo/i.test(tpl), false, `Public comment template must NOT contain full word "Zalo": ${tpl}`)
     assert.equal(/check\s*tin\s*nhắn|tin\s*nhắn\s*chờ/i.test(tpl), false, `Must not mention DM requests: ${tpl}`)
   }
 
-  // Formatting for anonymous post skips "check tin nhắn chờ" templates and formats pronoun cleanly
+  // Public comment sanitizer converts any "Zalo" / "zalo" into "zl" while keeping raw phone numbers intact
+  assert.equal(
+    sanitizePublicCommentText('Ib em hoặc nhắn Zalo 0888928522 nha'),
+    'Ib em hoặc nhắn zl 0888928522 nha',
+  )
+  assert.equal(
+    sanitizePublicCommentText('Gọi/nhắn 0888928522 em hỗ trợ nhé'),
+    'Gọi/nhắn 0888928522 em hỗ trợ nhé',
+  )
+
+  // Formatting for anonymous post skips "check tin nhắn chờ", strips full "Zalo" -> "zl", and formats pronoun cleanly
   const mixedTemplates = [
     'Dạ {xung_ho} check tin nhắn chờ hoặc ib em nhé!',
-    '{xung_ho} ơi ib em hoặc nhắn zl 0888928522 em hỗ trợ tư vấn nha!',
+    '{xung_ho} ơi ib em hoặc nhắn Zalo 0888928522 em hỗ trợ tư vấn nha!',
   ]
   const formattedAnon = formatOutreachCommentText(mixedTemplates, 'chị', 'fallback', {
     isAnonymous: true,
@@ -799,4 +815,34 @@ test('anonymous job-seeker posts route to public commenting with Zalo contact, s
   assert.equal(keyMobile, keyDesktop)
   assert.equal(keyMulti, keyDesktop)
   assert.equal(normalizeFacebookPostDedupKey('https://www.facebook.com/groups/vieclamhanam/'), null)
+
+  // Group root URL extraction and main-account group-join safety caps
+  assert.equal(
+    extractGroupRootUrlFromPostUrl('https://www.facebook.com/groups/vieclamdongvan/posts/1234567890/'),
+    'https://www.facebook.com/groups/vieclamdongvan/',
+  )
+  assert.equal(
+    extractGroupRootUrlFromPostUrl('https://m.facebook.com/groups/987654321/?multi_permalinks=555'),
+    'https://www.facebook.com/groups/987654321/',
+  )
+  assert.equal(extractGroupRootUrlFromPostUrl('https://www.facebook.com/groups/feed/'), null)
+  assert.equal(extractGroupRootUrlFromPostUrl('https://www.facebook.com/permalink.php?story_fbid=123'), null)
+
+  const now = Date.UTC(2026, 11, 18, 8, 0, 0)
+  assert.equal(canAccountJoinGroupNow({ groupJoinsToday: 0, lastGroupJoinAt: 0 }, now).allowed, true)
+  assert.equal(
+    canAccountJoinGroupNow(
+      { groupJoinsToday: 1, lastGroupJoinAt: now - (MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS + 1000) },
+      now,
+    ).allowed,
+    true,
+  )
+  assert.equal(
+    canAccountJoinGroupNow({ groupJoinsToday: 1, lastGroupJoinAt: now - 5 * 60_000 }, now).allowed,
+    false,
+  )
+  assert.equal(
+    canAccountJoinGroupNow({ groupJoinsToday: MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY, lastGroupJoinAt: 0 }, now).allowed,
+    false,
+  )
 })

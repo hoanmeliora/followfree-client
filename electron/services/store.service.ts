@@ -47,6 +47,8 @@ export interface AccountDailyStats {
   postsToday: number
   scansToday: number
   outreachToday?: number
+  groupJoinsToday?: number
+  lastGroupJoinAt?: number
   lastActiveAt?: number
 }
 
@@ -490,14 +492,19 @@ export const LEGACY_DEFAULT_OUTREACH_COMMENT_TEMPLATES: readonly string[] = [
   '{xung_ho} ơi bên mình đang tuyển đi làm luôn, {xung_ho} quan tâm nhắn tin cho mình nhé!',
   'Chào {xung_ho} ạ, nếu {xung_ho} chưa tìm được việc phù hợp thì inbox em gửi thông tin công việc chi tiết nhé ạ!',
   'Dạ {xung_ho} check tin nhắn chờ hoặc nhắn trực tiếp cho em để em tư vấn công việc cho mình nha!',
-]
-
-export const DEFAULT_OUTREACH_COMMENT_TEMPLATES: readonly string[] = [
   'Em chào {xung_ho} ạ, bên em đang có nhiều cty KCN Đồng Văn tuyển đi làm ngay, {xung_ho} ib em hoặc nhắn zl 0888928522 em hỗ trợ tư vấn kỹ cho mình nha!',
   'Dạ chào {xung_ho}, nếu {xung_ho} đang cần tìm việc đi làm luôn thì ib em hoặc nhắn Zalo 0888928522 em gửi thông tin cty thưởng cao với lịch phỏng vấn nhé ạ!',
   'Chào {xung_ho} nha, bên em đang tuyển Qisda, WNC và nhiều cty KCN Đồng Văn miễn phí chỗ ở, xe đưa đón, {xung_ho} ib em hoặc nhắn Zalo 0888928522 em tư vấn cụ thể cho mình ạ!',
   'Dạ em chào {xung_ho} ạ, {xung_ho} muốn làm chính thức hay thời vụ thì ib em hoặc nhắn zl 0888928522 em hỗ trợ sắp lịch phỏng vấn đi làm ngay nhé!',
   'Em chào {xung_ho} nha, {xung_ho} đang tìm việc KCN chưa chọn được cty ưng ý thì ib em hoặc liên hệ Zalo 0888928522 em tư vấn hoàn toàn miễn phí nha ạ!',
+]
+
+export const DEFAULT_OUTREACH_COMMENT_TEMPLATES: readonly string[] = [
+  'Em chào {xung_ho} ạ, bên em đang có nhiều cty KCN Đồng Văn tuyển đi làm ngay, {xung_ho} ib em hoặc nhắn zl 0888928522 em hỗ trợ tư vấn kỹ cho mình nha!',
+  'Dạ chào {xung_ho}, nếu {xung_ho} đang cần tìm việc đi làm luôn thì ib em hoặc nhắn 0888928522 em gửi thông tin cty thưởng cao với lịch phỏng vấn nhé ạ!',
+  'Chào {xung_ho} nha, bên em đang tuyển Qisda, WNC và nhiều cty KCN Đồng Văn miễn phí chỗ ở, xe đưa đón, {xung_ho} ib em hoặc nhắn zl 0888928522 em tư vấn cụ thể cho mình ạ!',
+  'Dạ em chào {xung_ho} ạ, {xung_ho} muốn làm chính thức hay thời vụ thì ib em hoặc nhắn 0888928522 em hỗ trợ sắp lịch phỏng vấn đi làm ngay nhé!',
+  'Em chào {xung_ho} nha, {xung_ho} đang tìm việc KCN chưa chọn được cty ưng ý thì ib em hoặc nhắn zl 0888928522 em tư vấn hoàn toàn miễn phí nha ạ!',
 ]
 
 export function normalizePostContentForDedup(content?: string): string {
@@ -736,7 +743,7 @@ export class StoreService {
    * overwriting custom templates edited by the owner.
    */
   private ensureDefaultOutreachCommentTemplatesSeeded(): void {
-    const CURRENT_COMMENT_TEMPLATE_VERSION = '2026-12-18-zalo-0888928522-v1'
+    const CURRENT_COMMENT_TEMPLATE_VERSION = '2026-12-18-zl-0888928522-v2'
     try {
       const appliedVersion = (this.store as any).get('outreachCommentTemplatesSeedVersion')
       if (appliedVersion === CURRENT_COMMENT_TEMPLATE_VERSION) return
@@ -1173,9 +1180,17 @@ export class StoreService {
     const all = ((this.store as any).get('accountDailyStats') as Record<string, AccountDailyStats>) ?? {}
     const entry = all[accountId]
     if (!entry || entry.dayKey !== dayKey) {
-      return { dayKey, postsToday: 0, scansToday: 0, outreachToday: 0, lastActiveAt: entry?.lastActiveAt }
+      return {
+        dayKey,
+        postsToday: 0,
+        scansToday: 0,
+        outreachToday: 0,
+        groupJoinsToday: 0,
+        lastGroupJoinAt: entry?.lastGroupJoinAt,
+        lastActiveAt: entry?.lastActiveAt,
+      }
     }
-    return { ...entry, outreachToday: entry.outreachToday ?? 0 }
+    return { ...entry, outreachToday: entry.outreachToday ?? 0, groupJoinsToday: entry.groupJoinsToday ?? 0 }
   }
 
   getAllAccountDailyStats(): Record<string, AccountDailyStats> {
@@ -1185,8 +1200,16 @@ export class StoreService {
     for (const [accId, entry] of Object.entries(all)) {
       if (!entry) continue
       out[accId] = entry.dayKey === dayKey
-        ? { ...entry, outreachToday: entry.outreachToday ?? 0 }
-        : { dayKey, postsToday: 0, scansToday: 0, outreachToday: 0, lastActiveAt: entry.lastActiveAt }
+        ? { ...entry, outreachToday: entry.outreachToday ?? 0, groupJoinsToday: entry.groupJoinsToday ?? 0 }
+        : {
+            dayKey,
+            postsToday: 0,
+            scansToday: 0,
+            outreachToday: 0,
+            groupJoinsToday: 0,
+            lastGroupJoinAt: entry.lastGroupJoinAt,
+            lastActiveAt: entry.lastActiveAt,
+          }
     }
     return out
   }
@@ -1200,6 +1223,8 @@ export class StoreService {
       postsToday: prev.postsToday + count,
       scansToday: prev.scansToday,
       outreachToday: prev.outreachToday ?? 0,
+      groupJoinsToday: prev.groupJoinsToday ?? 0,
+      lastGroupJoinAt: prev.lastGroupJoinAt,
       lastActiveAt: Date.now(),
     }
     ;(this.store as any).set('accountDailyStats', all)
@@ -1214,6 +1239,8 @@ export class StoreService {
       postsToday: prev.postsToday,
       scansToday: prev.scansToday + 1,
       outreachToday: prev.outreachToday ?? 0,
+      groupJoinsToday: prev.groupJoinsToday ?? 0,
+      lastGroupJoinAt: prev.lastGroupJoinAt,
       lastActiveAt: Date.now(),
     }
     ;(this.store as any).set('accountDailyStats', all)
@@ -1228,7 +1255,26 @@ export class StoreService {
       postsToday: prev.postsToday,
       scansToday: prev.scansToday,
       outreachToday: (prev.outreachToday ?? 0) + 1,
+      groupJoinsToday: prev.groupJoinsToday ?? 0,
+      lastGroupJoinAt: prev.lastGroupJoinAt,
       lastActiveAt: Date.now(),
+    }
+    ;(this.store as any).set('accountDailyStats', all)
+  }
+
+  incrementAccountDailyGroupJoin(accountId: string): void {
+    const dayKey = StoreService.currentDayKey()
+    const now = Date.now()
+    const all = ((this.store as any).get('accountDailyStats') as Record<string, AccountDailyStats>) ?? {}
+    const prev = this.getAccountDailyStats(accountId)
+    all[accountId] = {
+      dayKey,
+      postsToday: prev.postsToday,
+      scansToday: prev.scansToday,
+      outreachToday: prev.outreachToday ?? 0,
+      groupJoinsToday: (prev.groupJoinsToday ?? 0) + 1,
+      lastGroupJoinAt: now,
+      lastActiveAt: now,
     }
     ;(this.store as any).set('accountDailyStats', all)
   }
