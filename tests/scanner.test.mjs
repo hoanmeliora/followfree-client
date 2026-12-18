@@ -12,6 +12,8 @@ const {
   parsePostAgeDays,
   evaluateCandidateComment,
   isRecruiterCommentText,
+  isAnonymousAuthorName,
+  getCleanPostWords,
 } = require('../dist-electron/services/scanner/scanner.service.js')
 
 test('normalizeLocalProxyUrl keeps full proxy URL intact without double-prefixing', () => {
@@ -213,4 +215,25 @@ test('evaluateCandidateComment and isRecruiterCommentText block rival HR comment
     assert.equal(isRecruiterCommentText(cmt, 'Trần Minh'), false, `Must NOT flag candidate as HR: ${cmt}`)
     assert.equal(evaluateCandidateComment(cmt, 'Trần Minh').matched, true, `Should match candidate comment: ${cmt}`)
   }
+})
+
+test('isAnonymousAuthorName and getCleanPostWords handle anonymous Facebook group job-seeker posts cleanly', () => {
+  for (const name of [
+    'Thành viên ẩn danh',
+    'Người tham gia ẩn danh',
+    'Người tham gia ẩn danh 123',
+    'Anonymous participant',
+    'Anonymous member',
+    'Thành viên nhóm',
+    '',
+  ]) {
+    assert.equal(isAnonymousAuthorName(name), true, `Should detect anonymous author: ${name}`)
+  }
+
+  assert.equal(isAnonymousAuthorName('Nguyễn Văn Hùng'), false)
+  assert.equal(isAnonymousAuthorName('Trần Lan Anh'), false)
+
+  const words = getCleanPostWords('Người tham gia ẩn danh Em nữ 24t cần tìm việc làm KCN Đồng Văn', 'Thành viên ẩn danh')
+  assert.equal(words.join(' ').toLowerCase().includes('ẩn danh'), false)
+  assert.ok(words.length >= 6)
 })

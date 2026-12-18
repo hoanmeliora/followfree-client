@@ -362,6 +362,7 @@ export interface AiBackupPayload {
   aiPausedThreads?: Record<string, AiPausedThread>
   aiCareCandidates?: CandidateCareItem[]
   contactedFacebookUsers?: string[]
+  commentedFacebookPosts?: string[]
 }
 
 export interface DiscoveredPage {
@@ -465,6 +466,39 @@ export function extractFacebookPostId(url?: string): string | null {
 
   return null
 }
+
+/** Builds a stable deduplication key for a Facebook post (works even when the author is anonymous). */
+export function normalizeFacebookPostDedupKey(postUrl?: string): string | null {
+  const raw = (postUrl || '').trim()
+  if (!raw || !raw.includes('facebook.com')) return null
+  const postId = extractFacebookPostId(raw)
+  if (postId) return `post:${postId.toLowerCase()}`
+  const cleaned = raw
+    .replace(/^https?:\/\//i, '')
+    .replace(/^(?:www|m|web|mbasic)\./i, '')
+    .split('?')[0]
+    .split('#')[0]
+    .replace(/\/+$/, '')
+    .toLowerCase()
+  if (!cleaned || /^facebook\.com\/groups(?:\/[^/]+)?$/i.test(cleaned)) return null
+  return `url:${cleaned}`
+}
+
+export const LEGACY_DEFAULT_OUTREACH_COMMENT_TEMPLATES: readonly string[] = [
+  'Em chào {xung_ho} ạ, bên em đang có việc làm phù hợp, {xung_ho} check tin nhắn hoặc inbox cho em nhé!',
+  'Dạ chào {xung_ho}, {xung_ho} đang cần tìm việc đi làm ngay thì nhắn tin riêng cho em trao đổi cụ thể ạ!',
+  '{xung_ho} ơi bên mình đang tuyển đi làm luôn, {xung_ho} quan tâm nhắn tin cho mình nhé!',
+  'Chào {xung_ho} ạ, nếu {xung_ho} chưa tìm được việc phù hợp thì inbox em gửi thông tin công việc chi tiết nhé ạ!',
+  'Dạ {xung_ho} check tin nhắn chờ hoặc nhắn trực tiếp cho em để em tư vấn công việc cho mình nha!',
+]
+
+export const DEFAULT_OUTREACH_COMMENT_TEMPLATES: readonly string[] = [
+  'Em chào {xung_ho} ạ, bên em đang có nhiều cty KCN Đồng Văn tuyển đi làm ngay, {xung_ho} ib em hoặc nhắn zl 0888928522 em hỗ trợ tư vấn kỹ cho mình nha!',
+  'Dạ chào {xung_ho}, nếu {xung_ho} đang cần tìm việc đi làm luôn thì ib em hoặc nhắn Zalo 0888928522 em gửi thông tin cty thưởng cao với lịch phỏng vấn nhé ạ!',
+  'Chào {xung_ho} nha, bên em đang tuyển Qisda, WNC và nhiều cty KCN Đồng Văn miễn phí chỗ ở, xe đưa đón, {xung_ho} ib em hoặc nhắn Zalo 0888928522 em tư vấn cụ thể cho mình ạ!',
+  'Dạ em chào {xung_ho} ạ, {xung_ho} muốn làm chính thức hay thời vụ thì ib em hoặc nhắn zl 0888928522 em hỗ trợ sắp lịch phỏng vấn đi làm ngay nhé!',
+  'Em chào {xung_ho} nha, {xung_ho} đang tìm việc KCN chưa chọn được cty ưng ý thì ib em hoặc liên hệ Zalo 0888928522 em tư vấn hoàn toàn miễn phí nha ạ!',
+]
 
 export function normalizePostContentForDedup(content?: string): string {
   if (!content) return ''
@@ -591,6 +625,7 @@ export class StoreService {
     })
     this.ensureInitialJobsSeeded()
     this.ensureInitialFaqsSeeded()
+    this.ensureDefaultOutreachCommentTemplatesSeeded()
   }
 
   /**
@@ -692,6 +727,38 @@ export class StoreService {
       ;(this.store as any).set('initialFaqsSeedVersion', CURRENT_FAQ_SEED_VERSION)
     } catch (err) {
       console.warn('[Store] Failed to seed initial FAQs:', err)
+    }
+  }
+
+  /**
+   * Safely upgrades untouched legacy outreach comment templates to the latest
+   * Zalo-enabled defaults (for anonymous posts & locked-DM fallback) without ever
+   * overwriting custom templates edited by the owner.
+   */
+  private ensureDefaultOutreachCommentTemplatesSeeded(): void {
+    const CURRENT_COMMENT_TEMPLATE_VERSION = '2026-12-18-zalo-0888928522-v1'
+    try {
+      const appliedVersion = (this.store as any).get('outreachCommentTemplatesSeedVersion')
+      if (appliedVersion === CURRENT_COMMENT_TEMPLATE_VERSION) return
+
+      const stored = ((this.store as any).get('aiConfig') as Partial<AiConfig> | undefined) ?? {}
+      const existing = Array.isArray(stored.outreachCommentTemplates)
+        ? stored.outreachCommentTemplates.map((t) => String(t || '').trim()).filter(Boolean)
+        : []
+
+      const legacySet = new Set(LEGACY_DEFAULT_OUTREACH_COMMENT_TEMPLATES.map((t) => t.trim()))
+      const isUntouchedLegacy = existing.length === 0 || existing.every((t) => legacySet.has(t))
+
+      if (isUntouchedLegacy) {
+        const current = this.getAiConfig()
+        ;(this.store as any).set('aiConfig', {
+          ...current,
+          outreachCommentTemplates: [...DEFAULT_OUTREACH_COMMENT_TEMPLATES],
+        })
+      }
+      ;(this.store as any).set('outreachCommentTemplatesSeedVersion', CURRENT_COMMENT_TEMPLATE_VERSION)
+    } catch (err) {
+      console.warn('[Store] Failed to seed outreach comment templates:', err)
     }
   }
 
@@ -1389,13 +1456,7 @@ export class StoreService {
         'Chào chị ạ, chị đang tìm công việc đi làm ngay đúng không ạ?',
         'Em chào chị, không biết chị đã tìm được công việc phù hợp chưa ạ?',
       ],
-      outreachCommentTemplates: [
-        'Em chào {xung_ho} ạ, bên em đang có việc làm phù hợp, {xung_ho} check tin nhắn hoặc inbox cho em nhé!',
-        'Dạ chào {xung_ho}, {xung_ho} đang cần tìm việc đi làm ngay thì nhắn tin riêng cho em trao đổi cụ thể ạ!',
-        '{xung_ho} ơi bên mình đang tuyển đi làm luôn, {xung_ho} quan tâm nhắn tin cho mình nhé!',
-        'Chào {xung_ho} ạ, nếu {xung_ho} chưa tìm được việc phù hợp thì inbox em gửi thông tin công việc chi tiết nhé ạ!',
-        'Dạ {xung_ho} check tin nhắn chờ hoặc nhắn trực tiếp cho em để em tư vấn công việc cho mình nha!',
-      ],
+      outreachCommentTemplates: [...DEFAULT_OUTREACH_COMMENT_TEMPLATES],
       autoAddFriendBeforeMessage: true,
       telegramEnabled: false,
       telegramBotToken: '',
@@ -1854,6 +1915,7 @@ export class StoreService {
       aiPausedThreads: this.getAiPausedThreads(),
       aiCareCandidates: this.getAiCareCandidates(),
       contactedFacebookUsers: this.getContactedFacebookLinks(),
+      commentedFacebookPosts: this.getCommentedFacebookPosts(),
     }
   }
 
@@ -1930,6 +1992,13 @@ export class StoreService {
         : Object.keys(payload.contactedFacebookUsers)
       const merged = Array.from(new Set([...existing, ...incoming.map((u) => normalizeFacebookProfileLink(u) || u).filter(Boolean)]))
       ;(this.store as any).set('contactedFacebookUsers', merged.slice(-10000))
+    }
+    if (Array.isArray(payload.commentedFacebookPosts)) {
+      const existing = this.getCommentedFacebookPosts()
+      const merged = Array.from(
+        new Set([...existing, ...payload.commentedFacebookPosts.map((k) => String(k || '').trim()).filter(Boolean)]),
+      )
+      ;(this.store as any).set('commentedFacebookPosts', merged.slice(-10000))
     }
     return { success: true }
   }
@@ -2135,6 +2204,29 @@ export class StoreService {
     list.push(link)
     if (list.length > 10000) list.splice(0, list.length - 10000)
     ;(this.store as any).set('contactedFacebookUsers', list)
+    this.scheduleDriveBackup()
+  }
+
+  // --- Post-level comment deduplication (prevents commenting twice on anonymous job-seeker posts) ---
+  getCommentedFacebookPosts(): string[] {
+    const stored = (this.store as any).get('commentedFacebookPosts')
+    return Array.isArray(stored) ? stored : []
+  }
+
+  isFacebookPostCommented(postUrl?: string): boolean {
+    const key = normalizeFacebookPostDedupKey(postUrl)
+    if (!key) return false
+    return this.getCommentedFacebookPosts().includes(key)
+  }
+
+  markFacebookPostCommented(postUrl?: string): void {
+    const key = normalizeFacebookPostDedupKey(postUrl)
+    if (!key) return
+    const list = this.getCommentedFacebookPosts()
+    if (list.includes(key)) return
+    list.push(key)
+    if (list.length > 10000) list.splice(0, list.length - 10000)
+    ;(this.store as any).set('commentedFacebookPosts', list)
     this.scheduleDriveBackup()
   }
 

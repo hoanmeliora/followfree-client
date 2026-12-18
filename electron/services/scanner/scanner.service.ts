@@ -382,6 +382,19 @@ export function isStructuredRecruiterJD(content: string): boolean {
   return hitCount >= 2
 }
 
+/** Returns true when a Facebook author label represents an anonymous group participant. */
+export function isAnonymousAuthorName(authorName?: string): boolean {
+  const norm = normalizeText(
+    (authorName || '')
+      .replace(/^[💬📌]\s*/gu, '')
+      .replace(/\s*\(\d+\s*cmt\s*xin\s*việc\)\s*$/iu, ''),
+  )
+  if (!norm) return true
+  return /^(?:nguoi\s*tham\s*gia\s*an\s*danh|thanh\s*vien\s*an\s*danh|an\s*danh|anonymous\s*participant|anonymous\s*member|anonymous|thanh\s*vien\s*nhom|group\s*member)(?:\s+\d+)?$/i.test(
+    norm,
+  )
+}
+
 /** Làm sạch text bài viết (bỏ rác tên tác giả, tên nhóm, nút bấm Thích/Bình luận của Facebook) để đếm số từ chuẩn xác */
 export function getCleanPostWords(text: string, authorName = '', groupName = ''): string[] {
   let clean = text
@@ -394,6 +407,7 @@ export function getCleanPostWords(text: string, authorName = '', groupName = '')
 
   // Loại bỏ các từ rác giao diện Facebook và mốc thời gian an toàn với Unicode tiếng Việt
   const junkWords = [
+    'người tham gia ẩn danh', 'thành viên ẩn danh', 'anonymous participant', 'anonymous member',
     'thích', 'bình luận', 'chia sẻ', 'chia', 'sẻ', 'like', 'comment', 'share',
     'gửi', 'send', 'xem thêm', 'see more', 'ẩn bớt', 'xem bản dịch', 'phù hợp nhất',
     'tất cả bình luận', 'người đóng góp nhiều nhất', 'quản trị viên', 'tác giả',
@@ -3342,22 +3356,72 @@ export class ScannerService {
           return
         }
 
-        // Tìm tác giả
-        const authorLink = allLinks.find(a =>
-          a.href.includes('/user/') ||
-          a.href.includes('profile.php') ||
-          a.querySelector('strong') ||
-          a.querySelector('h2') ||
-          a.querySelector('h3')
-        )
+        // Tìm tác giả (CHỈ quét phần header bài viết, TUYỆT ĐỐI loại trừ khu vực bình luận bên dưới
+        // để bài đăng ẩn danh không bao giờ bị gán nhầm tên & link của HR/người bình luận đầu tiên!)
+        const isInsideCommentArea = (el: Element): boolean => {
+          if (el.closest('ul, ol, form')) return true
+          const nestedArticle = el.closest('div[role="article"]')
+          if (nestedArticle && nestedArticle !== postCard) return true
+          const commentBox = el.closest('[aria-label*="bình luận" i], [aria-label*="comment" i]')
+          if (commentBox && commentBox !== postCard) return true
+          return false
+        }
 
-        if (authorLink && authorLink.innerText.trim()) {
-          authorName = authorLink.innerText.trim()
-          authorUrl = authorLink.href.split('?')[0]
-        } else {
-          const strongTag = postCard.querySelector('strong, h2, h3, b') as HTMLElement | null
-          if (strongTag && strongTag.innerText.trim()) {
-            authorName = strongTag.innerText.trim()
+        const anonymousHeaderRe =
+          /^(?:người\s*tham\s*gia\s*ẩn\s*danh|thành\s*viên\s*ẩn\s*danh|anonymous\s*participant|anonymous\s*member)(?:\s+\d+)?$/i
+
+        const headerTextNodes = Array.from(
+          postCard.querySelectorAll('h2, h3, h4, strong, span[dir="auto"]'),
+        ) as HTMLElement[]
+        let isAnonymousPost = false
+        for (const el of headerTextNodes.slice(0, 16)) {
+          if (isInsideCommentArea(el)) continue
+          const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+          if (txt && anonymousHeaderRe.test(txt)) {
+            isAnonymousPost = true
+            authorName = 'Thành viên ẩn danh'
+            authorUrl = ''
+            break
+          }
+        }
+
+        if (!isAnonymousPost) {
+          const headerLinks = allLinks.filter((a) => !isInsideCommentArea(a))
+          const isValidAuthorHref = (href: string): boolean => {
+            if (!href || !href.includes('facebook.com')) return false
+            if (/\/(?:posts|permalink|photo|videos|reel|hashtag|watch|events|share)\b/i.test(href)) return false
+            if (/\/groups\/[^/?#]+\/?(?:\?.*)?$/i.test(href)) return false
+            return true
+          }
+          const authorLink = headerLinks.find(
+            (a) =>
+              isValidAuthorHref(a.href) &&
+              (a.href.includes('/user/') ||
+                a.href.includes('profile.php') ||
+                Boolean(a.querySelector('strong, h2, h3, h4')) ||
+                Boolean(a.closest('h2, h3, h4, strong'))),
+          )
+
+          if (authorLink && authorLink.innerText.trim()) {
+            const candidateName = authorLink.innerText.replace(/\s+/g, ' ').trim()
+            if (anonymousHeaderRe.test(candidateName)) {
+              authorName = 'Thành viên ẩn danh'
+              authorUrl = ''
+            } else {
+              authorName = candidateName
+              const profileIdMatch = authorLink.href.match(/profile\.php\?[^#]*\bid=(\d+)/i)
+              authorUrl = profileIdMatch
+                ? `https://www.facebook.com/profile.php?id=${profileIdMatch[1]}`
+                : authorLink.href.split('?')[0]
+            }
+          } else {
+            const strongTag = headerTextNodes.find(
+              (el) => !isInsideCommentArea(el) && /^(?:STRONG|H2|H3|H4|B)$/.test(el.tagName) && (el.innerText || '').trim().length > 0,
+            )
+            if (strongTag && strongTag.innerText.trim()) {
+              const candidateName = strongTag.innerText.replace(/\s+/g, ' ').trim()
+              authorName = anonymousHeaderRe.test(candidateName) ? 'Thành viên ẩn danh' : candidateName
+            }
           }
         }
 

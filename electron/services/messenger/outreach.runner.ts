@@ -5,6 +5,8 @@ import {
   type AiVerdictOutcome,
   type SocialAccount,
   type StoreService,
+  DEFAULT_OUTREACH_COMMENT_TEMPLATES,
+  normalizeFacebookPostDedupKey,
   normalizeFacebookProfileLink,
 } from '../store.service'
 import {
@@ -107,6 +109,102 @@ export function isRecruiterOutreachLead(rawContent?: string, authorName?: string
 }
 
 /**
+ * Returns true when a scraped lead belongs to an anonymous group participant
+ * (e.g. "Thành viên ẩn danh", "Người tham gia ẩn danh", "Anonymous participant")
+ * or has no valid personal Facebook profile URL to send a direct message to.
+ */
+export function isAnonymousLead(authorName?: string, authorUrl?: string): boolean {
+  const cleanName = cleanLeadAuthorName(authorName)
+  const normName = cleanName
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (
+    !normName ||
+    /^(?:nguoi\s*tham\s*gia\s*an\s*danh|thanh\s*vien\s*an\s*danh|an\s*danh|anonymous\s*participant|anonymous\s*member|anonymous|thanh\s*vien\s*nhom|group\s*member)(?:\s+\d+)?$/i.test(
+      normName,
+    )
+  ) {
+    return true
+  }
+
+  const rawUrl = (authorUrl || '').trim()
+  if (!rawUrl || !rawUrl.includes('facebook.com')) return true
+  if (/\/(?:posts|permalink|photo|videos|reel|hashtag)\b/i.test(rawUrl)) return true
+  if (/\/groups\/[^/?#]+\/?(?:\?.*)?$/i.test(rawUrl)) return true
+  return !normalizeFacebookProfileLink(rawUrl)
+}
+
+/**
+ * Validates aria-label / placeholder of a contenteditable textbox to ensure it is
+ * a genuine public Facebook post comment composer (strictly excluding Messenger chat,
+ * wall post creation, and Facebook search inputs).
+ */
+export function isPostCommentComposerLabel(ariaLabel?: string, placeholder?: string): boolean {
+  const combined = `${ariaLabel || ''} ${placeholder || ''}`.replace(/\s+/g, ' ').trim()
+  if (!combined) return false
+  const excluded =
+    /tìm\s*kiếm|search|tin\s*nhắn|nhắn\s*tin|message|\baa\b|bạn\s*đang\s*nghĩ|bạn\s*viết\s*gì\s*đi|tạo\s*bài|what's\s*on\s*your\s*mind|write\s*something|create\s*a\s*post/i
+  if (excluded.test(combined)) return false
+  return /viết\s*bình\s*luận|bình\s*luận\s*dưới\s*tên|viết\s*câu\s*trả\s*lời|bình\s*luận\s*công\s*khai|write\s*a\s*(?:public\s*)?comment|comment\s*as|write\s*an\s*answer/i.test(
+    combined,
+  )
+}
+
+/**
+ * Selects and formats a natural public comment for anonymous job-seeker posts
+ * (or fallback comments when DM is unavailable), avoiding nonsensical
+ * "check tin nhắn chờ" wording on anonymous posts where DM cannot be sent.
+ */
+export function formatOutreachCommentText(
+  templates: readonly string[] | undefined,
+  pronoun: string,
+  fallbackMessage: string,
+  options?: { isAnonymous?: boolean; randomIndex?: (length: number) => number },
+): string {
+  const isAnonymous = Boolean(options?.isAnonymous)
+  const configuredPool = (templates || []).map((t) => t.trim()).filter(Boolean)
+  const basePool =
+    configuredPool.length > 0
+      ? configuredPool
+      : isAnonymous
+        ? [...DEFAULT_OUTREACH_COMMENT_TEMPLATES]
+        : fallbackMessage.trim()
+          ? [fallbackMessage.trim()]
+          : [...DEFAULT_OUTREACH_COMMENT_TEMPLATES]
+
+  const noDmMentionPool = isAnonymous
+    ? basePool.filter((t) => !/check\s*tin\s*nhắn|tin\s*nhắn\s*chờ/i.test(t))
+    : basePool
+
+  const activePool = noDmMentionPool.length > 0 ? noDmMentionPool : basePool
+  const idx = options?.randomIndex
+    ? Math.max(0, Math.min(activePool.length - 1, options.randomIndex(activePool.length)))
+    : randomInt(0, activePool.length - 1)
+  let chosen = activePool[idx]
+
+  if (isAnonymous) {
+    chosen = chosen
+      .replace(/check\s*tin\s*nhắn(?:\s*chờ)?\s*(?:hoặc|hay)\s*/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  }
+
+  const resolvedPronoun = (pronoun || 'anh/chị').trim() || 'anh/chị'
+  const capitalizedPronoun = resolvedPronoun.charAt(0).toUpperCase() + resolvedPronoun.slice(1)
+  return chosen
+    .replace(/^\{xung_ho\}/i, capitalizedPronoun)
+    .replace(/([.!?]\s*)\{xung_ho\}/gi, `$1${capitalizedPronoun}`)
+    .replace(/\{xung_ho\}/gi, resolvedPronoun)
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
  * Validates aria-label / placeholder of a contenteditable textbox to ensure it is
  * a real Messenger chat composer (including Vietnamese popup label "Tin nhắn" / "Aa"
  * on locked profiles) and NEVER a wall post, public comment, or search input.
@@ -132,6 +230,7 @@ export class AiOutreachRunner {
   private readonly inFlightOutreachAccounts = new Set<string>()
   private readonly claimedLeadIds = new Set<string>()
   private readonly claimedUserKeys = new Set<string>()
+  private readonly claimedPostKeys = new Set<string>()
   private readonly accountLastOutreachAt = new Map<string, number>()
   private readonly accountLastSessionEndedAt = new Map<string, number>()
   private readonly leadFailureCounts = new Map<string, number>()
@@ -493,12 +592,37 @@ export class AiOutreachRunner {
       if (!lead) {
         return { status: 'empty', rejectedCount }
       }
-      const userKey = normalizeFacebookProfileLink(lead.authorUrl)
+      const cleanAuthorName = cleanLeadAuthorName(lead.authorName) || lead.authorName
+      const isAnonymous = isAnonymousLead(cleanAuthorName, lead.authorUrl)
+      const isCommentFromOtherPost = isCommentLeadFromOtherPost(lead.id)
+      const userKey = isAnonymous ? null : normalizeFacebookProfileLink(lead.authorUrl)
+      const postKey = isAnonymous ? normalizeFacebookPostDedupKey(lead.postUrl) : null
       try {
         if (this.store.getAiVerdicts().some((v) => v.leadId === lead.id && v.outcome !== 'failed')) {
           this.store.updateLeadStatus(lead.id, 'read')
           this.claimedLeadIds.delete(lead.id)
           rejectedCount++
+          continue
+        }
+        if (isAnonymous && isCommentFromOtherPost) {
+          this.store.updateLeadStatus(lead.id, 'read')
+          this.claimedLeadIds.delete(lead.id)
+          rejectedCount++
+          this.log(`⏭️ Bỏ qua bình luận ẩn danh dưới bài người khác ("${cleanAuthorName}") vì không thể DM và không được bình luận cướp khách.`)
+          continue
+        }
+        if (isAnonymous && !postKey) {
+          this.store.updateLeadStatus(lead.id, 'read')
+          this.claimedLeadIds.delete(lead.id)
+          rejectedCount++
+          this.log(`⏭️ Bỏ qua bài ẩn danh "${cleanAuthorName}" vì không có link bài viết cụ thể để bình luận.`)
+          continue
+        }
+        if (isAnonymous && postKey && (this.claimedPostKeys.has(postKey) || this.store.isFacebookPostCommented(lead.postUrl))) {
+          this.store.updateLeadStatus(lead.id, 'read')
+          this.claimedLeadIds.delete(lead.id)
+          rejectedCount++
+          this.log(`⏭️ Bỏ qua bài ẩn danh "${cleanAuthorName}" vì đã từng bình luận bài viết này rồi (${postKey}).`)
           continue
         }
         if (userKey && (this.claimedUserKeys.has(userKey) || this.store.isFacebookUserContacted(lead.authorUrl))) {
@@ -509,13 +633,14 @@ export class AiOutreachRunner {
           continue
         }
         if (userKey) this.claimedUserKeys.add(userKey)
-        const cleanAuthorName = cleanLeadAuthorName(lead.authorName) || lead.authorName
+        if (postKey) this.claimedPostKeys.add(postKey)
 
         // Tầng chặn cứng HR/cò đối thủ (vd "Ib mình nhé 0867623893", "Kb zalo...", "Check ib...") TRƯỚC khi gọi AI
         if (isRecruiterOutreachLead(lead.content, cleanAuthorName)) {
           this.store.updateLeadStatus(lead.id, 'read')
           this.claimedLeadIds.delete(lead.id)
           if (userKey) this.claimedUserKeys.delete(userKey)
+          if (postKey) this.claimedPostKeys.delete(postKey)
           rejectedCount++
           const blockedRecord = this.store.addAiVerdict({
             leadId: lead.id,
@@ -544,6 +669,7 @@ export class AiOutreachRunner {
         if (!verdict.success) {
           this.claimedLeadIds.delete(lead.id)
           if (userKey) this.claimedUserKeys.delete(userKey)
+          if (postKey) this.claimedPostKeys.delete(postKey)
           if (verdict.quotaExhausted) {
             this.log(`🚫 ${verdict.error || 'Tất cả API Key đã hết quota -> dừng AI Tìm & Nhắn UV!'}`)
             return { status: 'quota_exhausted', rejectedCount }
@@ -585,6 +711,7 @@ export class AiOutreachRunner {
           this.store.updateLeadStatus(lead.id, 'read')
           this.claimedLeadIds.delete(lead.id)
           if (userKey) this.claimedUserKeys.delete(userKey)
+          if (postKey) this.claimedPostKeys.delete(postKey)
           rejectedCount++
           this.log(
             `⏭️ AI loại "${lead.authorName}" (${verdict.reason || 'Không phải ứng viên tìm việc'}) -> chuyển sang người tiếp.`,
@@ -603,6 +730,7 @@ export class AiOutreachRunner {
       } catch (err) {
         this.claimedLeadIds.delete(lead.id)
         if (userKey) this.claimedUserKeys.delete(userKey)
+        if (postKey) this.claimedPostKeys.delete(postKey)
         throw err
       }
     }
@@ -676,10 +804,13 @@ export class AiOutreachRunner {
       return { sent, rejected, idle: firstCandidate.status === 'empty' && rejected === 0, error }
     }
 
-    const firstUserKey = normalizeFacebookProfileLink(firstCandidate.lead.authorUrl)
+    const firstIsAnonymous = isAnonymousLead(firstCandidate.lead.authorName, firstCandidate.lead.authorUrl)
+    const firstUserKey = firstIsAnonymous ? null : normalizeFacebookProfileLink(firstCandidate.lead.authorUrl)
+    const firstPostKey = firstIsAnonymous ? normalizeFacebookPostDedupKey(firstCandidate.lead.postUrl) : null
     const releaseFirstCandidate = () => {
       this.claimedLeadIds.delete(firstCandidate.lead.id)
       if (firstUserKey) this.claimedUserKeys.delete(firstUserKey)
+      if (firstPostKey) this.claimedPostKeys.delete(firstPostKey)
     }
 
     const session = await this.createManagedSession(account.id)
@@ -712,7 +843,9 @@ export class AiOutreachRunner {
         currentCandidate = null
 
         let outcome: 'sent' | 'friend_requested' | 'rejected' | 'error' | 'stop_account' | 'checkpoint' = 'rejected'
-        const candidateUserKey = normalizeFacebookProfileLink(candidate.lead.authorUrl)
+        const candidateIsAnonymous = isAnonymousLead(candidate.lead.authorName, candidate.lead.authorUrl)
+        const candidateUserKey = candidateIsAnonymous ? null : normalizeFacebookProfileLink(candidate.lead.authorUrl)
+        const candidatePostKey = candidateIsAnonymous ? normalizeFacebookPostDedupKey(candidate.lead.postUrl) : null
         try {
           outcome = await this.executeOutreachOnOpenPage(
             page,
@@ -726,6 +859,7 @@ export class AiOutreachRunner {
         } finally {
           this.claimedLeadIds.delete(candidate.lead.id)
           if (candidateUserKey) this.claimedUserKeys.delete(candidateUserKey)
+          if (candidatePostKey) this.claimedPostKeys.delete(candidatePostKey)
         }
 
         if (outcome === 'sent') {
@@ -799,11 +933,170 @@ export class AiOutreachRunner {
     }
   }
 
-  private pickOutreachCommentText(config: AiConfig, pronoun: string, fallbackMessage: string): string {
-    const pool = (config.outreachCommentTemplates || []).map((t) => t.trim()).filter(Boolean)
-    if (pool.length === 0) return fallbackMessage
-    const chosen = pool[randomInt(0, pool.length - 1)]
-    return chosen.replace(/\{xung_ho\}/gi, pronoun || 'anh/chị')
+  private pickOutreachCommentText(
+    config: AiConfig,
+    pronoun: string,
+    fallbackMessage: string,
+    isAnonymous = false,
+  ): string {
+    return formatOutreachCommentText(config.outreachCommentTemplates, pronoun, fallbackMessage, { isAnonymous })
+  }
+
+  /**
+   * Finds the genuine public comment composer textbox on a Facebook post page,
+   * strictly excluding Messenger chat popups, post creation boxes, and search bars.
+   */
+  private async findPostCommentInput(page: Page) {
+    const directSelectors = [
+      'div[role="textbox"][contenteditable="true"][aria-label*="Viết bình luận" i]',
+      'div[role="textbox"][contenteditable="true"][aria-label*="Bình luận dưới tên" i]',
+      'div[role="textbox"][contenteditable="true"][aria-label*="Write a comment" i]',
+      'div[role="textbox"][contenteditable="true"][aria-label*="Write a public comment" i]',
+      'div[role="textbox"][contenteditable="true"][aria-label*="Comment as" i]',
+      'div[role="textbox"][contenteditable="true"][aria-label*="Viết câu trả lời" i]',
+      'div[role="textbox"][contenteditable="true"][aria-placeholder*="Viết bình luận" i]',
+      'div[role="textbox"][contenteditable="true"][aria-placeholder*="Write a comment" i]',
+    ]
+    const vp = page.viewportSize() ?? { width: 1280, height: 800 }
+
+    const isInsideFloatingChatDock = async (loc: ReturnType<Page['locator']>): Promise<boolean> => {
+      const box = await loc.boundingBox().catch(() => null)
+      if (!box || box.width < 60 || box.height < 14) return true
+      // Ignore bottom-right floating Messenger chat popups
+      return box.y > vp.height * 0.65 && box.x > vp.width * 0.62 && box.width < 380
+    }
+
+    for (const selector of directSelectors) {
+      const candidates = page.locator(selector)
+      const count = await candidates.count().catch(() => 0)
+      for (let i = 0; i < count; i++) {
+        const loc = candidates.nth(i)
+        if (!(await loc.isVisible({ timeout: 350 }).catch(() => false))) continue
+        const label = ((await loc.getAttribute('aria-label').catch(() => '')) || '').trim()
+        const placeholder = ((await loc.getAttribute('aria-placeholder').catch(() => '')) || '').trim()
+        if (!isPostCommentComposerLabel(label, placeholder)) continue
+        if (await isInsideFloatingChatDock(loc)) continue
+        return loc
+      }
+    }
+
+    const allTextboxes = page.locator('div[role="textbox"][contenteditable="true"]')
+    const total = await allTextboxes.count().catch(() => 0)
+    for (let i = 0; i < total; i++) {
+      const loc = allTextboxes.nth(i)
+      if (!(await loc.isVisible({ timeout: 300 }).catch(() => false))) continue
+      const label = ((await loc.getAttribute('aria-label').catch(() => '')) || '').trim()
+      const placeholder = ((await loc.getAttribute('aria-placeholder').catch(() => '')) || '').trim()
+      if (!isPostCommentComposerLabel(label, placeholder)) continue
+      if (await isInsideFloatingChatDock(loc)) continue
+      return loc
+    }
+    return null
+  }
+
+  private async detectCommentsDisabled(page: Page): Promise<boolean> {
+    return page
+      .evaluate(() => {
+        const text = (document.body?.innerText || '').toLowerCase()
+        return (
+          text.includes('đã tắt tính năng bình luận') ||
+          text.includes('tính năng bình luận đã bị tắt') ||
+          text.includes('commenting has been turned off') ||
+          text.includes('comments have been turned off') ||
+          text.includes('bạn tạm thời bị chặn bình luận')
+        )
+      })
+      .catch(() => false)
+  }
+
+  /**
+   * Opens the comment input naturally (clicking the "Bình luận / Comment" action button
+   * if the composer is collapsed), types the comment like a human, submits via Enter
+   * (with Submit-button fallback), and verifies the textbox cleared before reporting success.
+   */
+  private async openAndSubmitPostComment(
+    page: Page,
+    commentText: string,
+  ): Promise<'sent' | 'comments_disabled' | 'not_found'> {
+    await this.closeOpenChatPopups(page)
+    await page.mouse.wheel(0, randomInt(220, 420)).catch(() => {})
+    await sleep(randomInt(1200, 2100))
+
+    if (await this.detectCommentsDisabled(page)) {
+      return 'comments_disabled'
+    }
+
+    let cmtBox = await this.findPostCommentInput(page)
+
+    if (!cmtBox) {
+      const commentActionSelectors = [
+        'div[role="button"][aria-label="Viết bình luận"]',
+        'div[role="button"][aria-label="Leave a comment"]',
+        'div[role="button"][aria-label="Bình luận"]',
+        'div[role="button"][aria-label="Comment"]',
+      ]
+      let clickedAction = false
+      for (const sel of commentActionSelectors) {
+        const btn = page.locator(sel).first()
+        if (await btn.isVisible({ timeout: 500 }).catch(() => false)) {
+          if (await humanClick(btn)) {
+            clickedAction = true
+            break
+          }
+        }
+      }
+      if (!clickedAction) {
+        const textBtn = page
+          .locator('div[role="button"]')
+          .filter({ hasText: /^\s*(?:Bình luận|Comment)\s*$/i })
+          .first()
+        if (await textBtn.isVisible({ timeout: 800 }).catch(() => false)) {
+          clickedAction = await humanClick(textBtn)
+        }
+      }
+      if (clickedAction) {
+        await sleep(randomInt(1400, 2300))
+        cmtBox = await this.findPostCommentInput(page)
+      }
+    }
+
+    if (!cmtBox) {
+      await page.mouse.wheel(0, randomInt(320, 520)).catch(() => {})
+      await sleep(randomInt(1100, 1800))
+      cmtBox = await this.findPostCommentInput(page)
+    }
+
+    if (!cmtBox) return 'not_found'
+
+    await cmtBox.scrollIntoViewIfNeeded().catch(() => {})
+    await sleep(randomInt(350, 700))
+    if (!(await humanClick(cmtBox))) return 'not_found'
+
+    await sleep(randomInt(450, 900))
+    await humanType(page, commentText)
+    await humanPauseBeforeSend(commentText.length)
+    await page.keyboard.press('Enter')
+    await sleep(randomInt(1800, 2700))
+
+    const remainingText = ((await cmtBox.innerText().catch(() => '')) || '').trim()
+    const headProbe = commentText.slice(0, 12).toLowerCase()
+    if (remainingText.length >= 6 && remainingText.toLowerCase().includes(headProbe)) {
+      const submitBtn = page
+        .locator(
+          '#focused-state-composer-submit, div[role="button"][aria-label="Bình luận"], div[role="button"][aria-label="Comment"], div[role="button"][aria-label="Gửi bình luận"]',
+        )
+        .last()
+      if (await submitBtn.isVisible({ timeout: 800 }).catch(() => false)) {
+        await humanClick(submitBtn).catch(() => {})
+        await sleep(randomInt(1800, 2600))
+      }
+    }
+
+    const afterSubmitText = ((await cmtBox.innerText().catch(() => '')) || '').trim()
+    if (afterSubmitText.length >= 6 && afterSubmitText.toLowerCase().includes(headProbe)) {
+      return 'not_found'
+    }
+    return 'sent'
   }
 
   /**
@@ -919,6 +1212,7 @@ export class AiOutreachRunner {
   ): Promise<'sent' | 'friend_requested' | 'rejected' | 'error' | 'stop_account' | 'checkpoint'> {
     const mode = config.outreachMode || 'dm_and_friend'
     const cleanAuthorName = cleanLeadAuthorName(lead.authorName) || lead.authorName
+    const isAnonymous = isAnonymousLead(cleanAuthorName, lead.authorUrl)
     let sentVia: 'dm' | 'comment' | null = null
 
     try {
@@ -927,7 +1221,11 @@ export class AiOutreachRunner {
       let friendRequested = false
       let friendRequestOnlyPending = false
 
-      if (lead.authorUrl && lead.authorUrl.includes('facebook.com')) {
+      if (isAnonymous) {
+        this.log(
+          `👤 [${account.username}] Ứng viên "${cleanAuthorName}" đăng bài ẩn danh -> mở thẳng bài viết để bình luận mời inbox / Zalo...`,
+        )
+      } else if (lead.authorUrl && lead.authorUrl.includes('facebook.com')) {
         const navState = await this.visitPostAndOpenAuthorProfile(
           page,
           account,
@@ -1067,40 +1365,56 @@ export class AiOutreachRunner {
       }
 
       const isCommentFromOtherPost = isCommentLeadFromOtherPost(lead.id)
+      let commentFailureReason = ''
       if (!sent && !isCommentFromOtherPost && lead.postUrl && lead.postUrl.includes('facebook.com')) {
-        await page.goto(lead.postUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
-        await sleep(randomInt(2200, 3600))
+        if (this.store.isFacebookPostCommented(lead.postUrl)) {
+          commentFailureReason = 'Bài viết này đã từng bình luận mời việc trước đó (tránh lặp)'
+          this.log(`⏭️ [${account.username}] Bỏ qua bình luận bài "${cleanAuthorName}" vì đã từng bình luận bài này rồi.`)
+        } else {
+          await page.goto(lead.postUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
+          await sleep(randomInt(2200, 3600))
 
-        if (await checkLoginScreen(page)) {
-          this.store.updateAccountStatus(account.id, 'CHECKPOINT')
-          return 'checkpoint'
-        }
+          if (await checkLoginScreen(page)) {
+            this.store.updateAccountStatus(account.id, 'CHECKPOINT')
+            return 'checkpoint'
+          }
+          await this.checkSecurityWarningPopup(page, account)
 
-        const cmtBox = page.locator('div[role="textbox"][contenteditable="true"]').first()
-        if (await humanClick(cmtBox)) {
-          const commentText = this.pickOutreachCommentText(config, pronoun, message)
-          await sleep(randomInt(420, 820))
-          await humanType(page, commentText)
-          await humanPauseBeforeSend(commentText.length)
-          await page.keyboard.press('Enter')
-          await sleep(randomInt(1500, 2300))
-          sent = true
-          sentVia = 'comment'
-          this.log(`💬 [${account.username}] Đã bình luận mời việc bài của "${cleanAuthorName}": "${commentText}"`)
+          const commentText = this.pickOutreachCommentText(config, pronoun, message, isAnonymous)
+          const commentOutcome = await this.openAndSubmitPostComment(page, commentText)
+          if (commentOutcome === 'sent') {
+            sent = true
+            sentVia = 'comment'
+            this.log(
+              `💬 [${account.username}] Đã bình luận mời việc${isAnonymous ? ' (bài ẩn danh)' : ''} cho "${cleanAuthorName}": "${commentText}"`,
+            )
+          } else if (commentOutcome === 'comments_disabled') {
+            commentFailureReason = 'Bài viết đã tắt tính năng bình luận'
+            this.log(`🔒 [${account.username}] Bài viết của "${cleanAuthorName}" đã tắt tính năng bình luận.`)
+          } else {
+            commentFailureReason = 'Không tìm thấy hoặc không gửi được ô bình luận trên bài viết'
+          }
         }
       }
 
       if (sent) {
         this.leadFailureCounts.delete(lead.id)
         this.store.updateLeadStatus(lead.id, 'contacted')
-        this.store.markFacebookUserContacted(lead.authorUrl)
+        if (!isAnonymous && lead.authorUrl) {
+          this.store.markFacebookUserContacted(lead.authorUrl)
+        }
+        if (sentVia === 'comment') {
+          this.store.markFacebookPostCommented(lead.postUrl)
+        }
         this.store.incrementAccountDailyOutreach(account.id)
         this.finishVerdict(verdictId, sentVia === 'comment' ? 'sent_comment' : 'sent_dm')
         return 'sent'
       } else {
         this.store.updateLeadStatus(lead.id, 'read')
-        this.log(`⚠️ Không mở được khung chat hoặc bình luận cho "${lead.authorName}", chuyển sang người tiếp.`)
-        this.finishVerdict(verdictId, 'failed', 'Không mở được khung chat/bình luận (nút Nhắn tin bị ẩn hoặc bài của HR)')
+        const reason =
+          commentFailureReason || 'Không mở được khung chat/bình luận (nút Nhắn tin bị ẩn hoặc bài của HR)'
+        this.log(`⚠️ Không mở được khung chat hoặc bình luận cho "${lead.authorName}" (${reason}), chuyển sang người tiếp.`)
+        this.finishVerdict(verdictId, 'failed', reason)
         return 'rejected'
       }
     } catch (err: any) {

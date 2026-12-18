@@ -616,10 +616,22 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
   }
 
   private cleanAuthorName(name: string): string {
-    return (name || '')
+    const cleaned = (name || '')
       .replace(/^[💬📌]\s*/gu, '')
       .replace(/\s*\(\d+\s*cmt xin việc\)/i, '')
-      .trim() || 'bạn'
+      .trim()
+    if (!cleaned) return 'bạn'
+    const norm = cleaned
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (/^(?:nguoi\s*tham\s*gia\s*an\s*danh|thanh\s*vien\s*an\s*danh|an\s*danh|anonymous\s*participant|anonymous\s*member|anonymous|thanh\s*vien\s*nhom|group\s*member)(?:\s+\d+)?$/i.test(norm)) {
+      return 'bạn'
+    }
+    return cleaned
   }
 
   private detectRegionScope(groupName: string, postContent: string): RegionScope {
@@ -722,6 +734,11 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
     learnedInsights: LearnedInsightItem[] = []
   ): Promise<{ success: boolean; isJobSeeker: boolean; message?: string; reason?: string; pronoun?: 'anh' | 'chị' | 'anh/chị'; quotaExhausted?: boolean; error?: string }> {
     const cleanName = this.cleanAuthorName(authorName)
+    const isAnonymousPost = cleanName === 'bạn' && /ẩn\s*danh|anonymous|thành\s*viên\s*nhóm/i.test(authorName || '')
+    const candidateDisplayLabel = isAnonymousPost ? 'Ứng viên đăng bài ẩn danh' : cleanName
+    const anonymousGuidance = isAnonymousPost
+      ? '\n   - LƯU Ý BÀI ẨN DANH: Rất nhiều công nhân tìm việc thật hay đăng ẩn danh trong nhóm để tránh công ty cũ biết -> VẪN GIỮ LẠI ("isJobSeeker": true) nếu nội dung đúng là tìm việc KCN/chung chung; xác định xưng hô "anh"/"chị"/"anh/chị" dựa theo nội dung bài (vd: "nữ sn 2001" -> "chị", "nam 25t" -> "anh", không rõ -> "anh/chị") và TUYỆT ĐỐI KHÔNG gọi tên là "Thành viên ẩn danh".'
+      : ''
     const todayLabel = getTodayVietnamDateLabel()
     const jobDatabaseText = this.buildJobDatabaseText(config)
     const outreachJobSummary = this.buildOutreachJobSummary(config)
@@ -745,12 +762,12 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
       .join(' | ')
 
     if (introOnly) {
-      const systemInstruction = `Bạn là một bạn NỮ nhân viên tuyển dụng trẻ (21–28 tuổi, giọng miền Bắc thân thiện, nhẹ nhàng, khéo léo) đang cầm điện thoại nhắn tin mở lời tự nhiên trên Messenger cho ứng viên "${cleanName}".
+      const systemInstruction = `Bạn là một bạn NỮ nhân viên tuyển dụng trẻ (21–28 tuổi, giọng miền Bắc thân thiện, nhẹ nhàng, khéo léo) đang cầm điện thoại nhắn tin mở lời tự nhiên trên Messenger cho ứng viên "${candidateDisplayLabel}".
 Nhiệm vụ gồm 3 bước:
-1. Thẩm định xem "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM PHÙ HỢP VỚI CÁC CÔNG TY TRONG KHU CÔNG NGHIỆP (KCN) hay không:
+1. Thẩm định xem "${candidateDisplayLabel}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM PHÙ HỢP VỚI CÁC CÔNG TY TRONG KHU CÔNG NGHIỆP (KCN) hay không:
    - PHẠM VI TUYỂN DỤNG: Bên mình CHỈ tuyển dụng cho các CÔNG TY / NHÀ MÁY TRONG KHU CÔNG NGHIỆP (cả khối công nhân sản xuất trực tiếp lẫn khối quản lý, kỹ thuật, kho, QC, y tế, an ninh, trợ lý, văn phòng bên trong nhà máy KCN).
    - LOẠI NGAY ("isJobSeeker": false): HR tuyển dụng, cò việc làm, bán hàng, cho vay, quảng cáo, tin rác — ĐẶC BIỆT CẢNH GIÁC các bình luận mời người khác nhắn tin / để lại SĐT hoặc Zalo kiểu "Ib mình nhé 0867...", "Ib em nhé 09...", "Kb zalo...", "Lh...", "Check ib", "Đã ib", "Bên mình có việc..." (dù nội dung có gắn nhãn "[Ứng viên bình luận xin việc]" thì đó VẪN LÀ HR/cò vào câu khách, PHẢI LOẠI NGAY!); VÀ các bài nói rõ CHỈ tìm việc NGOÀI KCN không vào nhà máy (phục vụ quán ăn/cafe/trà sữa/karaoke/bida, rửa bát, phụ bếp, bán hàng shop quần áo, thu ngân tạp hóa, shipper/tài xế chạy ngoài, thợ hồ/thợ xây/sơn nước, giúp việc/trông trẻ, gia sư, spa/nail/cắt tóc, làm online/CTV tại nhà, hoặc học sinh dưới 18 tuổi tìm việc làm thêm ca tối).
-   - GIỮ LẠI ("isJobSeeker": true): Người đăng tìm việc chung chung ("cần tìm việc làm", "lao động phổ thông", "tìm việc có chỗ ở / bao ăn ở", "nam/nữ sinh năm... tìm việc") HOẶC tìm việc công ty/nhà máy/KCN (công nhân, điện tử, bao bì, cơ khí, kho, QC, tổ trưởng, ca trưởng, trợ lý, văn phòng KCN...).
+   - GIỮ LẠI ("isJobSeeker": true): Người đăng tìm việc chung chung ("cần tìm việc làm", "lao động phổ thông", "tìm việc có chỗ ở / bao ăn ở", "nam/nữ sinh năm... tìm việc") HOẶC tìm việc công ty/nhà máy/KCN (công nhân, điện tử, bao bì, cơ khí, kho, QC, tổ trưởng, ca trưởng, trợ lý, văn phòng KCN...).${anonymousGuidance}
 2. Xác định xưng hô tự nhiên nhất dựa theo tên và nội dung: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ giới tính). Luôn xưng "em".
 3. Nếu "isJobSeeker": true, hãy viết MỘT tin nhắn mở lời cá nhân hóa thật tự nhiên như một bạn nữ nhân sự nhắn thật trên điện thoại để gửi vào tin nhắn chờ Messenger:
    - Chiến lược khu vực cho ứng viên này: ${regionGuidance}
@@ -773,7 +790,7 @@ ${outreachJobSummary || '(Chưa nạp danh sách công việc)'}
 ${learnedText ? `- Kinh nghiệm đã tự học từ thực tế (áp dụng khéo léo):\n${learnedText}\n` : ''}${sampleStyle ? `- Giọng văn tham khảo của Chủ (chỉ tham khảo nhẹ, KHÔNG copy lặp nguyên xi, vẫn BẮT BUỘC chào trước rồi mới hỏi và không viết tắt lm/kh): ${sampleStyle}` : ''}
 
 ỨNG VIÊN CẦN THẨM ĐỊNH:
-- Tên: ${cleanName}
+- Tên: ${candidateDisplayLabel}
 - Nội dung bài viết/bình luận: "${postContent}"`
 
       const res = await this.callLlm(config, systemInstruction, userPrompt, 260)
@@ -810,9 +827,9 @@ ${learnedText ? `- Kinh nghiệm đã tự học từ thực tế (áp dụng kh
       }
     }
 
-    const systemInstruction = `Bạn là một bạn NỮ nhân viên tuyển dụng trẻ (21–28 tuổi, giọng miền Bắc thân thiện, nhẹ nhàng, khéo léo) đang nhắn tin mở lời trên Messenger cho ứng viên "${cleanName}".
+    const systemInstruction = `Bạn là một bạn NỮ nhân viên tuyển dụng trẻ (21–28 tuổi, giọng miền Bắc thân thiện, nhẹ nhàng, khéo léo) đang nhắn tin mở lời trên Messenger cho ứng viên "${candidateDisplayLabel}".
 Nhiệm vụ gồm 3 bước:
-1. Kiểm tra xem tác giả "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM phù hợp với các CÔNG TY TRONG KHU CÔNG NGHIỆP (KCN) hay không (bên mình CHỈ tuyển cho các công ty/nhà máy trong KCN, cả công nhân sản xuất lẫn khối quản lý/chuyên môn/văn phòng nhà máy; loại trừ tuyệt đối HR tuyển dụng, cò việc làm — kể cả các bình luận có nhãn "[Ứng viên bình luận xin việc]" nhưng viết kiểu mời inbox kèm SĐT/Zalo như "Ib mình nhé 0867...", "Ib em nhé...", "Kb zalo...", "Check ib", "Lh...", shop bán hàng, quảng cáo, tin rác, và các bài chỉ tìm việc ngoài KCN như phục vụ quán/cafe/karaoke, phụ bếp, bán shop, shipper, phụ hồ/thợ xây, giúp việc, gia sư, spa/nail, làm online tại nhà, học sinh dưới 18 tuổi).
+1. Kiểm tra xem tác giả "${candidateDisplayLabel}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM phù hợp với các CÔNG TY TRONG KHU CÔNG NGHIỆP (KCN) hay không (bên mình CHỈ tuyển cho các công ty/nhà máy trong KCN, cả công nhân sản xuất lẫn khối quản lý/chuyên môn/văn phòng nhà máy; loại trừ tuyệt đối HR tuyển dụng, cò việc làm — kể cả các bình luận có nhãn "[Ứng viên bình luận xin việc]" nhưng viết kiểu mời inbox kèm SĐT/Zalo như "Ib mình nhé 0867...", "Ib em nhé...", "Kb zalo...", "Check ib", "Lh...", shop bán hàng, quảng cáo, tin rác, và các bài chỉ tìm việc ngoài KCN như phục vụ quán/cafe/karaoke, phụ bếp, bán shop, shipper, phụ hồ/thợ xây, giúp việc, gia sư, spa/nail, làm online tại nhà, học sinh dưới 18 tuổi).${anonymousGuidance}
 2. Xác định xưng hô tự nhiên nhất: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ). Luôn xưng "em".
 3. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc khớp nhất trong danh sách (nếu bài đăng nhắc bằng cấp, ngoại ngữ hoặc vị trí quản lý/chuyên môn/văn phòng như Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh, Trợ lý... thì tuyệt đối KHÔNG gọi là làm công nhân; nếu là công nhân phổ thông thì ưu tiên các công việc [ƯU TIÊN] ở đầu danh sách nếu hợp, còn bài đăng có yêu cầu riêng thì chọn đúng cty khớp nhất) và viết 1 tin nhắn mở lời tự nhiên như bạn nữ nhắn điện thoại thật, ngắn gọn (18–36 từ), BẮT BUỘC chào trước rồi mới hỏi (vd "Em chào anh/chị..."), KHÔNG viết tắt cụt lủn ("lm", "kh", "ko", "dc"), KHÔNG lặp cùng 1 mẫu cho mọi người. ${regionGuidance} ${styleHint}, KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG ngoặc đơn giải thích dài, KHÔNG kèm SĐT/link, KHÔNG lặp 2 chữ "ạ" trong 1 câu, kết thúc bằng 1 câu hỏi nhẹ nhàng.${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
       '\n\nCHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):\n{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn", "message": "nội dung tin nhắn nếu isJobSeeker=true, rỗng nếu false"}'
@@ -822,7 +839,7 @@ ${jobDatabaseText}
 
 ỨNG VIÊN CẦN THẨM ĐỊNH:
 - Nhóm Facebook nguồn: ${cleanGroup || '(Chưa rõ)'}
-- Tên: ${cleanName}
+- Tên: ${candidateDisplayLabel}
 - Nội dung: "${postContent}"`
 
     const res = await this.callLlm(config, systemInstruction, userPrompt, 320)

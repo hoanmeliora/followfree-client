@@ -16,7 +16,14 @@ const {
   isCommentLeadFromOtherPost,
   isMessengerComposerLabel,
   isRecruiterOutreachLead,
+  isAnonymousLead,
+  isPostCommentComposerLabel,
+  formatOutreachCommentText,
 } = require('../dist-electron/services/messenger/outreach.runner.js')
+const {
+  DEFAULT_OUTREACH_COMMENT_TEMPLATES,
+  normalizeFacebookPostDedupKey,
+} = require('../dist-electron/services/store.service.js')
 const {
   parseSidebarTimestampDays,
   parseSidebarThreadPreview,
@@ -732,4 +739,64 @@ test('computeAdaptiveReplyDelayMs returns short ~2m delay when hot and backs off
     }),
     25 * 60_000,
   )
+})
+
+test('anonymous job-seeker posts route to public commenting with Zalo contact, strict comment-box detection, and post-level dedup', () => {
+  // Anonymous author detection (even if an older scan polluted authorUrl with a group link or commenter link)
+  assert.equal(isAnonymousLead('Thành viên ẩn danh', ''), true)
+  assert.equal(isAnonymousLead('Người tham gia ẩn danh', 'https://www.facebook.com/groups/vieclamhanam/user/999'), true)
+  assert.equal(isAnonymousLead('Anonymous participant 42', undefined), true)
+  assert.equal(isAnonymousLead('Nguyễn Văn Hùng', ''), true)
+  assert.equal(isAnonymousLead('Nguyễn Văn Hùng', 'https://www.facebook.com/groups/vieclamhanam/'), true)
+  assert.equal(
+    isAnonymousLead('Nguyễn Văn Hùng', 'https://www.facebook.com/groups/vieclamhanam/user/1000888999/'),
+    false,
+  )
+  assert.equal(isAnonymousLead('Trần Lan Anh', 'https://www.facebook.com/profile.php?id=1000888999'), false)
+
+  // Public post comment composer validation (never matches Messenger chat, search, or reply-to-rival-HR)
+  assert.equal(isPostCommentComposerLabel('Viết bình luận công khai...', ''), true)
+  assert.equal(isPostCommentComposerLabel('Bình luận dưới tên Mai Thanh', ''), true)
+  assert.equal(isPostCommentComposerLabel('Write a public comment…', ''), true)
+  assert.equal(isPostCommentComposerLabel('', 'Viết bình luận...'), true)
+  assert.equal(isPostCommentComposerLabel('Tin nhắn', ''), false)
+  assert.equal(isPostCommentComposerLabel('Aa', ''), false)
+  assert.equal(isPostCommentComposerLabel('Tìm kiếm trên Facebook', ''), false)
+  assert.equal(isPostCommentComposerLabel('Bạn viết gì đi...', ''), false)
+  assert.equal(isPostCommentComposerLabel('Reply to HR Tuyển Dụng', ''), false)
+
+  // Default comment templates must include Zalo 0888928522 and never tell anonymous users to check DM requests
+  assert.equal(DEFAULT_OUTREACH_COMMENT_TEMPLATES.length, 5)
+  for (const tpl of DEFAULT_OUTREACH_COMMENT_TEMPLATES) {
+    assert.ok(tpl.includes('0888928522'), `Default template missing Zalo 0888928522: ${tpl}`)
+    assert.equal(/check\s*tin\s*nhắn|tin\s*nhắn\s*chờ/i.test(tpl), false, `Must not mention DM requests: ${tpl}`)
+  }
+
+  // Formatting for anonymous post skips "check tin nhắn chờ" templates and formats pronoun cleanly
+  const mixedTemplates = [
+    'Dạ {xung_ho} check tin nhắn chờ hoặc ib em nhé!',
+    '{xung_ho} ơi ib em hoặc nhắn zl 0888928522 em hỗ trợ tư vấn nha!',
+  ]
+  const formattedAnon = formatOutreachCommentText(mixedTemplates, 'chị', 'fallback', {
+    isAnonymous: true,
+    randomIndex: () => 0,
+  })
+  assert.equal(formattedAnon, 'Chị ơi ib em hoặc nhắn zl 0888928522 em hỗ trợ tư vấn nha!')
+
+  // Even if every user template mentions "check tin nhắn chờ", anonymous mode strips that phrase cleanly
+  const onlyDmPromptTemplates = ['Dạ {xung_ho} check tin nhắn chờ hoặc nhắn zl 0888928522 em tư vấn nha!']
+  const sanitizedAnon = formatOutreachCommentText(onlyDmPromptTemplates, 'anh', 'fallback', {
+    isAnonymous: true,
+    randomIndex: () => 0,
+  })
+  assert.equal(sanitizedAnon, 'Dạ anh nhắn zl 0888928522 em tư vấn nha!')
+
+  // Post-level dedup keys normalize URL variants to the same post ID and reject bare group links
+  const keyDesktop = normalizeFacebookPostDedupKey('https://www.facebook.com/groups/vieclamhanam/posts/123456789012345/')
+  const keyMobile = normalizeFacebookPostDedupKey('https://m.facebook.com/groups/vieclamhanam/permalink/123456789012345/?ref=share')
+  const keyMulti = normalizeFacebookPostDedupKey('https://www.facebook.com/groups/vieclamhanam/?multi_permalinks=123456789012345')
+  assert.equal(keyDesktop, 'post:123456789012345')
+  assert.equal(keyMobile, keyDesktop)
+  assert.equal(keyMulti, keyDesktop)
+  assert.equal(normalizeFacebookPostDedupKey('https://www.facebook.com/groups/vieclamhanam/'), null)
 })
