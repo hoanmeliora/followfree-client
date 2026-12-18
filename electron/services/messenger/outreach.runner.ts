@@ -7,8 +7,17 @@ import {
   type StoreService,
   normalizeFacebookProfileLink,
 } from '../store.service'
-import { humanClick, humanMoveTo, humanType, normalizeThreadKey, randomInt, sleep } from './human-browser.utils'
-import { checkLoginScreen } from './messenger-dom.helpers'
+import {
+  humanClick,
+  humanMoveTo,
+  humanPauseBeforeSend,
+  humanScrollUpToTop,
+  humanType,
+  normalizeThreadKey,
+  randomInt,
+  sleep,
+} from './human-browser.utils'
+import { checkLoginScreen, recoverMessengerHistory } from './messenger-dom.helpers'
 
 type CreateManagedSession = (accountId: string) => Promise<{ context: BrowserContext; page: Page } | null>
 type PushEvent = (channel: string, data: unknown) => void
@@ -51,6 +60,20 @@ export function resolvePersonalProfileUrl(authorUrl?: string): string {
 export function isCommentLeadFromOtherPost(leadId?: string): boolean {
   if (!leadId) return false
   return leadId.startsWith('fb_cmt_') || leadId.startsWith('fb_page_cmt_')
+}
+
+/**
+ * Validates aria-label / placeholder of a contenteditable textbox to ensure it is
+ * a real Messenger chat composer (including Vietnamese popup label "Tin nhắn" / "Aa"
+ * on locked profiles) and NEVER a wall post, public comment, or search input.
+ */
+export function isMessengerComposerLabel(ariaLabel?: string, placeholder?: string): boolean {
+  const combined = `${ariaLabel || ''} ${placeholder || ''}`.replace(/\s+/g, ' ').trim()
+  if (!combined) return false
+  const excluded =
+    /bình luận|comment|trả lời công khai|viết gì đó|bạn đang nghĩ|what's on your mind|write something|search|tìm kiếm|bài viết|tạo bài|create a post/i
+  if (excluded.test(combined)) return false
+  return /^(?:aa|nhắn tin|tin nhắn|message)$/i.test(combined) || /nhắn tin|tin nhắn|message|nhập tin|\baa\b/i.test(combined)
 }
 
 /** Picks a natural 1-3 outreach count per browser session (25% -> 1, 55% -> 2, 20% -> 3). */
@@ -273,14 +296,92 @@ export class AiOutreachRunner {
     return 'ok'
   }
 
+  private async isLockedProfilePage(page: Page): Promise<boolean> {
+    return page
+      .evaluate(() => {
+        const text = (document.body?.innerText || '').toLowerCase()
+        return (
+          text.includes('đã khóa bảo vệ trang cá nhân') ||
+          text.includes('đã khoá bảo vệ trang cá nhân') ||
+          text.includes('locked their profile') ||
+          text.includes('locked his profile') ||
+          text.includes('locked her profile')
+        )
+      })
+      .catch(() => false)
+  }
+
   private async readProfileNaturally(page: Page): Promise<void> {
-    const scrolls = randomInt(2, 4)
-    for (let i = 0; i < scrolls; i++) {
-      await page.mouse.wheel(0, randomInt(240, 480)).catch(() => {})
-      await sleep(randomInt(2200, 4200))
+    const isLocked = await this.isLockedProfilePage(page)
+    if (isLocked) {
+      // Trang bị khóa ngắn và không có bài đăng -> nhìn lướt tên/ảnh đại diện tự nhiên rồi nhắn tin luôn
+      const vp = page.viewportSize() ?? { width: 1280, height: 800 }
+      await humanMoveTo(page, randomInt(260, Math.round(vp.width * 0.55)), randomInt(180, 360)).catch(() => {})
+      await sleep(randomInt(1500, 2600))
+      return
     }
-    await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'smooth' })).catch(() => {})
-    await sleep(randomInt(1500, 2600))
+    const scrolls = randomInt(2, 3)
+    for (let i = 0; i < scrolls; i++) {
+      await page.mouse.wheel(0, randomInt(220, 460)).catch(() => {})
+      await sleep(randomInt(1900, 3600))
+    }
+    await humanScrollUpToTop(page)
+    await sleep(randomInt(1100, 2100))
+  }
+
+  /** Closes any lingering bottom-right Messenger chat popups so new outreach never types into a previous thread. */
+  private async closeOpenChatPopups(page: Page): Promise<void> {
+    if (page.url().includes('/messages/')) return
+    const closeBtns = page.locator(
+      'div[role="button"][aria-label="Đóng đoạn chat"], div[role="button"][aria-label="Close chat"], button[aria-label="Đóng đoạn chat"], button[aria-label="Close chat"]',
+    )
+    const count = Math.min(3, await closeBtns.count().catch(() => 0))
+    for (let i = count - 1; i >= 0; i--) {
+      const btn = closeBtns.nth(i)
+      if (await btn.isVisible({ timeout: 400 }).catch(() => false)) {
+        await humanClick(btn).catch(() => {})
+        await sleep(randomInt(450, 900))
+      }
+    }
+  }
+
+  /**
+   * Locates the genuine "Nhắn tin" / "Message" button inside the profile header area
+   * (works reliably on both regular and locked profiles, strictly ignoring the top navbar
+   * Messenger icon and any floating chat popups).
+   */
+  private async findProfileMessageButton(page: Page) {
+    const vp = page.viewportSize() ?? { width: 1280, height: 800 }
+    const candidates = page.locator(
+      'div[role="button"], a[role="button"], a[role="link"], button',
+    )
+    const byText = candidates.filter({ hasText: /^\s*(?:Nhắn tin|Message)\s*$/i })
+    const byAria = page.locator(
+      '[role="button"][aria-label="Nhắn tin"], [role="button"][aria-label="Message"], a[aria-label="Nhắn tin"], a[aria-label="Message"], a[href*="/messages/t/"]',
+    )
+
+    const pickVisibleInProfileHeader = async (group: ReturnType<Page['locator']>) => {
+      const count = Math.min(12, await group.count().catch(() => 0))
+      let fallbackBtn: ReturnType<Page['locator']> | null = null
+      for (let i = 0; i < count; i++) {
+        const loc = group.nth(i)
+        if (!(await loc.isVisible({ timeout: 350 }).catch(() => false))) continue
+        const box = await loc.boundingBox().catch(() => null)
+        if (!box || box.width < 36 || box.height < 22) continue
+        // Ignore top navigation bar (y < 64) and bottom-right floating chat popups
+        if (box.y < 64) continue
+        if (box.y > vp.height - 90 && box.x > vp.width * 0.55) continue
+        const aria = ((await loc.getAttribute('aria-label').catch(() => '')) || '').trim()
+        const text = ((await loc.innerText().catch(() => '')) || '').trim()
+        const labelCheck = text || aria
+        if (!/^(?:nhắn tin|message)$/i.test(labelCheck)) continue
+        if (box.y <= 780) return loc
+        if (!fallbackBtn) fallbackBtn = loc
+      }
+      return fallbackBtn
+    }
+
+    return (await pickVisibleInProfileHeader(byText)) || (await pickVisibleInProfileHeader(byAria))
   }
 
   private finishVerdict(id: string, outcome: AiVerdictOutcome, note?: string): void {
@@ -638,32 +739,87 @@ export class AiOutreachRunner {
   }
 
   /**
-   * Finds the actual Messenger chat composer textbox (popup or /messages/t/),
+   * Finds the actual Messenger chat composer textbox (popup on regular/locked profile or /messages/t/),
    * strictly excluding wall comment/post composer boxes so outreach never posts
    * a private DM text onto a public comment box.
    */
   private async findMessengerChatInput(page: Page) {
     const directSelectors = [
+      'div[role="textbox"][contenteditable="true"][aria-label="Tin nhắn"]',
       'div[role="textbox"][contenteditable="true"][aria-label="Nhắn tin"]',
       'div[role="textbox"][contenteditable="true"][aria-label="Message"]',
+      'div[role="textbox"][contenteditable="true"][aria-label="Aa"]',
+      'div[role="textbox"][contenteditable="true"][aria-label*="Tin nhắn" i]',
       'div[role="textbox"][contenteditable="true"][aria-label*="Nhắn tin" i]',
       'div[role="textbox"][contenteditable="true"][aria-label*="Message" i]',
-      'div[role="textbox"][contenteditable="true"][aria-label="Aa"]',
+      'div[role="textbox"][contenteditable="true"][aria-placeholder="Aa"]',
       'div[aria-label*="Tin nhắn" i] div[role="textbox"][contenteditable="true"]',
       'div[aria-label*="Cuộc trò chuyện" i] div[role="textbox"][contenteditable="true"]',
       'div[aria-label*="Conversation" i] div[role="textbox"][contenteditable="true"]',
+      'div[aria-label*="Chat" i] div[role="textbox"][contenteditable="true"]',
     ]
-    const excludedLabel = /bình luận|comment|trả lời công khai|viết gì đó|bạn đang nghĩ|what's on your mind|write something|search|tìm kiếm/i
+    const excludedLabel =
+      /bình luận|comment|trả lời công khai|viết gì đó|bạn đang nghĩ|what's on your mind|write something|search|tìm kiếm|bài viết|tạo bài|create a post/i
+
     for (const selector of directSelectors) {
       const candidates = page.locator(selector)
       const count = await candidates.count().catch(() => 0)
       for (let i = count - 1; i >= 0; i--) {
         const loc = candidates.nth(i)
-        if (!(await loc.isVisible({ timeout: 500 }).catch(() => false))) continue
+        if (!(await loc.isVisible({ timeout: 400 }).catch(() => false))) continue
         const label = ((await loc.getAttribute('aria-label').catch(() => '')) || '').trim()
-        if (label && excludedLabel.test(label)) continue
+        const placeholder = ((await loc.getAttribute('aria-placeholder').catch(() => '')) || '').trim()
+        if ((label && excludedLabel.test(label)) || (placeholder && excludedLabel.test(placeholder))) continue
         return loc
       }
+    }
+
+    // Geometric fallback for bottom-right floating Messenger chat popup (or full /messages/t/ page)
+    const vp = page.viewportSize() ?? { width: 1280, height: 800 }
+    const isFullMessengerPage = page.url().includes('/messages/')
+    const allTextboxes = page.locator('div[role="textbox"][contenteditable="true"]')
+    const total = await allTextboxes.count().catch(() => 0)
+    for (let i = total - 1; i >= 0; i--) {
+      const loc = allTextboxes.nth(i)
+      if (!(await loc.isVisible({ timeout: 300 }).catch(() => false))) continue
+      const label = ((await loc.getAttribute('aria-label').catch(() => '')) || '').trim()
+      const placeholder = ((await loc.getAttribute('aria-placeholder').catch(() => '')) || '').trim()
+      if ((label && excludedLabel.test(label)) || (placeholder && excludedLabel.test(placeholder))) continue
+      if (isMessengerComposerLabel(label, placeholder)) return loc
+      const box = await loc.boundingBox().catch(() => null)
+      if (!box || box.width < 60 || box.height < 14) continue
+      // Inside full Messenger page or inside bottom-right chat popup dock
+      if (isFullMessengerPage && box.y > vp.height * 0.55) return loc
+      if (box.y > vp.height * 0.58 && box.x > vp.width * 0.42 && box.width < 460) {
+        return loc
+      }
+    }
+    return null
+  }
+
+  /** Polls up to `timeoutMs` for the Messenger chat input after clicking "Nhắn tin" (handles slow E2EE / locked profiles). */
+  private async waitForMessengerChatInput(page: Page, account: SocialAccount, timeoutMs = 7500) {
+    const deadline = Date.now() + timeoutMs
+    let checkedPin = false
+    while (Date.now() < deadline && !page.isClosed()) {
+      if (!checkedPin && page.url().includes('/messages/')) {
+        checkedPin = true
+        await recoverMessengerHistory(page, account.messengerPin)
+      }
+      const found = await this.findMessengerChatInput(page)
+      if (found) return found
+      if (await this.detectDmPendingLimitReached(page)) return null
+      // Handle intermediate prompt buttons inside a fresh chat popup if Facebook displays one
+      const startChatBtn = page
+        .locator('div[role="dialog"] div[role="button"], div[aria-label*="Tin nhắn" i] div[role="button"]')
+        .filter({ hasText: /^(?:Bắt đầu|Get started|Gửi tin nhắn|Continue|Tiếp tục)$/i })
+        .last()
+      if (await startChatBtn.isVisible({ timeout: 250 }).catch(() => false)) {
+        await humanClick(startChatBtn).catch(() => {})
+        await sleep(randomInt(900, 1500))
+        continue
+      }
+      await sleep(700)
     }
     return null
   }
@@ -758,18 +914,16 @@ export class AiOutreachRunner {
         }
 
         if (allowSendDm) {
-          const msgBtn = page
-            .locator('div[role="button"], a[role="button"]')
-            .filter({ hasText: /^Nhắn tin$|^Message$/i })
-            .first()
+          await this.closeOpenChatPopups(page)
+          const msgBtn = await this.findProfileMessageButton(page)
 
-          if (await humanClick(msgBtn)) {
-            await sleep(randomInt(2600, 4200))
-            const chatInput = await this.findMessengerChatInput(page)
+          if (msgBtn && (await humanClick(msgBtn))) {
+            await sleep(randomInt(1800, 3200))
+            const chatInput = await this.waitForMessengerChatInput(page, account, 7500)
             if (chatInput && (await humanClick(chatInput))) {
-              await sleep(randomInt(600, 1200))
+              await sleep(randomInt(500, 1050))
               await humanType(page, message)
-              await sleep(randomInt(700, 1400))
+              await humanPauseBeforeSend(message.length)
               await page.keyboard.press('Enter')
               await sleep(randomInt(2000, 3200))
 
@@ -801,6 +955,7 @@ export class AiOutreachRunner {
                   this.pushEvent('ai:data_updated', {})
                 }
                 this.log(`✉️ [${account.username}] Đã nhắn tin mời việc cho "${cleanAuthorName}": "${message}"`)
+                await this.closeOpenChatPopups(page)
               }
             } else {
               if (await this.detectDmPendingLimitReached(page)) {
@@ -855,9 +1010,9 @@ export class AiOutreachRunner {
         const cmtBox = page.locator('div[role="textbox"][contenteditable="true"]').first()
         if (await humanClick(cmtBox)) {
           const commentText = this.pickOutreachCommentText(config, pronoun, message)
-          await sleep(randomInt(400, 750))
+          await sleep(randomInt(420, 820))
           await humanType(page, commentText)
-          await sleep(randomInt(500, 900))
+          await humanPauseBeforeSend(commentText.length)
           await page.keyboard.press('Enter')
           await sleep(randomInt(1500, 2300))
           sent = true

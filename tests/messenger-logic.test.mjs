@@ -14,6 +14,7 @@ const {
   cleanLeadAuthorName,
   resolvePersonalProfileUrl,
   isCommentLeadFromOtherPost,
+  isMessengerComposerLabel,
 } = require('../dist-electron/services/messenger/outreach.runner.js')
 const {
   parseSidebarTimestampDays,
@@ -127,6 +128,17 @@ test('outreach helpers clean author names, resolve personal profiles, and block 
   assert.equal(isCommentLeadFromOtherPost('fb_cmt_abc123'), true)
   assert.equal(isCommentLeadFromOtherPost('fb_page_cmt_def456'), true)
   assert.equal(isCommentLeadFromOtherPost('fb_1234567890'), false)
+
+  // Messenger composer recognition (supports Vietnamese popup label "Tin nhắn" / "Aa" on locked profiles)
+  assert.equal(isMessengerComposerLabel('Tin nhắn', ''), true)
+  assert.equal(isMessengerComposerLabel('Nhắn tin', ''), true)
+  assert.equal(isMessengerComposerLabel('Message', ''), true)
+  assert.equal(isMessengerComposerLabel('', 'Aa'), true)
+  assert.equal(isMessengerComposerLabel('Nhập tin nhắn cho Lan Anh', ''), true)
+  assert.equal(isMessengerComposerLabel('Viết bình luận công khai...', ''), false)
+  assert.equal(isMessengerComposerLabel('Write a comment...', ''), false)
+  assert.equal(isMessengerComposerLabel('Bạn đang nghĩ gì thế?', ''), false)
+  assert.equal(isMessengerComposerLabel('Tìm kiếm trên Facebook', ''), false)
 })
 
 test('parseSidebarTimestampDays and parseSidebarThreadPreview extract message age accurately', () => {

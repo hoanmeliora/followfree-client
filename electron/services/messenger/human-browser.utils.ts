@@ -162,6 +162,77 @@ export async function humanSendMessage(
   return true
 }
 
+/**
+ * Smoothly scrolls back toward the top of a page using natural mouse wheel bursts
+ * instead of an instantaneous JS `window.scrollTo({ top: 0 })` jump.
+ */
+export async function humanScrollUpToTop(page: Page, maxBursts = 8): Promise<void> {
+  if (page.isClosed()) return
+  for (let i = 0; i < maxBursts; i++) {
+    const scrollY = await page.evaluate(() => window.scrollY || 0).catch(() => 0)
+    if (scrollY <= 30) break
+    const delta = Math.min(scrollY + randomInt(40, 120), randomInt(320, 620))
+    await page.mouse.wheel(0, -delta).catch(() => {})
+    await sleep(randomInt(240, 520))
+  }
+}
+
+/**
+ * Enters a Facebook group/profile post naturally into a Lexical contenteditable editor:
+ * - Short posts (<= 140 chars): typed organically via `humanType`.
+ * - Longer recruitment posts: types the first headline naturally, then inserts remaining
+ *   paragraphs block-by-block with realistic HR copy/paste pauses (avoiding instant 0ms `.fill()`).
+ */
+export async function humanInsertPostText(
+  page: Page,
+  editorLoc: ReturnType<Page['locator']>,
+  postText: string,
+): Promise<boolean> {
+  if (page.isClosed()) return false
+  if (!(await humanClick(editorLoc))) return false
+  await sleep(randomInt(420, 880))
+
+  const normalized = (postText || '').replace(/\r\n/g, '\n')
+  if (!normalized.trim()) return true
+
+  if (Array.from(normalized).length <= 140) {
+    await humanType(page, normalized)
+    await sleep(randomInt(850, 1650))
+    return true
+  }
+
+  const lines = normalized.split('\n')
+  const firstLine = lines[0] || ''
+  const headChars = Array.from(firstLine)
+  if (headChars.length > 0 && headChars.length <= 75) {
+    await humanType(page, firstLine)
+  } else {
+    const typedLead = headChars.slice(0, 48).join('')
+    const restLead = headChars.slice(48).join('')
+    if (typedLead) await humanType(page, typedLead)
+    if (restLead) {
+      await sleep(randomInt(350, 720))
+      await page.keyboard.insertText(restLead)
+    }
+  }
+
+  for (let i = 1; i < lines.length; i++) {
+    await sleep(randomInt(260, 640))
+    await page.keyboard.down('Shift')
+    await page.keyboard.press('Enter')
+    await page.keyboard.up('Shift')
+    const line = lines[i]
+    if (line.length > 0) {
+      await sleep(randomInt(160, 420))
+      await page.keyboard.insertText(line)
+    }
+  }
+
+  // Natural brief re-read pause after composing a long post
+  await sleep(randomInt(1100, 2200))
+  return true
+}
+
 export const getVietnamTimeParts = (): { hour: number; minute: number } => {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Ho_Chi_Minh',
