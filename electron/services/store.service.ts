@@ -658,7 +658,7 @@ export class StoreService {
    * overwriting or deleting owner-edited FAQs.
    */
   private ensureInitialFaqsSeeded(): void {
-    const CURRENT_FAQ_SEED_VERSION = '2026-12-18-qisda-wnc-faq-v2'
+    const CURRENT_FAQ_SEED_VERSION = '2026-12-18-qisda-wnc-faq-v3'
     try {
       const appliedVersion = (this.store as any).get('initialFaqsSeedVersion')
       if (appliedVersion === CURRENT_FAQ_SEED_VERSION) return
