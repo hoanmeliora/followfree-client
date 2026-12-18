@@ -1,4 +1,5 @@
 import { io, Socket } from 'socket.io-client'
+import { execFile } from 'child_process'
 import { chromium, BrowserContext, Page } from 'playwright'
 import { StoreService, getRestrictionCooldownMs } from './store.service'
 import { ScannerService } from './scanner/scanner.service'
@@ -25,6 +26,50 @@ const HEARTBEAT_INTERVAL_MS = 30_000
 const TASK_COOLDOWN_MS = 10 * 60_000
 const MAX_ACTIVE_PROFILES = 4
 const MAX_PARALLEL_GROUP_POST_THREADS = 1
+const PROFILE_REOPEN_COOLDOWN_MS_WIN = 3500
+const PROFILE_REOPEN_COOLDOWN_MS_UNIX = 1000
+
+/**
+ * Classifies a Playwright browser launch error WITHOUT being fooled by `--proxy-server=...`
+ * appearing inside the `<launching> chrome.exe ...` command-line dump in `Browser logs:`.
+ */
+export function classifyBrowserLaunchError(rawError: unknown): {
+  kind: 'proxy_network' | 'browser_closed' | 'other'
+  summary: string
+} {
+  const full = String(rawError || '').trim()
+  const primarySection = full.split(/\bBrowser logs:/i)[0]?.trim() || full
+  const summary = primarySection.split(/\r?\n/)[0]?.trim().slice(0, 180) || full.slice(0, 180)
+
+  // Extract genuine Chrome stderr lines (excluding the `<launching> chrome.exe --proxy-server=...` line)
+  const stderrLines = full
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*<launching>/i.test(line) && !/--proxy-server=/i.test(line))
+    .join('\n')
+
+  if (
+    /ERR_PROXY|ERR_TUNNEL|ERR_CONNECTION|ERR_TIMED_OUT|ECONNREFUSED|ETIMEDOUT|ERR_NAME_NOT_RESOLVED|407\s+Proxy|SOCKS|proxy\s+auth/i.test(
+      `${primarySection}\n${stderrLines}`,
+    )
+  ) {
+    return { kind: 'proxy_network', summary }
+  }
+
+  if (
+    /Target page, context or browser has been closed|Failed to launch|Process exited|lockfile|SingletonLock|browserType\.launchPersistentContext/i.test(
+      primarySection,
+    )
+  ) {
+    return { kind: 'browser_closed', summary }
+  }
+
+  return { kind: 'other', summary }
+}
+
+/** Returns true when a launchPersistentContext error is recoverable by clearing stuck Windows Chrome locks & retrying. */
+export function isRecoverableBrowserLaunchError(rawError: unknown): boolean {
+  return classifyBrowserLaunchError(rawError).kind === 'browser_closed'
+}
 
 function isAutomationWindowOpen(config?: { activeHoursEnabled?: boolean; activeStartHour?: number; activeEndHour?: number }): boolean {
   if (config?.activeHoursEnabled === false) return true
@@ -80,6 +125,7 @@ export class WorkerService {
   private activeTaskContext: BrowserContext | null = null
   private activeProfileIds: Set<string> = new Set()
   private readonly windowSlotByAccount = new Map<string, number>()
+  private readonly lastProfileClosedAt = new Map<string, number>()
   private activePlatformFilter: string | null = null
   private groupPostExecuting = false
   private groupTurnsInFlight = 0
@@ -1031,13 +1077,20 @@ export class WorkerService {
       return created
     } catch (error: any) {
       this.activeProfileIds.delete(accountId)
-      const reason = String(error?.message || error || '')
-      if (/proxy|ERR_TUNNEL|ERR_CONNECTION|ECONNREFUSED|ETIMEDOUT|ERR_NAME_NOT_RESOLVED/i.test(reason)) {
+      const classified = classifyBrowserLaunchError(error?.message || error)
+      if (classified.kind === 'proxy_network') {
         this.store.emitSystemAlert({
           key: `proxy:${account.id}`,
           accountId: account.id,
           cooldownMs: 60 * 60 * 1000,
-          text: `🔌 Nick "${account.displayName || account.username}" không mở được trình duyệt do lỗi mạng/proxy: ${reason.slice(0, 160)}`,
+          text: `🔌 Nick "${account.displayName || account.username}" không mở được trình duyệt do lỗi mạng/proxy: ${classified.summary}`,
+        })
+      } else if (classified.kind === 'browser_closed') {
+        this.store.emitSystemAlert({
+          key: `browser-launch:${account.id}`,
+          accountId: account.id,
+          cooldownMs: 30 * 60 * 1000,
+          text: `🖥️ Nick "${account.displayName || account.username}" mở Chrome bị đóng đột ngột sau khi tự thử lại (kẹt tiến trình/profile trên máy) — app sẽ tự thử lại lượt sau: ${classified.summary}`,
         })
       }
       throw error
@@ -1193,6 +1246,50 @@ export class WorkerService {
     }
   }
 
+  /** Removes stale Chrome/Edge lock files (including Windows `lockfile` & `DevToolsActivePort`). */
+  private clearProfileLockFiles(profilePath: string): void {
+    const path = require('path')
+    const fs = require('fs')
+    const lockFiles = ['lockfile', 'SingletonLock', 'SingletonCookie', 'SingletonSocket', 'DevToolsActivePort']
+    for (const lf of lockFiles) {
+      const lfPath = path.join(profilePath, lf)
+      if (fs.existsSync(lfPath)) {
+        try { fs.unlinkSync(lfPath) } catch { }
+      }
+    }
+  }
+
+  /**
+   * On Windows, kills any orphaned chrome.exe / msedge.exe processes still holding this exact
+   * `profilePath` (strictly boundary-matched so personal Chrome and other profiles are never touched).
+   */
+  private async cleanupOrphanBrowserForProfile(profilePath: string): Promise<void> {
+    if (process.platform !== 'win32' || !profilePath) return
+    const psScript = [
+      '$target = $env:FOLLOWFREE_TARGET_PROFILE',
+      'if ($target) {',
+      '  $escaped = [Regex]::Escape($target)',
+      '  $pattern = "$escaped($|[\\s\\"\'\\\\/])"',
+      '  Get-CimInstance Win32_Process -Filter "Name=\'chrome.exe\' OR Name=\'msedge.exe\'" -ErrorAction SilentlyContinue |',
+      '    Where-Object { $_.CommandLine -and ($_.CommandLine -imatch $pattern) } |',
+      '    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
+      '}',
+    ].join('\n')
+
+    await new Promise<void>((resolve) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        {
+          timeout: 6000,
+          windowsHide: true,
+          env: { ...process.env, FOLLOWFREE_TARGET_PROFILE: profilePath },
+        },
+        () => resolve(),
+      )
+    })
+  }
+
   private async createBrowserContext(
     accountId: string,
     proxyUrl?: string,
@@ -1209,23 +1306,26 @@ export class WorkerService {
     while (usedSlots.has(slot)) slot += 1
     this.windowSlotByAccount.set(accountId, slot)
 
+    // Wait briefly if this exact profile just closed so Windows chrome.exe finishes releasing `lockfile`
+    const reopenCooldownMs =
+      process.platform === 'win32' ? PROFILE_REOPEN_COOLDOWN_MS_WIN : PROFILE_REOPEN_COOLDOWN_MS_UNIX
+    const lastClosedAt = this.lastProfileClosedAt.get(accountId) ?? 0
+    const elapsedSinceClose = Date.now() - lastClosedAt
+    if (lastClosedAt > 0 && elapsedSinceClose < reopenCooldownMs) {
+      await new Promise((resolve) => setTimeout(resolve, reopenCooldownMs - elapsedSinceClose))
+    }
+
     const { app, screen } = require('electron')
     const path = require('path')
     const fs = require('fs')
 
     const profilePath = path.join(app.getPath('userData'), 'profiles', accountId)
 
-    // Đảm bảo thư mục profile tồn tại và xoá lock file sót lại nếu crash
+    // Đảm bảo thư mục profile tồn tại và xoá lock file sót lại nếu crash (cả lockfile của Windows)
     if (!fs.existsSync(profilePath)) {
       fs.mkdirSync(profilePath, { recursive: true })
     } else {
-      const lockFiles = ['SingletonLock', 'SingletonCookie', 'SingletonSocket']
-      for (const lf of lockFiles) {
-        const lfPath = path.join(profilePath, lf)
-        if (fs.existsSync(lfPath)) {
-          try { fs.unlinkSync(lfPath) } catch { }
-        }
-      }
+      this.clearProfileLockFiles(profilePath)
     }
 
     const account = accountId ? this.store.findAccountById(accountId) : undefined
@@ -1260,13 +1360,14 @@ export class WorkerService {
       '--disable-dev-shm-usage',
       '--disable-blink-features=AutomationControlled',
       '--disk-cache-size=20000000',
-      '--js-flags=--max-old-space-size=2048',
-      '--disable-features=PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies',
+      '--js-flags=--max-old-space-size=1024',
+      '--disable-features=PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies,RendererCodeIntegrity',
       '--autoplay-policy=user-gesture-required',
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-session-crashed-bubble',
       '--hide-crash-restore-bubble',
+      ...(process.platform === 'win32' ? ['--disable-gpu-sandbox'] : []),
     ]
 
     if (effectiveProxy) {
@@ -1329,8 +1430,30 @@ export class WorkerService {
     )
 
     try {
-      const context = await chromium.launchPersistentContext(profilePath, contextOptions)
+      let context: BrowserContext
+      try {
+        context = await chromium.launchPersistentContext(profilePath, contextOptions)
+      } catch (firstErr) {
+        if (!isRecoverableBrowserLaunchError(firstErr)) {
+          throw firstErr
+        }
+        console.warn(
+          `[OmniProfile] ⚠️ Chrome đóng đột ngột khi mở "${account?.username || accountId}" -> dọn tiến trình & lockfile kẹt rồi tự mở lại...`,
+        )
+        await this.cleanupOrphanBrowserForProfile(profilePath)
+        this.clearProfileLockFiles(profilePath)
+        await new Promise((resolve) => setTimeout(resolve, 2500))
+        const retryOptions = {
+          ...contextOptions,
+          args: contextOptions.args.includes('--disable-gpu')
+            ? contextOptions.args
+            : [...contextOptions.args, '--disable-gpu'],
+        }
+        context = await chromium.launchPersistentContext(profilePath, retryOptions)
+      }
+
       context.on('close', () => {
+        this.lastProfileClosedAt.set(accountId, Date.now())
         this.activeProfileIds.delete(accountId)
         this.windowSlotByAccount.delete(accountId)
       })
@@ -1350,6 +1473,7 @@ export class WorkerService {
 
       return { context, page }
     } catch (err) {
+      this.lastProfileClosedAt.set(accountId, Date.now())
       this.activeProfileIds.delete(accountId)
       this.windowSlotByAccount.delete(accountId)
       throw err

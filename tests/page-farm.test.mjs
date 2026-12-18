@@ -9,6 +9,10 @@ const {
   detectPageCreationErrorText,
   isPageCreationSucceeded,
 } = require('../dist-electron/services/page-farm.service.js')
+const {
+  classifyBrowserLaunchError,
+  isRecoverableBrowserLaunchError,
+} = require('../dist-electron/services/worker.service.js')
 
 test('pickPageCategoryCandidates matches Vietnamese and English Facebook UIs', () => {
   const vi = pickPageCategoryCandidates(true)
@@ -112,4 +116,28 @@ test('PageFarmService guards busy profiles and missing accounts without launchin
   assert.equal(missingRes.success, false)
   assert.match(missingRes.msg, /Không tìm thấy tài khoản/i)
   assert.equal(sessionCalled, false)
+})
+
+test('classifyBrowserLaunchError distinguishes Windows Chrome sudden close from real proxy/network errors', () => {
+  // Exact Telegram screenshot error: Chrome closed on launch while --proxy-server= appeared in Browser logs
+  const chromeClosedWithProxyFlag = [
+    'browserType.launchPersistentContext: Target page, context or browser has been closed',
+    'Browser logs:',
+    '',
+    '<launching> C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe --no-sandbox --proxy-server=http://127.0.0.1:45123 --user-data-dir=C:\\Users\\Admin\\AppData\\Roaming\\followfree\\profiles\\acc_1',
+    '<launched> pid=14820',
+  ].join('\n')
+
+  const classifiedClosed = classifyBrowserLaunchError(chromeClosedWithProxyFlag)
+  assert.equal(classifiedClosed.kind, 'browser_closed')
+  assert.equal(isRecoverableBrowserLaunchError(chromeClosedWithProxyFlag), true)
+  assert.equal(classifiedClosed.summary.includes('<launching>'), false)
+
+  // Genuine proxy/network failures MUST still classify as proxy_network and NOT be treated as browser_closed
+  const realProxyErr = 'page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at https://www.facebook.com/'
+  assert.equal(classifyBrowserLaunchError(realProxyErr).kind, 'proxy_network')
+  assert.equal(isRecoverableBrowserLaunchError(realProxyErr), false)
+
+  const realConnRefused = 'Error: connect ECONNREFUSED 127.0.0.1:8888'
+  assert.equal(classifyBrowserLaunchError(realConnRefused).kind, 'proxy_network')
 })
