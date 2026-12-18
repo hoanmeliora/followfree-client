@@ -549,24 +549,23 @@ test('pickReplyAccountsForCycle prioritizes recently active hot accounts before 
   )
 })
 
-test('shouldContinueLiveMessengerHold waits 3m when candidate is online and switches accounts quickly when offline', () => {
-  // Candidate ONLINE -> stays open up to 3m
+test('shouldContinueLiveMessengerHold waits 3m when candidate is online and switches accounts immediately when offline', () => {
+  // Candidate ONLINE -> stays open up to 3m (even past 10m session as long as candidates keep messaging)
   const onlineHold = shouldContinueLiveMessengerHold({
     isAutoReplyActive: true,
     isRunning: true,
     hasActivityInSession: true,
-    sessionElapsedMs: 2 * 60_000,
+    sessionElapsedMs: 12 * 60_000,
     idleSinceLastActivityMs: 2 * 60_000,
-    repliedCount: 4,
+    repliedCount: 15,
     totalActiveAccounts: 5,
-    hasOtherHotAccounts: false,
     isCandidateOnline: true,
   })
   assert.equal(onlineHold.stayOpen, true)
   assert.equal(onlineHold.idleLimitMs, 3 * 60_000)
   assert.equal(onlineHold.reason, 'online_hold')
 
-  // Candidate ONLINE but silent for 3m -> closes (idle_timeout)
+  // Candidate ONLINE but silent for 3m -> closes (idle_timeout) to switch account
   const onlineTimeout = shouldContinueLiveMessengerHold({
     isAutoReplyActive: true,
     isRunning: true,
@@ -575,26 +574,24 @@ test('shouldContinueLiveMessengerHold waits 3m when candidate is online and swit
     idleSinceLastActivityMs: 3 * 60_000,
     repliedCount: 4,
     totalActiveAccounts: 5,
-    hasOtherHotAccounts: false,
     isCandidateOnline: true,
   })
   assert.equal(onlineTimeout.stayOpen, false)
   assert.equal(onlineTimeout.reason, 'idle_timeout')
 
-  // Candidate OFFLINE with multiple accounts -> switches to next account quickly after 25s
+  // Candidate OFFLINE (not typing) -> switches to next account IMMEDIATELY without wasting time
   const offlineSwitch = shouldContinueLiveMessengerHold({
     isAutoReplyActive: true,
     isRunning: true,
     hasActivityInSession: true,
-    sessionElapsedMs: 60_000,
-    idleSinceLastActivityMs: 30_000,
+    sessionElapsedMs: 20_000,
+    idleSinceLastActivityMs: 0,
     repliedCount: 2,
     totalActiveAccounts: 5,
-    hasOtherHotAccounts: false,
     isCandidateOnline: false,
   })
   assert.equal(offlineSwitch.stayOpen, false)
-  assert.equal(offlineSwitch.idleLimitMs, 25_000)
+  assert.equal(offlineSwitch.idleLimitMs, 0)
   assert.equal(offlineSwitch.reason, 'offline_switch')
 
   // Candidate hiding online status BUT actively typing -> stays open so AI never cuts off mid-reply
@@ -606,28 +603,25 @@ test('shouldContinueLiveMessengerHold waits 3m when candidate is online and swit
     idleSinceLastActivityMs: 40_000,
     repliedCount: 2,
     totalActiveAccounts: 5,
-    hasOtherHotAccounts: false,
     isCandidateOnline: false,
     isCandidateTyping: true,
   })
   assert.equal(typingHold.stayOpen, true)
   assert.equal(typingHold.reason, 'typing_hold')
 
-  // Multiple main accounts with another hot account waiting -> 7m rotation cap
-  assert.equal(
-    shouldContinueLiveMessengerHold({
-      isAutoReplyActive: true,
-      isRunning: true,
-      hasActivityInSession: true,
-      sessionElapsedMs: 7 * 60_000,
-      idleSinceLastActivityMs: 30_000,
-      repliedCount: 8,
-      totalActiveAccounts: 5,
-      hasOtherHotAccounts: true,
-      isCandidateOnline: true,
-    }).stayOpen,
-    false,
-  )
+  // Extreme safety cap (45m / 60 replies) stops runaway spam loop cleanly
+  const safetyCap = shouldContinueLiveMessengerHold({
+    isAutoReplyActive: true,
+    isRunning: true,
+    hasActivityInSession: true,
+    sessionElapsedMs: 45 * 60_000,
+    idleSinceLastActivityMs: 10_000,
+    repliedCount: 20,
+    totalActiveAccounts: 5,
+    isCandidateOnline: true,
+  })
+  assert.equal(safetyCap.stayOpen, false)
+  assert.equal(safetyCap.reason, 'safety_cap')
 
   // Quiet check with no activity -> never holds browser open unnecessarily
   assert.equal(
@@ -639,7 +633,6 @@ test('shouldContinueLiveMessengerHold waits 3m when candidate is online and swit
       idleSinceLastActivityMs: 10_000,
       repliedCount: 0,
       totalActiveAccounts: 1,
-      hasOtherHotAccounts: false,
       isCandidateOnline: false,
     }).stayOpen,
     false,
