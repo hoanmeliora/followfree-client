@@ -135,6 +135,10 @@ export function pickReplyAccountsForCycle<
 /**
  * Decides whether the browser window should stay open in "live hold" mode to keep
  * replying in real time to active candidates before closing to rest or rotate accounts.
+ * - Candidate ONLINE (or actively typing): waits up to 3m of silence (2m if another hot
+ *   account is waiting) because online candidates are highly likely to reply within 3m.
+ * - Candidate OFFLINE: briefly glances ~25s (multi-account) / ~45s (single-account) in case
+ *   the candidate hides online status, then closes immediately to check other accounts.
  */
 export function shouldContinueLiveMessengerHold(params: {
   isAutoReplyActive: boolean
@@ -145,13 +149,23 @@ export function shouldContinueLiveMessengerHold(params: {
   repliedCount: number
   totalActiveAccounts: number
   hasOtherHotAccounts: boolean
-}): { stayOpen: boolean; idleLimitMs: number; maxSessionMs: number; maxReplies: number } {
+  isCandidateOnline: boolean
+  isCandidateTyping?: boolean
+}): {
+  stayOpen: boolean
+  idleLimitMs: number
+  maxSessionMs: number
+  maxReplies: number
+  reason: 'online_hold' | 'typing_hold' | 'offline_grace' | 'offline_switch' | 'idle_timeout' | 'rotation_cap' | 'inactive'
+} {
   const isSingleAccount = params.totalActiveAccounts <= 1
-  const idleLimitMs = isSingleAccount
-    ? 4 * 60_000
-    : params.hasOtherHotAccounts
+  const idleLimitMs = params.isCandidateOnline
+    ? params.hasOtherHotAccounts && !isSingleAccount
       ? 2 * 60_000
       : 3 * 60_000
+    : isSingleAccount
+      ? 45_000
+      : 25_000
   const maxSessionMs = isSingleAccount
     ? 25 * 60_000
     : params.hasOtherHotAccounts
@@ -160,15 +174,30 @@ export function shouldContinueLiveMessengerHold(params: {
   const maxReplies = isSingleAccount ? 30 : 20
 
   if (!params.isAutoReplyActive || !params.isRunning || !params.hasActivityInSession) {
-    return { stayOpen: false, idleLimitMs, maxSessionMs, maxReplies }
-  }
-  if (params.idleSinceLastActivityMs >= idleLimitMs) {
-    return { stayOpen: false, idleLimitMs, maxSessionMs, maxReplies }
+    return { stayOpen: false, idleLimitMs, maxSessionMs, maxReplies, reason: 'inactive' }
   }
   if (params.sessionElapsedMs >= maxSessionMs || params.repliedCount >= maxReplies) {
-    return { stayOpen: false, idleLimitMs, maxSessionMs, maxReplies }
+    return { stayOpen: false, idleLimitMs, maxSessionMs, maxReplies, reason: 'rotation_cap' }
   }
-  return { stayOpen: true, idleLimitMs, maxSessionMs, maxReplies }
+  if (params.isCandidateTyping) {
+    return { stayOpen: true, idleLimitMs, maxSessionMs, maxReplies, reason: 'typing_hold' }
+  }
+  if (params.idleSinceLastActivityMs >= idleLimitMs) {
+    return {
+      stayOpen: false,
+      idleLimitMs,
+      maxSessionMs,
+      maxReplies,
+      reason: params.isCandidateOnline ? 'idle_timeout' : 'offline_switch',
+    }
+  }
+  return {
+    stayOpen: true,
+    idleLimitMs,
+    maxSessionMs,
+    maxReplies,
+    reason: params.isCandidateOnline ? 'online_hold' : 'offline_grace',
+  }
 }
 
 /**
@@ -999,6 +1028,8 @@ export class AiMessengerService {
       let processedThreadsCount = 0
       let lastActivityAt = Date.now()
       let hadLiveActivity = allUnreadThreads.length > 0
+      let activeCandidateOnline = false
+      let activeCandidateTyping = false
 
       const processThread = async (thread: SidebarThreadPreview, alreadyOpen = false): Promise<boolean> => {
         if ((!this.replyRunning && !forceManualCheck) || page.isClosed()) return false
@@ -1261,6 +1292,8 @@ export class AiMessengerService {
           repliedCountInSession += 1
           lastActivityAt = Date.now()
           hadLiveActivity = true
+          activeCandidateOnline = Boolean(convo.isCandidateOnline)
+          activeCandidateTyping = Boolean(convo.isCandidateTyping)
           this.hotAccountTimestamps.set(account.id, lastActivityAt)
           this.store.recordAiSentText(threadKey, aiReply.reply)
           this.store.addAiRepliedSignature(sig)
@@ -1405,6 +1438,8 @@ export class AiMessengerService {
             repliedCountInSession += 1
             lastActivityAt = Date.now()
             hadLiveActivity = true
+            activeCandidateOnline = Boolean(convo.isCandidateOnline)
+            activeCandidateTyping = Boolean(convo.isCandidateTyping)
             interviewCareSentCount += 1
             processedThreadsCount += 1
             this.hotAccountTimestamps.set(account.id, lastActivityAt)
@@ -1574,6 +1609,8 @@ export class AiMessengerService {
             repliedCountInSession += 1
             lastActivityAt = Date.now()
             hadLiveActivity = true
+            activeCandidateOnline = Boolean(convo.isCandidateOnline)
+            activeCandidateTyping = Boolean(convo.isCandidateTyping)
             followUpSentCount += 1
             processedThreadsCount += 1
             this.hotAccountTimestamps.set(account.id, lastActivityAt)
@@ -1660,6 +1697,8 @@ export class AiMessengerService {
         repliedCount: repliedCountInSession,
         totalActiveAccounts: activeMainAccounts.length,
         hasOtherHotAccounts: countOtherHotAccounts(),
+        isCandidateOnline: activeCandidateOnline,
+        isCandidateTyping: activeCandidateTyping,
       })
 
       if (liveHoldDecision.stayOpen && !page.isClosed()) {
@@ -1668,16 +1707,23 @@ export class AiMessengerService {
           await switchToAllInboxTab(page).catch(() => {})
           await sleep(randomInt(900, 1600))
         }
-        const idleMins = Math.round(liveHoldDecision.idleLimitMs / 60_000)
         const maxMins = Math.round(liveHoldDecision.maxSessionMs / 60_000)
-        this.log(
-          `🟢 [${accountLabel}] Đang có khách nhắn tin -> giữ cửa sổ trực nóng liên tục (im ắng ${idleMins}p hoặc tối đa ${maxMins}p mới nghỉ/xoay nick)...`,
-        )
+        if (activeCandidateOnline) {
+          const idleMins = Math.round(liveHoldDecision.idleLimitMs / 60_000)
+          this.log(
+            `🟢 [${accountLabel}] Khách đang online -> giữ cửa sổ trực nóng chờ rep trong ~${idleMins} phút (tối đa ${maxMins}p rồi xoay nick)...`,
+          )
+        } else {
+          const graceSec = Math.round(liveHoldDecision.idleLimitMs / 1000)
+          this.log(
+            `⚫ [${accountLabel}] Khách đang offline/ẩn online -> nán nhanh ~${graceSec}s phòng rep liền rồi chuyển sang nick khác kiểm tra...`,
+          )
+        }
 
         let liveExtraReplies = 0
         while (liveHoldDecision.stayOpen && !page.isClosed()) {
-          // Chờ nhịp 10-17s chia nhỏ từng đoạn 2s để phản hồi dừng ngay nếu Chủ tắt AI
-          const pollWaitMs = randomInt(10_000, 17_000)
+          // Chờ nhịp 10-16s (chia nhỏ từng đoạn 2s để phản hồi dừng ngay nếu Chủ tắt AI)
+          const pollWaitMs = activeCandidateOnline ? randomInt(10_000, 16_000) : randomInt(9_000, 13_000)
           const waitUntil = Date.now() + pollWaitMs
           let didMicroAction = false
           while (Date.now() < waitUntil && this.replyRunning && !page.isClosed()) {
@@ -1697,12 +1743,14 @@ export class AiMessengerService {
             break
           }
 
-          // 1) Kiểm tra ngay khung chat đang mở ở cột phải (khách vừa trả lời nối tiếp)
+          // 1) Kiểm tra ngay khung chat đang mở ở cột phải (cập nhật trạng thái online/typing theo thời gian thực + bắt tin rep mới)
           const currentUrl = page.url().split('?')[0]
           if (/\/messages\/(?:e2ee\/)?t\/[a-zA-Z0-9._-]+/i.test(currentUrl)) {
             const activeKey = normalizeThreadKey(currentUrl)
+            const livePanel = await readActiveChatPanel(page, '', true)
+            activeCandidateOnline = Boolean(livePanel.isCandidateOnline)
+            activeCandidateTyping = Boolean(livePanel.isCandidateTyping)
             if (!this.store.isAiThreadHardPaused(activeKey)) {
-              const livePanel = await readActiveChatPanel(page, '', true)
               const liveNorm = livePanel.messages
                 .map((m) => ({
                   sender: m.sender,
@@ -1759,12 +1807,20 @@ export class AiMessengerService {
             repliedCount: repliedCountInSession,
             totalActiveAccounts: activeMainAccounts.length,
             hasOtherHotAccounts: countOtherHotAccounts(),
+            isCandidateOnline: activeCandidateOnline,
+            isCandidateTyping: activeCandidateTyping,
           })
         }
 
         const holdDurationSec = Math.round((Date.now() - sessionStartedAt) / 1000)
+        const exitNote =
+          liveHoldDecision.reason === 'offline_switch'
+            ? 'khách đã offline -> chuyển nhanh sang nick khác kiểm tra'
+            : liveHoldDecision.reason === 'rotation_cap'
+              ? 'đến lượt xoay sang nick khác kiểm tra'
+              : 'khách đã im ắng hết'
         this.log(
-          `✅ [${accountLabel}] Kết thúc phiên trực nóng (${holdDurationSec}s, +${liveExtraReplies} lượt rep nối tiếp; tổng ${repliedCountInSession} lượt rep).`,
+          `✅ [${accountLabel}] Kết thúc phiên trực nóng (${holdDurationSec}s, +${liveExtraReplies} lượt rep nối tiếp; tổng ${repliedCountInSession} lượt rep · ${exitNote}).`,
         )
       }
 

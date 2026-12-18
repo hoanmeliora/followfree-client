@@ -232,6 +232,8 @@ export interface ActiveChatPanelData {
   profileUrl: string
   messages: Array<{ sender: 'them' | 'me'; text: string; isNonText?: boolean }>
   lastOutgoingSeen?: boolean
+  isCandidateOnline?: boolean
+  isCandidateTyping?: boolean
 }
 
 export interface CapturedChatImage {
@@ -1200,7 +1202,33 @@ export async function readActiveChatPanel(
           }
         }
 
-        return { candidateName: headerName, presenceStatus, profileUrl, messages, lastOutgoingSeen }
+        // Detect whether candidate is actively typing right now (even if they hide online status)
+        let isCandidateTyping = Boolean(
+          document.querySelector(
+            'div[role="main"] [aria-label*="đang nhập" i], div[role="main"] [aria-label*="is typing" i], div[role="main"] [aria-label*="typing" i]',
+          ),
+        )
+        if (!isCandidateTyping) {
+          const tailForTyping = msgRows.slice(-2)
+          for (const tr of tailForTyping) {
+            const txt = (tr.innerText || '').trim().toLowerCase()
+            if (/đang nhập|is typing|\btyping\b/.test(txt)) {
+              isCandidateTyping = true
+              break
+            }
+          }
+        }
+        const isCandidateOnline = presenceStatus.startsWith('🟢') || isCandidateTyping
+
+        return {
+          candidateName: headerName,
+          presenceStatus,
+          profileUrl,
+          messages,
+          lastOutgoingSeen,
+          isCandidateOnline,
+          isCandidateTyping,
+        }
       },
       { fbLabel: fallbackLabel, withMedia: includeMediaAndFallbackNodes },
     )
@@ -1210,6 +1238,8 @@ export async function readActiveChatPanel(
       profileUrl: '',
       messages: [] as Array<{ sender: 'them' | 'me'; text: string; isNonText?: boolean }>,
       lastOutgoingSeen: false,
+      isCandidateOnline: false,
+      isCandidateTyping: false,
     }))
 }
 

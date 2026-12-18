@@ -549,38 +549,71 @@ test('pickReplyAccountsForCycle prioritizes recently active hot accounts before 
   )
 })
 
-test('shouldContinueLiveMessengerHold stays open during active chat and closes after quiet idle or rotation cap', () => {
-  // Single main account with recent candidate reply -> stays open
-  assert.equal(
-    shouldContinueLiveMessengerHold({
-      isAutoReplyActive: true,
-      isRunning: true,
-      hasActivityInSession: true,
-      sessionElapsedMs: 2 * 60_000,
-      idleSinceLastActivityMs: 60_000,
-      repliedCount: 4,
-      totalActiveAccounts: 1,
-      hasOtherHotAccounts: false,
-    }).stayOpen,
-    true,
-  )
+test('shouldContinueLiveMessengerHold waits 3m when candidate is online and switches accounts quickly when offline', () => {
+  // Candidate ONLINE -> stays open up to 3m
+  const onlineHold = shouldContinueLiveMessengerHold({
+    isAutoReplyActive: true,
+    isRunning: true,
+    hasActivityInSession: true,
+    sessionElapsedMs: 2 * 60_000,
+    idleSinceLastActivityMs: 2 * 60_000,
+    repliedCount: 4,
+    totalActiveAccounts: 5,
+    hasOtherHotAccounts: false,
+    isCandidateOnline: true,
+  })
+  assert.equal(onlineHold.stayOpen, true)
+  assert.equal(onlineHold.idleLimitMs, 3 * 60_000)
+  assert.equal(onlineHold.reason, 'online_hold')
 
-  // Single main account idle for 4+ minutes -> closes to rest/nurture
-  assert.equal(
-    shouldContinueLiveMessengerHold({
-      isAutoReplyActive: true,
-      isRunning: true,
-      hasActivityInSession: true,
-      sessionElapsedMs: 8 * 60_000,
-      idleSinceLastActivityMs: 4 * 60_000,
-      repliedCount: 6,
-      totalActiveAccounts: 1,
-      hasOtherHotAccounts: false,
-    }).stayOpen,
-    false,
-  )
+  // Candidate ONLINE but silent for 3m -> closes (idle_timeout)
+  const onlineTimeout = shouldContinueLiveMessengerHold({
+    isAutoReplyActive: true,
+    isRunning: true,
+    hasActivityInSession: true,
+    sessionElapsedMs: 5 * 60_000,
+    idleSinceLastActivityMs: 3 * 60_000,
+    repliedCount: 4,
+    totalActiveAccounts: 5,
+    hasOtherHotAccounts: false,
+    isCandidateOnline: true,
+  })
+  assert.equal(onlineTimeout.stayOpen, false)
+  assert.equal(onlineTimeout.reason, 'idle_timeout')
 
-  // Multiple main accounts with another hot account waiting -> shorter 2m idle / 7m rotation cap
+  // Candidate OFFLINE with multiple accounts -> switches to next account quickly after 25s
+  const offlineSwitch = shouldContinueLiveMessengerHold({
+    isAutoReplyActive: true,
+    isRunning: true,
+    hasActivityInSession: true,
+    sessionElapsedMs: 60_000,
+    idleSinceLastActivityMs: 30_000,
+    repliedCount: 2,
+    totalActiveAccounts: 5,
+    hasOtherHotAccounts: false,
+    isCandidateOnline: false,
+  })
+  assert.equal(offlineSwitch.stayOpen, false)
+  assert.equal(offlineSwitch.idleLimitMs, 25_000)
+  assert.equal(offlineSwitch.reason, 'offline_switch')
+
+  // Candidate hiding online status BUT actively typing -> stays open so AI never cuts off mid-reply
+  const typingHold = shouldContinueLiveMessengerHold({
+    isAutoReplyActive: true,
+    isRunning: true,
+    hasActivityInSession: true,
+    sessionElapsedMs: 90_000,
+    idleSinceLastActivityMs: 40_000,
+    repliedCount: 2,
+    totalActiveAccounts: 5,
+    hasOtherHotAccounts: false,
+    isCandidateOnline: false,
+    isCandidateTyping: true,
+  })
+  assert.equal(typingHold.stayOpen, true)
+  assert.equal(typingHold.reason, 'typing_hold')
+
+  // Multiple main accounts with another hot account waiting -> 7m rotation cap
   assert.equal(
     shouldContinueLiveMessengerHold({
       isAutoReplyActive: true,
@@ -591,6 +624,7 @@ test('shouldContinueLiveMessengerHold stays open during active chat and closes a
       repliedCount: 8,
       totalActiveAccounts: 5,
       hasOtherHotAccounts: true,
+      isCandidateOnline: true,
     }).stayOpen,
     false,
   )
@@ -606,6 +640,7 @@ test('shouldContinueLiveMessengerHold stays open during active chat and closes a
       repliedCount: 0,
       totalActiveAccounts: 1,
       hasOtherHotAccounts: false,
+      isCandidateOnline: false,
     }).stayOpen,
     false,
   )
