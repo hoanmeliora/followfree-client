@@ -16,6 +16,10 @@ const {
   isRecruiterCommentText,
   isAnonymousAuthorName,
   getCleanPostWords,
+  parseCommentCountLabel,
+  isViewCommentsButtonLabel,
+  isInlineExpandCommentsLabel,
+  shouldInspectHrPostComments,
 } = require('../dist-electron/services/scanner/scanner.service.js')
 
 test('normalizeLocalProxyUrl keeps full proxy URL intact without double-prefixing', () => {
@@ -318,4 +322,225 @@ test('evaluateGroupFeedAgeStep skips >3-day posts, preserves streak on unknown t
     stopped = res.stopGroup
   }
   assert.equal(stopped, true)
+})
+
+test('parseCommentCountLabel & isViewCommentsButtonLabel identify comment triggers and ignore bare Comment / See more buttons', () => {
+  assert.equal(parseCommentCountLabel('1 bình luận'), 1)
+  assert.equal(parseCommentCountLabel('12 bình luận'), 12)
+  assert.equal(parseCommentCountLabel('1,2K bình luận'), 1200)
+  assert.equal(parseCommentCountLabel('1,5 nghìn bình luận'), 1500)
+  assert.equal(parseCommentCountLabel('1.200 bình luận'), 1200)
+  assert.equal(parseCommentCountLabel('Xem tất cả 18 bình luận'), 18)
+  assert.equal(parseCommentCountLabel('Xem 4 bình luận trước'), 4)
+  assert.equal(parseCommentCountLabel('15 comments'), 15)
+  assert.equal(parseCommentCountLabel('2.4K comments'), 2400)
+  assert.equal(parseCommentCountLabel('View all 9 comments'), 9)
+  assert.equal(parseCommentCountLabel('View 3 more comments'), 3)
+
+  // Bare composer buttons, share counts, replies, and "Xem thêm / See more" MUST return 0 / false
+  for (const nonTrigger of [
+    'Bình luận',
+    'Comment',
+    'Viết bình luận',
+    'Leave a comment',
+    'Xem thêm',
+    'See more',
+    '5 lượt chia sẻ',
+    '5 shares',
+    'Xem 2 phản hồi',
+    'Phản hồi',
+    'Thích',
+  ]) {
+    assert.equal(parseCommentCountLabel(nonTrigger), 0, `Expected 0 count for: ${nonTrigger}`)
+    assert.equal(isViewCommentsButtonLabel(nonTrigger), false, `Must NOT treat as view-comments trigger: ${nonTrigger}`)
+  }
+
+  for (const trigger of [
+    '5 bình luận',
+    'Xem bình luận',
+    'Xem thêm bình luận',
+    'Xem tất cả 12 bình luận',
+    'Xem 3 bình luận trước',
+    '12 comments',
+    'View comments',
+    'View more comments',
+    'View all 12 comments',
+    'View previous comments',
+  ]) {
+    assert.equal(isViewCommentsButtonLabel(trigger), true, `Should detect view-comments trigger: ${trigger}`)
+  }
+
+  assert.equal(isInlineExpandCommentsLabel('Xem thêm bình luận'), true)
+  assert.equal(isInlineExpandCommentsLabel('View all 12 comments'), true)
+  assert.equal(isInlineExpandCommentsLabel('5 bình luận'), false)
+})
+
+test('shouldInspectHrPostComments opens comments only on fresh HR posts that have comments and skips candidates/spam/old/zero-comment posts', () => {
+  // 1. Fresh HR post with comments -> inspect comments (without expanding "Xem thêm")
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 1,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Bài viết dài bị cắt ngắn bởi nút "Xem thêm" (Bản tin tuyển dụng/bán hàng dài của HR)',
+      content: 'TUYỂN GẤP CÔNG NHÂN QISDA ĐỒNG VĂN 4 THƯỞNG 16.55 TRIỆU... Xem thêm',
+      industryMode: 'RECRUITMENT',
+      commentCount: 8,
+      hasCommentTrigger: true,
+      visibleCommentCount: 0,
+    }),
+    true,
+  )
+
+  // 2. Short HR post rejected as no-keyword match still recognized by KCN/recruitment signals when it has comments
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 0,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Không trùng bất kỳ từ khóa nào trong danh sách bạn đã cài đặt',
+      content: 'Qisda ĐV4 thưởng 16tr55 nam nữ đi làm ngay',
+      industryMode: 'RECRUITMENT',
+      commentCount: 5,
+      hasCommentTrigger: true,
+      visibleCommentCount: 1,
+    }),
+    true,
+  )
+
+  // 3. HR post with 0 comments -> MUST NOT click anything
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 0,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Bài viết dài hơn 30 từ (85 từ - bản tin tuyển dụng/JD dài của HR)',
+      content: 'TUYỂN GẤP NAM NỮ WNC ĐỒNG VĂN 3 LCB 5TR6 PC 1TR9...',
+      industryMode: 'RECRUITMENT',
+      commentCount: 0,
+      hasCommentTrigger: false,
+      visibleCommentCount: 0,
+    }),
+    false,
+  )
+
+  // 4. Stale HR post (> 3 days old) even with 40 comments -> skip completely
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 5,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Phát hiện bài đăng tuyển dụng của HR/Công ty (LCB/Tuyển gấp/Phụ cấp/Quyền lợi)',
+      content: 'TUYỂN GẤP QISDA ĐV4',
+      industryMode: 'RECRUITMENT',
+      commentCount: 40,
+      hasCommentTrigger: true,
+      visibleCommentCount: 3,
+    }),
+    false,
+  )
+
+  // 5. Previously scanned HR post: allowed ONLY when < 24h (ageDays === 0), never when >= 24h
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: true,
+      ageDays: 0,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Phát hiện bài đăng tuyển dụng của HR/Công ty',
+      content: 'WNC Đồng Văn 3 tuyển nam nữ chính thức',
+      industryMode: 'RECRUITMENT',
+      commentCount: 6,
+      hasCommentTrigger: true,
+      visibleCommentCount: 0,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: true,
+      ageDays: 1,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Phát hiện bài đăng tuyển dụng của HR/Công ty',
+      content: 'WNC Đồng Văn 3 tuyển nam nữ chính thức',
+      industryMode: 'RECRUITMENT',
+      commentCount: 6,
+      hasCommentTrigger: true,
+      visibleCommentCount: 0,
+    }),
+    false,
+  )
+
+  // 6. Genuine candidate job-seeker post -> NEVER open comments (those comments are rival HRs)
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 0,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: true,
+      content: 'Em nữ 2k3 tìm việc làm ngồi ĐV4 ạ',
+      industryMode: 'RECRUITMENT',
+      commentCount: 15,
+      hasCommentTrigger: true,
+      visibleCommentCount: 2,
+    }),
+    false,
+  )
+
+  // 7. Room rental / transport / seller / excluded-keyword / off-topic posts -> NEVER open comments
+  for (const rejectCase of [
+    { rejectReason: 'Phát hiện bài viết cho thuê phòng trọ/nhà trọ/ở ghép/bất động sản', content: 'Cho thuê phòng trọ ĐV4' },
+    { rejectReason: 'Phát hiện bài viết dịch vụ xe ghép/taxi/nhà xe/vận chuyển hành khách', content: 'Xe ghép Hà Nam - Hà Nội' },
+    { rejectReason: 'Trúng từ khóa loại trừ: "bán sim"', content: 'Bán sim tuyển cộng tác viên' },
+    { rejectReason: 'Không trùng bất kỳ từ khóa nào trong danh sách bạn đã cài đặt', content: 'Hôm nay trời mưa to quá các bác ạ' },
+    { rejectReason: 'Bài viết dài hơn 30 từ (85 từ - bản tin tuyển dụng/JD dài của HR)', content: 'Thanh lý chăn ga gối đệm giá rẻ freeship toàn quốc đặt hàng ngay hôm nay' },
+  ]) {
+    assert.equal(
+      shouldInspectHrPostComments({
+        scanCommentsEnabled: true,
+        isPreviouslyScanned: false,
+        ageDays: 0,
+        maxAgeDays: 3,
+        postMatchedAsCandidate: false,
+        rejectReason: rejectCase.rejectReason,
+        content: rejectCase.content,
+        industryMode: 'RECRUITMENT',
+        commentCount: 20,
+        hasCommentTrigger: true,
+        visibleCommentCount: 2,
+      }),
+      false,
+      `Must skip comments for: ${rejectCase.rejectReason}`,
+    )
+  }
+
+  // 8. Comment scanning disabled -> always false
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: false,
+      isPreviouslyScanned: false,
+      ageDays: 0,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Phát hiện bài đăng tuyển dụng của HR/Công ty',
+      content: 'TUYỂN GẤP QISDA',
+      industryMode: 'RECRUITMENT',
+      commentCount: 12,
+      hasCommentTrigger: true,
+      visibleCommentCount: 2,
+    }),
+    false,
+  )
 })

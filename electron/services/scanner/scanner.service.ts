@@ -23,6 +23,10 @@ interface RawPost {
   postUrl: string
   postTimeText?: string
   comments?: RawComment[]
+  cardDomId?: string
+  commentCount?: number
+  hasCommentTrigger?: boolean
+  hasCommentSortFilter?: boolean
 }
 
 const EN_MONTH_MAP: Record<string, number> = {
@@ -755,7 +759,7 @@ export function evaluatePostMatch(
       return {
         matched: false,
         matchedKeywords: [],
-        rejectReason: 'Bài viết dài bị cắt ngắn bởi nút "Xem thêm" (Bản tin tuyển dụng/bán hàng dài của HR)',
+        rejectReason: 'Bài viết dài bị cắt ngắn bởi nút "Xem thêm" (Bản tin tuyển dụng/JD dài của HR)',
       }
     }
 
@@ -1339,6 +1343,9 @@ const SELLER_OR_SPAM_REJECT_MARKERS = [
 export function isSellerOrSpamRejectReason(rejectReason?: string): boolean {
   if (!rejectReason) return false
   const lower = rejectReason.toLowerCase()
+  if ((lower.includes('tuyển dụng') || lower.includes('của hr')) && !lower.includes('của shop')) {
+    return false
+  }
   return SELLER_OR_SPAM_REJECT_MARKERS.some((marker) => lower.includes(marker))
 }
 
@@ -1360,6 +1367,177 @@ export function shouldRescanHrPostComments(params: {
   if (params.postMatchedAsCandidate) return false
   if (isSellerOrSpamRejectReason(params.rejectReason)) return false
   return true
+}
+
+const COMMENT_STATS_COUNT_PATTERN =
+  /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:bình\s*luận|binh\s*luan|comments?)$/i
+
+const COMMENT_VIEW_WITH_COUNT_PATTERN =
+  /^(?:xem(?:\s+(?:thêm|them|tất\s*cả|tat\s*ca))?|view(?:\s+(?:all|more))?)\s+(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:(?:more|previous|other|thêm|them|trước|truoc)\s+)?(?:bình\s*luận|binh\s*luan|comments?)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?$/i
+
+const COMMENT_INLINE_EXPAND_PATTERN =
+  /^(?:xem\s+(?:thêm|them|tất\s*cả|tat\s*ca)?\s*(?:\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|nghin|triệu|trieu|tr)?\s*)?(?:(?:thêm|them|trước|truoc)\s+)?(?:bình\s*luận|binh\s*luan)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?|view\s+(?:(?:all|more|previous|other)\s+)?(?:\d+(?:[.,]\d+)?\s*[km]?\s+)?(?:(?:more|previous|other)\s+)?comments?)$/i
+
+function parseScaledCount(rawNum: string, suffix?: string): number {
+  const unit = (suffix || '').toLowerCase()
+  if (unit === 'k' || unit === 'nghìn' || unit === 'nghin') {
+    const val = parseFloat(rawNum.replace(',', '.'))
+    return Number.isFinite(val) ? Math.round(val * 1000) : 0
+  }
+  if (unit === 'm' || unit === 'tr' || unit === 'triệu' || unit === 'trieu') {
+    const val = parseFloat(rawNum.replace(',', '.'))
+    return Number.isFinite(val) ? Math.round(val * 1_000_000) : 0
+  }
+  const integerDigits = rawNum.replace(/[.,]/g, '')
+  const val = parseInt(integerDigits, 10)
+  return Number.isFinite(val) ? val : 0
+}
+
+/**
+ * Parses a Facebook comment-count or view-comments label (e.g. "5 bình luận",
+ * "1,2K bình luận", "Xem tất cả 12 bình luận", "14 comments") into an integer count.
+ * Returns 0 for bare action buttons ("Bình luận", "Comment") or unrelated labels.
+ */
+export function parseCommentCountLabel(label?: string): number {
+  if (!label) return 0
+  const clean = label.replace(/\s+/g, ' ').trim()
+  if (!clean || clean.length > 65) return 0
+
+  const statsMatch = clean.match(COMMENT_STATS_COUNT_PATTERN)
+  if (statsMatch) {
+    return parseScaledCount(statsMatch[1], statsMatch[2])
+  }
+
+  const viewMatch = clean.match(COMMENT_VIEW_WITH_COUNT_PATTERN)
+  if (viewMatch) {
+    return parseScaledCount(viewMatch[1], viewMatch[2])
+  }
+
+  return 0
+}
+
+/**
+ * Returns true if a button/link label opens or expands existing comments on a post
+ * (never matches the bare "Bình luận" / "Comment" composer button or "Xem thêm" / "See more").
+ */
+export function isViewCommentsButtonLabel(label?: string): boolean {
+  if (!label) return false
+  const clean = label.replace(/\s+/g, ' ').trim()
+  if (!clean || clean.length > 65) return false
+  if (parseCommentCountLabel(clean) > 0) return true
+  return COMMENT_INLINE_EXPAND_PATTERN.test(clean)
+}
+
+/**
+ * Returns true when a label is an inline comment-expansion button ("Xem thêm bình luận",
+ * "Xem tất cả 12 bình luận", "View more comments") rather than the stats count bar.
+ */
+export function isInlineExpandCommentsLabel(label?: string): boolean {
+  if (!label) return false
+  const clean = label.replace(/\s+/g, ' ').trim()
+  if (!clean || clean.length > 65) return false
+  return COMMENT_INLINE_EXPAND_PATTERN.test(clean)
+}
+
+const HR_REJECT_REASON_MARKERS = [
+  'tuyển dụng',
+  'nhà tuyển dụng',
+  'hr',
+  'đối thủ',
+  'xem thêm',
+  'bản tin',
+  'dài hơn',
+  'dài bất thường',
+  'đang tuyển',
+  'cần tuyển',
+  'tờ rơi',
+  'banner',
+  'chỉ có ảnh',
+] as const
+
+const RECRUITMENT_POST_SIGNAL_PATTERN =
+  /\b(?:tuyen|tuyen\s*dung|lcb|luong|phu\s*cap|kcn|dong\s*van|cong\s*ty|cty|qisda|wnc|wistron|thoi\s*vu|chinh\s*thuc|ca\s*ngay|ca\s*dem|tang\s*ca|di\s*lam|phong\s*van|pvtt|nam\s*nu|cong\s*nhan|lao\s*dong|thuong|ho\s*tro)\b/i
+
+const SPA_COMPETITOR_REJECT_MARKERS = [
+  'spa',
+  'thẩm mỹ',
+  'bài pr',
+  'quảng cáo dịch vụ',
+  'bảng giá',
+  'dài hơn',
+] as const
+
+export function isHrRecruitmentPostCandidateForComments(params: {
+  content: string
+  rejectReason?: string
+  industryMode?: 'RECRUITMENT' | 'SPA_BEAUTY'
+}): boolean {
+  const lowerReason = (params.rejectReason || '').toLowerCase()
+  if (lowerReason.includes('từ khóa loại trừ')) return false
+  if (isSellerOrSpamRejectReason(params.rejectReason)) return false
+
+  const rawContent = params.content || ''
+  const normContent = normalizeText(rawContent)
+  const teencodeContent = normalizeTeencode(normContent)
+  if (isRoomRentalPost(normContent, teencodeContent) || isTransportServicePost(normContent, teencodeContent)) {
+    return false
+  }
+  if (HARD_SELLER_PATTERNS.some((p) => p.test(normContent) || p.test(teencodeContent))) {
+    return false
+  }
+
+  if (params.industryMode === 'SPA_BEAUTY') {
+    return SPA_COMPETITOR_REJECT_MARKERS.some((marker) => lowerReason.includes(marker))
+  }
+
+  if (HR_REJECT_REASON_MARKERS.some((marker) => lowerReason.includes(marker))) {
+    return true
+  }
+
+  return RECRUITMENT_POST_SIGNAL_PATTERN.test(normContent)
+}
+
+/**
+ * Decides whether the scanner should open/inspect comments on a rejected feed post
+ * to harvest genuine job-seeker comments.
+ *
+ * Rules:
+ * - Never opens comments on candidate job-seeker posts (those comments are rival HRs).
+ * - Never opens comments on spam, seller, room-rental, transport, or excluded-keyword posts.
+ * - Never opens comments when the post has zero comments and no comment-view trigger.
+ * - Never opens comments on stale posts (> maxAgeDays) or previously scanned posts >= 24h old.
+ */
+export function shouldInspectHrPostComments(params: {
+  scanCommentsEnabled: boolean
+  isPreviouslyScanned: boolean
+  ageDays: number | null
+  maxAgeDays: number
+  postMatchedAsCandidate: boolean
+  rejectReason?: string
+  content: string
+  industryMode?: 'RECRUITMENT' | 'SPA_BEAUTY'
+  commentCount: number
+  hasCommentTrigger: boolean
+  visibleCommentCount: number
+}): boolean {
+  if (!params.scanCommentsEnabled) return false
+  if (params.postMatchedAsCandidate) return false
+
+  const hasAnyComments =
+    params.commentCount > 0 || params.hasCommentTrigger || params.visibleCommentCount > 0
+  if (!hasAnyComments) return false
+
+  if (params.isPreviouslyScanned) {
+    if (params.ageDays !== 0) return false
+  } else if (params.ageDays !== null && params.ageDays > params.maxAgeDays) {
+    return false
+  }
+
+  return isHrRecruitmentPostCandidateForComments({
+    content: params.content,
+    rejectReason: params.rejectReason,
+    industryMode: params.industryMode,
+  })
 }
 
 export function computeNextGroupCursor(
@@ -2410,13 +2588,15 @@ export class ScannerService {
    * Switches Facebook's default "Most relevant / Phù hợp nhất" comment filter
    * to "All comments / Tất cả bình luận" (or "Newest / Mới nhất" fallback) so short
    * comments like ".", "ib", "chấm" are not hidden by Facebook's relevance filter.
+   * When scopeSelector is provided, only targets the sort button inside that post card or modal.
    */
-  private async switchCommentsToAll(page: Page, maxDropdowns: number = 1): Promise<void> {
+  private async switchCommentsToAll(page: Page, maxDropdowns: number = 1, scopeSelector?: string): Promise<void> {
     if (page.isClosed()) return
     try {
+      const root = scopeSelector ? page.locator(scopeSelector).first() : page
       for (let attempt = 0; attempt < maxDropdowns; attempt++) {
         if (page.isClosed()) break
-        const sortBtn = page
+        const sortBtn = root
           .locator('div[role="button"], span[role="button"]')
           .filter({ hasText: /^Phù hợp nhất$|^Most relevant$/i })
           .first()
@@ -2425,6 +2605,7 @@ export class ScannerService {
         await this.safeHumanClick(sortBtn)
         await sleep(randomBetween(550, 950))
 
+        // Facebook renders dropdown menus inside a root portal, so always locate menu items on `page`
         const allCommentsItem = page
           .locator('div[role="menuitem"], div[role="menuitemradio"]')
           .filter({ hasText: /Tất cả bình luận|All comments/i })
@@ -2501,72 +2682,118 @@ export class ScannerService {
     const existingLeads = this.store.getLeads()
     const scannedPostIds = new Set(this.store.getScannedPostIds())
     const newlyScannedIds: string[] = []
+    const inspectedCommentPostKeys = new Set<string>()
+    const MAX_HR_COMMENT_EXPANSIONS_PER_ROUND = 3
+
+    const defaultCandidateCommentKws = config.industryMode === 'SPA_BEAUTY' ? [
+      'gia sao', 'giá sao', 'xin gia', 'xin giá', 'ib gia', 'ib giá', 'inbox gia', 'inbox giá',
+      'bao nhieu tien', 'bao nhiêu tiền', 'bao nhieu 1 buoi', 'bao nhiêu 1 buổi', 'may buoi', 'mấy buổi',
+      'o dau vay', 'ở đâu vậy', 'dia chi o dau', 'địa chỉ ở đâu', 'o dau a', 'ở đâu ạ',
+      'tu van', 'tư vấn', 'tu van em', 'tư vấn em', 'co dau ko', 'có đau không',
+      'tri mun', 'trị mụn', 'nan mun', 'nặn mụn', 'triet long', 'triệt lông',
+      'lam nail', 'làm nail', 'noi mi', 'nối mi', 'cham soc da', 'chăm sóc da',
+    ] : [
+      'xin viec', 'xin việc', 'tim viec', 'tìm việc', 'can viec', 'cần việc',
+      'con tuyen', 'còn tuyển', 'con tuyen ko', 'còn tuyển không', 'con nhan ko', 'còn nhận không',
+      'con khong a', 'còn không ạ', 'con ko a', 'còn ko ạ', 'con ca', 'còn ca',
+      'xin jd', 'apply', 'nop cv', 'nộp cv', 'xin info', 'xin tt', 'xin thong tin', 'cho e xin tt', 'cho em xin tt',
+      'ib', 'inbox', 'quan tam', 'quan tâm', 'qtam', 'e quan tam', 'em quan tam',
+      'nhan nam', 'nhan nu', 'nhận nam', 'nhận nữ', 'nam duoc ko', 'nam được không',
+      'nu duoc ko', 'nữ được không', 'chua du 18', 'chưa đủ 18', 'du 18 tuoi',
+      'ca dem', 'ca ngay', 'thoi vu', 'thời vụ', 'co nhan thoi vu ko',
+      'lam o dau', 'làm ở đâu', 'cty nao', 'công ty nào', 'cv gi', 'công việc gì',
+      'xin slot', 'e xin slot', 'em xin slot', 'cho e 1 slot', '1 slot',
+      'di lam ngay', 'đi làm ngay', 'di lam luon', 'đi làm luôn',
+    ]
+    const commentFilterKws = Array.from(new Set([
+      ...(config.commentKeywords || []),
+      ...(config.keywords || []),
+      ...defaultCandidateCommentKws,
+    ]))
+    const scanCommentsEnabled = Boolean(config.scanComments || (config.commentKeywords && config.commentKeywords.length > 0))
 
     const collect = async (): Promise<boolean> => {
+      // Chỉ đóng popup chắn màn hình — TUYỆT ĐỐI KHÔNG bấm "Xem thêm / See more" vào bài dài của HR
       await this.prepareFeedViewportNaturally(page)
+      await this.revealLazyPostLinks(page)
 
-      // 1. Quét bình luận trước để biết bài viết nào đang có người cmt xin việc
-      const matchedCommentsByPostUrl = new Map<string, Array<{ authorName: string; authorUrl?: string; content: string; matchedKeywords: string[] }>>()
+      const posts = await this.extractPosts(page)
+      this.log(`[Debug] Lượt này bóc được ${posts.length} bài trên màn hình, tổng đã gom: ${collected.size + posts.length}`)
 
-      const defaultCandidateCommentKws = config.industryMode === 'SPA_BEAUTY' ? [
-        'gia sao', 'giá sao', 'xin gia', 'xin giá', 'ib gia', 'ib giá', 'inbox gia', 'inbox giá',
-        'bao nhieu tien', 'bao nhiêu tiền', 'bao nhieu 1 buoi', 'bao nhiêu 1 buổi', 'may buoi', 'mấy buổi',
-        'o dau vay', 'ở đâu vậy', 'dia chi o dau', 'địa chỉ ở đâu', 'o dau a', 'ở đâu ạ',
-        'tu van', 'tư vấn', 'tu van em', 'tư vấn em', 'co dau ko', 'có đau không',
-        'tri mun', 'trị mụn', 'nan mun', 'nặn mụn', 'triet long', 'triệt lông',
-        'lam nail', 'làm nail', 'noi mi', 'nối mi', 'cham soc da', 'chăm sóc da'
-      ] : [
-        'xin viec', 'xin việc', 'tim viec', 'tìm việc', 'can viec', 'cần việc',
-        'con tuyen', 'còn tuyển', 'con tuyen ko', 'còn tuyển không', 'con nhan ko', 'còn nhận không',
-        'con khong a', 'còn không ạ', 'con ko a', 'còn ko ạ', 'con ca', 'còn ca',
-        'xin jd', 'apply', 'nop cv', 'nộp cv', 'xin info', 'xin tt', 'xin thong tin', 'cho e xin tt', 'cho em xin tt',
-        'ib', 'inbox', 'quan tam', 'quan tâm', 'qtam', 'e quan tam', 'em quan tam',
-        'nhan nam', 'nhan nu', 'nhận nam', 'nhận nữ', 'nam duoc ko', 'nam được không',
-        'nu duoc ko', 'nữ được không', 'chua du 18', 'chưa đủ 18', 'du 18 tuoi',
-        'ca dem', 'ca ngay', 'thoi vu', 'thời vụ', 'co nhan thoi vu ko',
-        'lam o dau', 'làm ở đâu', 'cty nao', 'công ty nào', 'cv gi', 'công việc gì',
-        'xin slot', 'e xin slot', 'em xin slot', 'cho e 1 slot', '1 slot',
-        'di lam ngay', 'đi làm ngay', 'di lam luon', 'đi làm luôn'
-      ]
-      const commentFilterKws = Array.from(new Set([
-        ...(config.commentKeywords || []),
-        ...(config.keywords || []),
-        ...defaultCandidateCommentKws
-      ]))
+      let hrCommentExpansionsThisRound = 0
 
-      const scanCommentsEnabled = Boolean(config.scanComments || (config.commentKeywords && config.commentKeywords.length > 0))
-      if (scanCommentsEnabled) {
-        await this.switchCommentsToAll(page, 2)
-        const comments = await this.extractComments(page)
+      const harvestCandidateCommentsForHrPost = async (
+        post: RawPost,
+        cleanUrl: string,
+        evalResult: EvaluationResult,
+        isPreviouslyScanned: boolean,
+        ageDays: number | null,
+      ): Promise<Array<{ authorName: string; authorUrl?: string; content: string; matchedKeywords: string[] }>> => {
+        if (
+          !shouldInspectHrPostComments({
+            scanCommentsEnabled,
+            isPreviouslyScanned,
+            ageDays,
+            maxAgeDays,
+            postMatchedAsCandidate: evalResult.matched,
+            rejectReason: evalResult.rejectReason,
+            content: post.content,
+            industryMode: config.industryMode,
+            commentCount: post.commentCount ?? 0,
+            hasCommentTrigger: Boolean(post.hasCommentTrigger),
+            visibleCommentCount: post.comments?.length ?? 0,
+          })
+        ) {
+          return []
+        }
 
-        for (const comment of comments) {
-          const evalCmt = evaluateCandidateComment(
-            comment.content,
-            comment.authorName,
-            commentFilterKws,
-            config.industryMode
-          )
-          if (evalCmt.matched && evalCmt.matchedKeywords.length > 0) {
-            const cleanUrl = normalizePostUrl(comment.postUrl)
-            const list = matchedCommentsByPostUrl.get(cleanUrl) ?? []
-            list.push({
-              authorName: comment.authorName,
-              authorUrl: comment.authorUrl,
-              content: comment.content,
-              matchedKeywords: evalCmt.matchedKeywords,
-            })
-            matchedCommentsByPostUrl.set(cleanUrl, list)
+        const mergedRawComments: RawComment[] = post.comments ? [...post.comments] : []
+        const visibleCount = post.comments?.length ?? 0
+        const expectedCount = post.commentCount ?? 0
+        const needsClickExpansion = Boolean(
+          post.hasCommentTrigger ||
+          post.hasCommentSortFilter ||
+          (expectedCount > 0 && visibleCount < expectedCount),
+        )
+
+        if (
+          needsClickExpansion &&
+          !inspectedCommentPostKeys.has(cleanUrl) &&
+          hrCommentExpansionsThisRound < MAX_HR_COMMENT_EXPANSIONS_PER_ROUND &&
+          this.isRunning() &&
+          !page.isClosed()
+        ) {
+          inspectedCommentPostKeys.add(cleanUrl)
+          hrCommentExpansionsThisRound++
+          const countHint = post.commentCount && post.commentCount > 0 ? ` (${post.commentCount} bình luận)` : ''
+          this.log(`💬 [Bài HR có bình luận] "${post.authorName}"${countHint} -> bấm xem bình luận tìm ứng viên...`)
+
+          const expandedComments = await this.inspectCommentsForHrPost(page, post)
+          for (const expanded of expandedComments) {
+            if (
+              !mergedRawComments.some(
+                (existing) =>
+                  existing.authorName.toLowerCase() === expanded.authorName.toLowerCase() &&
+                  existing.content.toLowerCase() === expanded.content.toLowerCase(),
+              )
+            ) {
+              mergedRawComments.push(expanded)
+            }
           }
         }
-      }
 
-      const collectCandidateCommentsForPost = (post: RawPost, cleanUrl: string) => {
-        const out: Array<{ authorName: string; authorUrl?: string; content: string; matchedKeywords: string[] }> = []
-        if (post.comments && post.comments.length > 0) {
-          for (const cmt of post.comments) {
-            const evalCmt = evaluateCandidateComment(cmt.content, cmt.authorName, commentFilterKws, config.industryMode)
-            if (evalCmt.matched && evalCmt.matchedKeywords.length > 0) {
-              out.push({
+        const matchedCandidates: Array<{ authorName: string; authorUrl?: string; content: string; matchedKeywords: string[] }> = []
+        for (const cmt of mergedRawComments) {
+          const evalCmt = evaluateCandidateComment(cmt.content, cmt.authorName, commentFilterKws, config.industryMode)
+          if (evalCmt.matched && evalCmt.matchedKeywords.length > 0) {
+            if (
+              !matchedCandidates.some(
+                (item) =>
+                  item.authorName.toLowerCase() === cmt.authorName.toLowerCase() &&
+                  item.content.toLowerCase() === cmt.content.toLowerCase(),
+              )
+            ) {
+              matchedCandidates.push({
                 authorName: cmt.authorName,
                 authorUrl: cmt.authorUrl,
                 content: cmt.content,
@@ -2575,23 +2802,14 @@ export class ScannerService {
             }
           }
         }
-        const streamCmts = matchedCommentsByPostUrl.get(cleanUrl) || []
-        for (const sc of streamCmts) {
-          if (!out.some((c) => c.authorName === sc.authorName && c.content === sc.content)) {
-            out.push(sc)
-          }
-        }
-        return out
+
+        return matchedCandidates
       }
-
-      await this.revealLazyPostLinks(page)
-      const posts = await this.extractPosts(page)
-      this.log(`[Debug] Lượt này bóc được ${posts.length} bài trên màn hình, tổng đã gom: ${collected.size + posts.length}`)
-
-      const processedPostUrls = new Set<string>()
 
       // Quét và lọc bài viết ngay lập tức trong từng lượt cuộn (Real-time Stream)
       for (const post of posts) {
+        if (!this.isRunning() || page.isClosed()) break
+
         // KIỂM TRA BẮT BUỘC: PHẢI CÓ LINK BÀI VIẾT CHÍNH XÁC, TUYỆT ĐỐI KHÔNG LẤY MỖI LINK NHÓM
         if (!isExactPostUrl(post.postUrl)) {
           continue
@@ -2602,10 +2820,9 @@ export class ScannerService {
         if (!collected.has(id)) {
           collected.set(id, post)
           const cleanUrl = normalizePostUrl(post.postUrl)
-          processedPostUrls.add(cleanUrl)
 
           // 1. NẾU BÀI NÀY ĐÃ TỪNG ĐƯỢC BẮT HOẶC ĐÃ QUÉT QUA Ở CÁC LƯỢT TRƯỚC:
-          // - Bài HR đăng < 24h (ageDays === 0) khi bật quét bình luận: chỉ bóc thêm ứng viên bình luận MỚI (tuyệt đối không quét lại bài HR sau 24h).
+          // - Bài HR đăng < 24h (ageDays === 0) khi bật quét bình luận và có bình luận: bấm xem bình luận để bóc thêm ứng viên MỚI (tuyệt đối không quét lại bài HR sau 24h).
           // - Mọi bài khác hoặc đã quá 24h: bỏ qua ngay lập tức.
           const tempLead: ScrapedLead = {
             id,
@@ -2623,39 +2840,37 @@ export class ScannerService {
           if (isPreviouslyScanned) {
             let addedFreshCommentLeads = 0
             if (ageDays === 0 && scanCommentsEnabled) {
-              const postCandidateComments = collectCandidateCommentsForPost(post, cleanUrl)
-              if (postCandidateComments.length > 0) {
-                const prevEval = evaluatePostMatch(post.content, config, post.authorName, groupName)
-                if (
-                  shouldRescanHrPostComments({
-                    isPreviouslyScanned: true,
-                    ageDays,
-                    scanCommentsEnabled,
-                    postMatchedAsCandidate: prevEval.matched,
-                    rejectReason: prevEval.rejectReason,
-                  })
-                ) {
-                  for (const cmt of postCandidateComments) {
-                    const cmtLeadId = `fb_cmt_${createHash('sha1').update(`${cleanUrl}_${cmt.authorName}_${cmt.content}`).digest('hex').slice(0, 16)}`
-                    const cmtLead: ScrapedLead = {
-                      id: cmtLeadId,
-                      groupName,
-                      authorName: `💬 ${cmt.authorName}`,
-                      authorUrl: cmt.authorUrl || undefined,
-                      content: `[Ứng viên bình luận xin việc]: "${cmt.content}"\n\n📌 Bài viết gốc của HR: ${post.postUrl}`,
-                      postUrl: post.postUrl,
-                      postTimeText: post.postTimeText,
-                      matchedKeywords: ['Ứng viên bình luận xin việc', ...cmt.matchedKeywords],
-                      timestamp: Date.now(),
-                      status: 'new',
-                    }
-                    if (this.store.addLead(cmtLead)) {
-                      existingLeads.unshift(cmtLead)
-                      newLeads.push(cmtLead)
-                      addedFreshCommentLeads++
-                      this.pushEvent('scanner:new_lead', cmtLead)
-                      this.log(`🎯 [Bắt thêm ứng viên cmt mới trên bài HR <24h]: "${cmt.authorName}" - "${cmt.content.slice(0, 50)}"`)
-                    }
+              const prevEval = evaluatePostMatch(post.content, config, post.authorName, groupName)
+              if (
+                shouldRescanHrPostComments({
+                  isPreviouslyScanned: true,
+                  ageDays,
+                  scanCommentsEnabled,
+                  postMatchedAsCandidate: prevEval.matched,
+                  rejectReason: prevEval.rejectReason,
+                })
+              ) {
+                const postCandidateComments = await harvestCandidateCommentsForHrPost(post, cleanUrl, prevEval, true, ageDays)
+                for (const cmt of postCandidateComments) {
+                  const cmtLeadId = `fb_cmt_${createHash('sha1').update(`${cleanUrl}_${cmt.authorName}_${cmt.content}`).digest('hex').slice(0, 16)}`
+                  const cmtLead: ScrapedLead = {
+                    id: cmtLeadId,
+                    groupName,
+                    authorName: `💬 ${cmt.authorName}`,
+                    authorUrl: cmt.authorUrl || undefined,
+                    content: `[Ứng viên bình luận xin việc]: "${cmt.content}"\n\n📌 Bài viết gốc của HR: ${post.postUrl}`,
+                    postUrl: post.postUrl,
+                    postTimeText: post.postTimeText,
+                    matchedKeywords: ['Ứng viên bình luận xin việc', ...cmt.matchedKeywords],
+                    timestamp: Date.now(),
+                    status: 'new',
+                  }
+                  if (this.store.addLead(cmtLead)) {
+                    existingLeads.unshift(cmtLead)
+                    newLeads.push(cmtLead)
+                    addedFreshCommentLeads++
+                    this.pushEvent('scanner:new_lead', cmtLead)
+                    this.log(`🎯 [Bắt thêm ứng viên cmt mới trên bài HR <24h]: "${cmt.authorName}" - "${cmt.content.slice(0, 50)}"`)
                   }
                 }
               }
@@ -2712,13 +2927,10 @@ export class ScannerService {
             newlyScannedIds.push(postId)
           }
 
-          // Thu thập ứng viên cmt từ cả post.comments (trực tiếp dưới bài) và matchedCommentsByPostUrl (từ feed stream)
-          const postCandidateComments = collectCandidateCommentsForPost(post, cleanUrl)
-
           const evalResult = evaluatePostMatch(post.content, config, post.authorName, groupName)
 
           // NẾU BÀI VIẾT KHỚP (ĐÃ LỌC SẠCH HR & KHÔNG QUÁ SỐ TỪ QUY ĐỊNH):
-          // Lưu bài viết của chính ứng viên (KHÔNG gom comment phía dưới vì dưới bài ứng viên chủ yếu là HR đối thủ vào mời việc!)
+          // Lưu bài viết của chính ứng viên (KHÔNG bấm xem bình luận vì dưới bài ứng viên chủ yếu là HR đối thủ vào mời việc!)
           if (evalResult.matched) {
             const finalContent = post.content.slice(0, 2000)
             const allKeywords = [...evalResult.matchedKeywords]
@@ -2742,11 +2954,12 @@ export class ScannerService {
               this.pushEvent('scanner:new_lead', lead)
               this.log(`🎯 Khách mới: ${lead.authorName} (${evalResult.matchedKeywords.join(', ')})`)
             }
-          } else if (postCandidateComments.length > 0) {
-            // NẾU BÀI VIẾT LÀ BÀI DÀI / BẢN TIN TUYỂN DỤNG CỦA HR:
-            // BỎ QUA NGƯỜI ĐĂNG BÀI (HR), NHƯNG GIỮ LẠI TẤT CẢ ỨNG VIÊN BÌNH LUẬN XIN VIỆC BÊN DƯỚI!
-            if (!isSellerOrSpamRejectReason(evalResult.rejectReason)) {
-              this.log(`🛡️ [Bỏ qua bài HR dài] "${post.authorName}": ${evalResult.rejectReason}. Giữ lại ${postCandidateComments.length} ứng viên cmt xin việc bên dưới.`)
+          } else {
+            // NẾU BÀI VIẾT LÀ BÀI TUYỂN DỤNG CỦA HR VÀ CÓ BÌNH LUẬN:
+            // KHÔNG bấm "Xem thêm" bài HR — chỉ bấm xem bình luận để tìm ứng viên xin việc bên dưới!
+            const postCandidateComments = await harvestCandidateCommentsForHrPost(post, cleanUrl, evalResult, false, ageDays)
+            if (postCandidateComments.length > 0) {
+              this.log(`🛡️ [Bỏ qua bài HR] "${post.authorName}": ${evalResult.rejectReason || 'Bài tuyển dụng'}. Giữ lại ${postCandidateComments.length} ứng viên cmt xin việc bên dưới.`)
               for (const cmt of postCandidateComments) {
                 const cmtLeadId = `fb_cmt_${createHash('sha1').update(`${cleanUrl}_${cmt.authorName}_${cmt.content}`).digest('hex').slice(0, 16)}`
                 const cmtLead: ScrapedLead = {
@@ -2768,11 +2981,11 @@ export class ScannerService {
                   this.log(`🎯 [Bắt ứng viên từ cmt bài HR]: "${cmt.authorName}" - "${cmt.content.slice(0, 50)}"`)
                 }
               }
-            } else {
+            } else if (isSellerOrSpamRejectReason(evalResult.rejectReason)) {
               this.log(`🛡️ [Né bài bán hàng/quảng cáo] "${post.authorName}": ${evalResult.rejectReason}`)
+            } else if (evalResult.rejectReason) {
+              this.log(`🛡️ [Né bài] "${post.authorName}": ${evalResult.rejectReason}`)
             }
-          } else if (evalResult.rejectReason) {
-            this.log(`🛡️ [Né bài] "${post.authorName}": ${evalResult.rejectReason}`)
           }
         }
       }
@@ -3225,13 +3438,14 @@ export class ScannerService {
   }
 
   /**
-   * Dismisses blocking modal dialogs with Escape / real close button click and expands
-   * up to 3 visible "Xem thêm / See more" buttons inside the current viewport via real mouse clicks.
+   * Dismisses blocking modal dialogs with Escape / real close button click.
+   * Intentionally does NOT click "Xem thêm / See more" on feed posts so long HR JDs
+   * are never expanded pointlessly — comment inspection is handled selectively on HR posts with comments.
    */
   private async prepareFeedViewportNaturally(page: Page): Promise<void> {
     if (page.isClosed()) return
     try {
-      // 1. Đóng popup/modal chắn giữa màn hình bằng nút Đóng thật hoặc phím Escape (tránh dialog.remove thô bạo)
+      // Đóng popup/modal chắn giữa màn hình bằng nút Đóng thật hoặc phím Escape (tránh dialog.remove thô bạo)
       const closePoint = await page.evaluate((): { x: number; y: number } | null => {
         const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')) as HTMLElement[]
         for (const dialog of dialogs) {
@@ -3265,30 +3479,6 @@ export class ScannerService {
           await page.keyboard.press('Escape').catch(() => {})
           await sleep(randomBetween(180, 350))
         }
-      }
-
-      // 2. Bấm tối đa 3 nút "Xem thêm / See more" đang nằm trong viewport bằng chuột thật
-      const seeMorePoints = await page.evaluate((): Array<{ x: number; y: number }> => {
-        const points: Array<{ x: number; y: number }> = []
-        const buttons = Array.from(document.querySelectorAll('div[role="button"], span[role="button"]')) as HTMLElement[]
-        for (const btn of buttons) {
-          if (points.length >= 3) break
-          if (btn.getAttribute('data-agy-clicked')) continue
-          const txt = (btn.innerText || btn.textContent || '').trim().toLowerCase()
-          if (txt !== 'xem thêm' && txt !== 'see more') continue
-          const r = btn.getBoundingClientRect()
-          if (r.width < 12 || r.height < 10) continue
-          if (r.top < 70 || r.bottom > window.innerHeight - 40) continue
-          btn.setAttribute('data-agy-clicked', 'true')
-          points.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 })
-        }
-        return points
-      }).catch(() => [] as Array<{ x: number; y: number }>)
-
-      for (const pt of seeMorePoints) {
-        if (page.isClosed()) break
-        await this.safeHumanClickPoint(page, pt.x, pt.y)
-        await sleep(randomBetween(160, 360))
       }
     } catch { }
   }
@@ -3617,19 +3807,104 @@ export class ScannerService {
         }
         postTimeText = postTimeText.replace(/[·•🌐\n\r]/gu, ' ').replace(/\s+/g, ' ').trim()
 
-        // 8. Bóc tách các bình luận trực tiếp bên dưới bài viết này (nếu có trên màn hình)
+        // 8. Gắn ID DOM ổn định cho postCard & kiểm tra bài viết có bình luận / nút mở bình luận không
+        let cardDomId = postCard.getAttribute('data-agy-card-id') || ''
+        if (!cardDomId) {
+          const w = window as any
+          w.__agy_card_seq = (w.__agy_card_seq || 0) + 1
+          cardDomId = `agy_card_${w.__agy_card_seq}`
+          postCard.setAttribute('data-agy-card-id', cardDomId)
+        }
+
+        const statsCountRe =
+          /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:bình\s*luận|binh\s*luan|comments?)$/i
+        const viewCountRe =
+          /^(?:xem(?:\s+(?:thêm|them|tất\s*cả|tat\s*ca))?|view(?:\s+(?:all|more))?)\s+(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:(?:more|previous|other|thêm|them|trước|truoc)\s+)?(?:bình\s*luận|binh\s*luan|comments?)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?$/i
+        const inlineExpandRe =
+          /^(?:xem\s+(?:thêm|them|tất\s*cả|tat\s*ca)?\s*(?:\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|nghin|triệu|trieu|tr)?\s*)?(?:(?:thêm|them|trước|truoc)\s+)?(?:bình\s*luận|binh\s*luan)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?|view\s+(?:(?:all|more|previous|other)\s+)?(?:\d+(?:[.,]\d+)?\s*[km]?\s+)?(?:(?:more|previous|other)\s+)?comments?)$/i
+
+        const parseDomCommentCount = (label: string): number => {
+          const clean = label.replace(/\s+/g, ' ').trim()
+          if (!clean || clean.length > 65) return 0
+          const m = clean.match(statsCountRe) || clean.match(viewCountRe)
+          if (!m) return 0
+          const unit = (m[2] || '').toLowerCase()
+          if (unit === 'k' || unit === 'nghìn' || unit === 'nghin') return Math.round(parseFloat(m[1].replace(',', '.')) * 1000)
+          if (unit === 'm' || unit === 'tr' || unit === 'triệu' || unit === 'trieu') return Math.round(parseFloat(m[1].replace(',', '.')) * 1_000_000)
+          const num = parseInt(m[1].replace(/[.,]/g, ''), 10)
+          return Number.isFinite(num) ? num : 0
+        }
+
+        let commentCount = 0
+        let hasCommentTrigger = false
+        let hasCommentSortFilter = false
+        const interactiveControls = Array.from(
+          postCard.querySelectorAll('div[role="button"], span[role="button"], a[role="link"], button'),
+        ) as HTMLElement[]
+        for (const ctrl of interactiveControls) {
+          if (cometMsg && cometMsg.contains(ctrl)) continue
+          const nestedArticle = ctrl.closest('div[role="article"]')
+          if (nestedArticle && nestedArticle !== postCard) continue
+          const txt = (ctrl.innerText || ctrl.textContent || '').replace(/\s+/g, ' ').trim()
+          const aria = (ctrl.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()
+          if (/^(?:phù hợp nhất|most relevant)$/i.test(txt)) {
+            hasCommentSortFilter = true
+          }
+          const c1 = parseDomCommentCount(txt)
+          const c2 = parseDomCommentCount(aria)
+          const detectedCount = Math.max(c1, c2)
+          if (detectedCount > commentCount) {
+            commentCount = detectedCount
+          }
+          if (detectedCount > 0 || inlineExpandRe.test(txt) || inlineExpandRe.test(aria)) {
+            const r = ctrl.getBoundingClientRect()
+            if (r.width >= 12 && r.height >= 10 && r.height <= 64) {
+              hasCommentTrigger = true
+            }
+          }
+        }
+        if (commentCount === 0) {
+          // Fallback: một số layout đặt chữ "5 bình luận" trong <span> thống kê
+          const statSpans = Array.from(postCard.querySelectorAll('span')) as HTMLElement[]
+          for (const sp of statSpans) {
+            if (cometMsg && cometMsg.contains(sp)) continue
+            if (isInsideCommentArea(sp)) continue
+            const txt = (sp.innerText || sp.textContent || '').replace(/\s+/g, ' ').trim()
+            const detected = parseDomCommentCount(txt)
+            if (detected > commentCount) {
+              commentCount = detected
+            }
+          }
+        }
+
+        // 9. Bóc tách các bình luận trực tiếp bên dưới bài viết này (nếu đã hiển thị sẵn trên màn hình)
         const comments: RawComment[] = []
         const cNodes = Array.from(postCard.querySelectorAll('ul > li, div[role="article"], div[aria-label*="bình luận" i], div[aria-label*="comment" i]')) as HTMLElement[]
         for (const cNode of cNodes) {
           if (cNode === postCard) continue
+          if (cNode.querySelector('div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="story_message"]')) continue
           const cText = (cNode.innerText || '').trim()
-          if (cText.length < 2 || cText.length > 500) continue
-          if (/^(?:thích|bình luận|chia sẻ|phù hợp nhất|xem thêm|xem tất cả)/i.test(cText)) continue
+          if (cText.length < 1 || cText.length > 500) continue
+          if (/^(?:thích|bình luận|chia sẻ|phù hợp nhất|xem thêm|xem tất cả|viết bình luận)/i.test(cText)) continue
 
-          const aLink = cNode.querySelector('a[href*="/user/"], a[role="link"]') as HTMLAnchorElement | null
+          const cLinks = Array.from(cNode.querySelectorAll('a[href]')) as HTMLAnchorElement[]
+          const aLink = cLinks.find((a) => {
+            const href = a.href || ''
+            const t = (a.innerText || '').trim()
+            if (!t || !href.includes('facebook.com')) return false
+            if (/\/(?:posts|permalink|photo|videos|reel|hashtag|watch|events|share)\b/i.test(href)) return false
+            if (/^\d+\s*(?:phút|giờ|ngày|tuần|tháng|năm|m|h|d|w|y)$/i.test(t)) return false
+            return true
+          }) || null
           const sAuthor = cNode.querySelector('strong, span[dir="auto"]') as HTMLElement | null
-          const cAuthor = aLink?.innerText?.trim() || sAuthor?.innerText?.trim() || 'Thành viên'
-          const cAuthorUrl = aLink?.href ? aLink.href.split('?')[0] : undefined
+          const cAuthor = aLink?.innerText?.replace(/\s+/g, ' ').trim() || sAuthor?.innerText?.replace(/\s+/g, ' ').trim() || 'Thành viên'
+          let cAuthorUrl: string | undefined
+          if (aLink?.href) {
+            const profileIdMatch = aLink.href.match(/profile\.php\?[^#]*\bid=(\d+)/i)
+            cAuthorUrl = profileIdMatch
+              ? `https://www.facebook.com/profile.php?id=${profileIdMatch[1]}`
+              : aLink.href.split('?')[0]
+          }
 
           if (cAuthor && authorName && cAuthor.toLowerCase() === authorName.toLowerCase()) continue
 
@@ -3648,12 +3923,18 @@ export class ScannerService {
           }
           if (!commentText) commentText = cText
 
-          comments.push({
-            authorName: cAuthor,
-            authorUrl: cAuthorUrl,
-            content: commentText,
-            postUrl,
-          })
+          if (
+            !comments.some(
+              (c) => c.authorName.toLowerCase() === cAuthor.toLowerCase() && c.content.toLowerCase() === commentText.toLowerCase(),
+            )
+          ) {
+            comments.push({
+              authorName: cAuthor,
+              authorUrl: cAuthorUrl,
+              content: commentText,
+              postUrl,
+            })
+          }
         }
 
         results.push({
@@ -3663,6 +3944,10 @@ export class ScannerService {
           postUrl,
           postTimeText: postTimeText || undefined,
           comments: comments.length > 0 ? comments : undefined,
+          cardDomId,
+          commentCount: commentCount > 0 ? commentCount : undefined,
+          hasCommentTrigger: hasCommentTrigger || undefined,
+          hasCommentSortFilter: hasCommentSortFilter || undefined,
         })
       })
 
@@ -3670,105 +3955,364 @@ export class ScannerService {
     })
   }
 
-  private async extractComments(page: Page): Promise<Array<{ authorName: string; authorUrl?: string; content: string; postUrl: string }>> {
-    return page.evaluate(() => {
-      const results: Array<{ authorName: string; authorUrl?: string; content: string; postUrl: string }> = []
-      const commentNodes = Array.from(document.querySelectorAll('div[role="article"], div[aria-label*="bình luận" i], div[aria-label*="comment" i], ul > li div[dir="auto"]')) as HTMLElement[]
+  /**
+   * Opens/expands comments on a specific HR post card (either inline or via Facebook's
+   * post detail modal), switches "Most relevant" -> "All comments", extracts candidate
+   * comments, and cleanly closes any modal opened during inspection.
+   */
+  private async inspectCommentsForHrPost(page: Page, post: RawPost): Promise<RawComment[]> {
+    if (page.isClosed() || !post.cardDomId) return []
+    const cardSelector = `[data-agy-card-id="${post.cardDomId}"]`
+    const urlBefore = page.url()
+    let openedModal = false
 
-      const currentUrl = window.location.href
-      const gMatch = currentUrl.match(/groups\/([^/?#]+)/i)
-      const currentGroupSlug = gMatch ? gMatch[1] : ''
+    const findBestCommentTriggerInCard = async (): Promise<{ x: number; y: number; isInline: boolean } | null> => {
+      return page.evaluate((selector: string): { x: number; y: number; isInline: boolean } | null => {
+        const card = document.querySelector(selector) as HTMLElement | null
+        if (!card) return null
+        const cometMsg = card.querySelector(
+          'div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="story_message"]',
+        ) as HTMLElement | null
 
-      commentNodes.forEach((node) => {
-        // Chỉ lấy article là comment (nằm lồng trong article cha hoặc có nhãn bình luận)
-        const isNested = !!node.parentElement?.closest('div[role="article"]')
-        const ariaLabel = node.getAttribute('aria-label') || ''
-        const isComment = isNested || /bình luận|comment/i.test(ariaLabel) || node.closest('ul') !== null
-        if (!isComment) return
+        const statsCountRe =
+          /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:bình\s*luận|binh\s*luan|comments?)$/i
+        const viewCountRe =
+          /^(?:xem(?:\s+(?:thêm|them|tất\s*cả|tat\s*ca))?|view(?:\s+(?:all|more))?)\s+(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:(?:more|previous|other|thêm|them|trước|truoc)\s+)?(?:bình\s*luận|binh\s*luan|comments?)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?$/i
+        const inlineExpandRe =
+          /^(?:xem\s+(?:thêm|them|tất\s*cả|tat\s*ca)?\s*(?:\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|nghin|triệu|trieu|tr)?\s*)?(?:(?:thêm|them|trước|truoc)\s+)?(?:bình\s*luận|binh\s*luan)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?|view\s+(?:(?:all|more|previous|other)\s+)?(?:\d+(?:[.,]\d+)?\s*[km]?\s+)?(?:(?:more|previous|other)\s+)?comments?)$/i
 
-        const text = (node.innerText || '').trim()
-        if (text.length < 1 || text.length > 500) return
+        let inlineBtn: HTMLElement | null = null
+        let statsBtn: HTMLElement | null = null
 
-        // Tìm link/tên tác giả bình luận
-        const authorLink = node.querySelector('a[href*="/user/"], a[role="link"]') as HTMLAnchorElement | null
-        const strongAuthor = node.querySelector('strong, span[dir="auto"]') as HTMLElement | null
-        const authorName = authorLink?.innerText?.trim() || strongAuthor?.innerText?.trim() || 'Thành viên'
-        const authorUrl = authorLink?.href ? authorLink.href.split('?')[0] : undefined
+        const controls = Array.from(
+          card.querySelectorAll('div[role="button"], span[role="button"], a[role="link"], button'),
+        ) as HTMLElement[]
 
-        // Tìm link bài viết cha (bắt buộc phải có ID bài viết, tuyệt đối không lấy mỗi link nhóm)
-        const parentPost = node.parentElement?.closest('div[aria-posinset], div[role="article"]') || node.closest('div[role="feed"] > div')
-        let postUrl = ''
-        if (parentPost) {
-          const allParentLinks = Array.from(parentPost.querySelectorAll('a[href]')) as HTMLAnchorElement[]
-          for (const a of allParentLinks) {
-            const m = a.href.match(/(https:\/\/[^/]+\/groups\/[^/]+\/(?:posts|permalink)\/([a-zA-Z0-9]+))/i)
-            if (m) {
-              postUrl = m[1]
+        for (const el of controls) {
+          if (cometMsg && cometMsg.contains(el)) continue
+          const nestedArticle = el.closest('div[role="article"]')
+          if (nestedArticle && nestedArticle !== card) continue
+          const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+          const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()
+          if (txt.length > 65 && aria.length > 65) continue
+
+          const r = el.getBoundingClientRect()
+          if (r.width < 12 || r.height < 10 || r.height > 64) continue
+
+          if (inlineExpandRe.test(txt) || inlineExpandRe.test(aria) || viewCountRe.test(txt) || viewCountRe.test(aria)) {
+            if (!inlineBtn) inlineBtn = el
+          } else if (statsCountRe.test(txt) || statsCountRe.test(aria)) {
+            if (!statsBtn) statsBtn = el
+          }
+        }
+
+        if (!inlineBtn && !statsBtn) {
+          const statSpans = Array.from(card.querySelectorAll('span')) as HTMLElement[]
+          for (const sp of statSpans) {
+            if (cometMsg && cometMsg.contains(sp)) continue
+            if (sp.closest('ul, ol, form')) continue
+            const nestedArticle = sp.closest('div[role="article"]')
+            if (nestedArticle && nestedArticle !== card) continue
+            const txt = (sp.innerText || sp.textContent || '').replace(/\s+/g, ' ').trim()
+            if (!statsCountRe.test(txt)) continue
+            const r = sp.getBoundingClientRect()
+            if (r.width >= 12 && r.height >= 10 && r.height <= 44) {
+              statsBtn = sp
               break
             }
           }
-          if (!postUrl) {
-            for (const a of allParentLinks) {
-              const m = a.href.match(/https:\/\/(?:www|m|web)\.facebook\.com\/([a-zA-Z0-9._-]+)\/posts\/([a-zA-Z0-9]+)/i)
-              if (m && !['groups', 'watch', 'stories', 'reel', 'photo', 'events'].includes(m[1].toLowerCase())) {
-                postUrl = currentGroupSlug
-                  ? `https://www.facebook.com/groups/${currentGroupSlug}/posts/${m[2]}`
-                  : `https://www.facebook.com/${m[1]}/posts/${m[2]}`
-                break
-              }
-            }
-          }
-          if (!postUrl && currentGroupSlug) {
-            for (const a of allParentLinks) {
-              const m = a.href.match(/multi_permalinks=([a-zA-Z0-9]+)/i) || a.href.match(/[?&]set=gm\.([a-zA-Z0-9]+)/i) || a.href.match(/[?&](?:story_fbid|fbid)=([a-zA-Z0-9]+)/i)
-              if (m) {
-                postUrl = `https://www.facebook.com/groups/${currentGroupSlug}/posts/${m[1]}`
-                break
-              }
-            }
-          }
-          if (!postUrl && currentGroupSlug) {
-            const timeA = allParentLinks.find(a =>
-              /ngày|giờ|phút|hôm qua|tháng|vừa xong|mins?|hrs?|yesterday|just now/i.test(a.innerText || a.getAttribute('aria-label') || '')
-            )
-            if (timeA) {
-              const pMatch = (timeA.href || '').match(/\/(?:posts|permalink)\/([a-zA-Z0-9]+)/i)
-              const numMatch = pMatch || (timeA.href || '').match(/(\d{8,})/i)
-              if (numMatch) {
-                postUrl = `https://www.facebook.com/groups/${currentGroupSlug}/posts/${numMatch[1]}`
-              }
-            }
-          }
         }
 
-        // Nếu bình luận không liên kết được với bài viết chính xác trong nhóm thì bỏ qua
-        if (!postUrl) return
+        const target = inlineBtn || statsBtn
+        if (!target) return null
 
-        // Lấy nội dung chữ thực tế của bình luận, loại bỏ tên tác giả và nút Thích/Phản hồi
-        let commentText = ''
-        const dirCandidates = Array.from(node.querySelectorAll('div[dir="auto"], span[dir="auto"]')) as HTMLElement[]
-        for (const el of dirCandidates) {
-          const t = (el.innerText || el.textContent || '').trim()
-          if (!t || t === authorName) continue
-          if (/^(?:thích|phản hồi|chia sẻ|like|reply|share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần))/i.test(t)) continue
-          commentText = t
-          break
+        const rect = target.getBoundingClientRect()
+        if (rect.top < 80 || rect.bottom > window.innerHeight - 60) {
+          const w = window as any
+          w.__agy_bot_scrolling = true
+          w.__agy_bot_scroll_until = Date.now() + 2000
+          target.scrollIntoView({ behavior: 'instant' as any, block: 'center' })
+          w.__agy_bot_scrolling = false
         }
-        if (!commentText) {
-          commentText = text.replace(authorName, '').replace(/\n\s*(?:Thích|Phản hồi|Chia sẻ|Like|Reply|Share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần)).*$/is, '').trim()
-        }
-        if (!commentText) commentText = text
 
-        results.push({
-          authorName,
-          authorUrl,
-          content: commentText,
-          postUrl,
+        const updated = target.getBoundingClientRect()
+        if (updated.width < 10 || updated.height < 8) return null
+        if (updated.top < 20 || updated.bottom > window.innerHeight - 10) return null
+        return {
+          x: updated.left + updated.width / 2,
+          y: updated.top + updated.height / 2,
+          isInline: Boolean(inlineBtn && target === inlineBtn),
+        }
+      }, cardSelector).catch(() => null)
+    }
+
+    const detectAndTagNewPostModal = async (): Promise<boolean> => {
+      return page.evaluate(() => {
+        const dialogs = Array.from(document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]')) as HTMLElement[]
+        for (let i = dialogs.length - 1; i >= 0; i--) {
+          const d = dialogs[i]
+          if (d.getAttribute('data-agy-preexisting-dialog') === '1') continue
+          const r = d.getBoundingClientRect()
+          if (r.width < 320 || r.height < 240) continue
+          d.setAttribute('data-agy-active-post-modal', '1')
+          return true
+        }
+        return false
+      }).catch(() => false)
+    }
+
+    const clickMoreCommentsInsideScope = async (scopeSelector: string, maxClicks: number): Promise<void> => {
+      for (let i = 0; i < maxClicks; i++) {
+        if (!this.isRunning() || page.isClosed()) break
+        await this.checkUserPause(page)
+        const pt = await page.evaluate((sel: string): { x: number; y: number } | null => {
+          const scope = document.querySelector(sel) as HTMLElement | null
+          if (!scope) return null
+          const inlineExpandRe =
+            /^(?:xem\s+(?:thêm|them|tất\s*cả|tat\s*ca)?\s*(?:\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|nghin|triệu|trieu|tr)?\s*)?(?:(?:thêm|them|trước|truoc)\s+)?(?:bình\s*luận|binh\s*luan)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?|view\s+(?:more|all|previous|other|\d+(?:[.,]\d+)?\s*[km]?)\s*(?:(?:more|previous|other)\s+)?comments?)$/i
+          const buttons = Array.from(scope.querySelectorAll('div[role="button"], span[role="button"], button')) as HTMLElement[]
+          for (const btn of buttons) {
+            const txt = (btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim()
+            if (!inlineExpandRe.test(txt)) continue
+            const r = btn.getBoundingClientRect()
+            if (r.width < 12 || r.height < 10 || r.height > 64) continue
+            if (r.top < 70 || r.bottom > window.innerHeight - 50) {
+              const w = window as any
+              w.__agy_bot_scrolling = true
+              w.__agy_bot_scroll_until = Date.now() + 1800
+              btn.scrollIntoView({ behavior: 'instant' as any, block: 'center' })
+              w.__agy_bot_scrolling = false
+            }
+            const ur = btn.getBoundingClientRect()
+            if (ur.width >= 10 && ur.height >= 8 && ur.top >= 20 && ur.bottom <= window.innerHeight - 10) {
+              return { x: ur.left + ur.width / 2, y: ur.top + ur.height / 2 }
+            }
+          }
+          return null
+        }, scopeSelector).catch(() => null)
+
+        if (!pt) break
+        await this.safeHumanClickPoint(page, pt.x, pt.y)
+        await sleep(randomBetween(950, 1550))
+      }
+    }
+
+    try {
+      await this.checkUserPause(page)
+      if (!this.isRunning() || page.isClosed()) return []
+
+      // Đánh dấu mọi dialog đang mở sẵn để phân biệt chính xác Post Detail Modal vừa được bấm mở
+      await page.evaluate(() => {
+        document.querySelectorAll('[data-agy-active-post-modal]').forEach((el) => el.removeAttribute('data-agy-active-post-modal'))
+        document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]').forEach((el) => {
+          el.setAttribute('data-agy-preexisting-dialog', '1')
         })
-      })
+      }).catch(() => {})
 
-      return results
-    }).catch(() => [])
+      const trigger = await findBestCommentTriggerInCard()
+      if (trigger) {
+        await sleep(randomBetween(180, 380))
+        await this.safeHumanClickPoint(page, trigger.x, trigger.y)
+        await sleep(randomBetween(1150, 1850))
+        openedModal = await detectAndTagNewPostModal()
+      }
+
+      // Trường hợp 1: Bấm nút xem bình luận mở ra Post Detail Modal của Facebook
+      if (openedModal) {
+        const modalSelector = '[data-agy-active-post-modal="1"]'
+        await this.switchCommentsToAll(page, 1, modalSelector)
+        await clickMoreCommentsInsideScope(modalSelector, 2)
+        return await this.extractCommentsFromScope(page, modalSelector, post.postUrl, post.authorName)
+      }
+
+      // Trường hợp 2: Facebook chuyển URL sang trang chi tiết bài viết thay vì mở modal
+      if (page.url() !== urlBefore && /\/(?:posts|permalink)\/|multi_permalinks=/i.test(page.url())) {
+        await this.switchCommentsToAll(page, 1, 'div[role="main"]')
+        await clickMoreCommentsInsideScope('div[role="main"]', 2)
+        return await this.extractCommentsFromScope(page, 'div[role="main"]', post.postUrl, post.authorName)
+      }
+
+      // Trường hợp 3: Bình luận mở rộng inline ngay bên dưới postCard trên feed
+      await this.switchCommentsToAll(page, 1, cardSelector)
+      await clickMoreCommentsInsideScope(cardSelector, 1)
+
+      // Nếu cú bấm "Xem thêm bình luận" lần 2 vừa mở Post Detail Modal -> đọc từ modal rồi đóng sạch
+      if (await detectAndTagNewPostModal()) {
+        openedModal = true
+        const modalSelector = '[data-agy-active-post-modal="1"]'
+        await this.switchCommentsToAll(page, 1, modalSelector)
+        return await this.extractCommentsFromScope(page, modalSelector, post.postUrl, post.authorName)
+      }
+
+      return await this.extractCommentsFromScope(page, cardSelector, post.postUrl, post.authorName)
+    } catch {
+      return []
+    } finally {
+      if (openedModal) {
+        await this.closeActivePostModalNaturally(page)
+      }
+      await page.evaluate(() => {
+        document.querySelectorAll('[data-agy-preexisting-dialog]').forEach((el) => el.removeAttribute('data-agy-preexisting-dialog'))
+        document.querySelectorAll('[data-agy-active-post-modal]').forEach((el) => el.removeAttribute('data-agy-active-post-modal'))
+      }).catch(() => {})
+
+      // Nếu Facebook điều hướng toàn trang khỏi feed nhóm -> quay lại ngay để tiếp tục luồng quét nhóm
+      if (!page.isClosed() && page.url() !== urlBefore && /\/(?:posts|permalink)\/|multi_permalinks=/i.test(page.url())) {
+        await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
+        await sleep(randomBetween(900, 1450))
+      }
+    }
+  }
+
+  /**
+   * Closes the post detail modal opened while inspecting HR post comments via real Close button
+   * click (or Escape fallback) so feed scrolling resumes cleanly at the exact same position.
+   */
+  private async closeActivePostModalNaturally(page: Page): Promise<void> {
+    if (page.isClosed()) return
+    try {
+      const closePoint = await page.evaluate((): { x: number; y: number } | null => {
+        const modal = document.querySelector('[data-agy-active-post-modal="1"]') as HTMLElement | null
+        if (!modal) return null
+        const closeBtn = modal.querySelector(
+          'div[aria-label="Đóng"], div[aria-label="Close"], [role="button"][aria-label*="Đóng" i], [role="button"][aria-label*="Close" i], [role="button"][aria-label*="Thoát" i]',
+        ) as HTMLElement | null
+        if (!closeBtn) return null
+        const r = closeBtn.getBoundingClientRect()
+        if (r.width > 4 && r.height > 4 && r.top >= 0 && r.bottom <= window.innerHeight) {
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+        }
+        return null
+      }).catch(() => null)
+
+      if (closePoint) {
+        await this.safeHumanClickPoint(page, closePoint.x, closePoint.y)
+        await sleep(randomBetween(380, 680))
+      } else {
+        await page.keyboard.press('Escape').catch(() => {})
+        await sleep(randomBetween(320, 580))
+      }
+
+      const stillOpen = await page.evaluate(() => {
+        const modal = document.querySelector('[data-agy-active-post-modal="1"]') as HTMLElement | null
+        if (!modal) return false
+        const r = modal.getBoundingClientRect()
+        return r.width > 240 && r.height > 180
+      }).catch(() => false)
+
+      if (stillOpen) {
+        await page.keyboard.press('Escape').catch(() => {})
+        await sleep(randomBetween(320, 550))
+      }
+    } catch {}
+  }
+
+  /**
+   * Extracts comments strictly inside a specific container (post card or opened post detail modal),
+   * excluding the post body itself and comments written by the original HR post author.
+   */
+  private async extractCommentsFromScope(
+    page: Page,
+    scopeSelector: string,
+    fallbackPostUrl: string,
+    postAuthorName?: string,
+  ): Promise<RawComment[]> {
+    if (page.isClosed()) return []
+    return page.evaluate(
+      ({ sel, postUrl, postAuthor }): RawComment[] => {
+        const scope = document.querySelector(sel) as HTMLElement | null
+        if (!scope) return []
+
+        const results: RawComment[] = []
+        const seen = new Set<string>()
+        const postAuthorLower = (postAuthor || '').trim().toLowerCase()
+
+        const nodes = Array.from(
+          scope.querySelectorAll('div[role="article"], div[aria-label*="bình luận" i], div[aria-label*="comment" i], ul > li'),
+        ) as HTMLElement[]
+
+        for (const node of nodes) {
+          if (node === scope) continue
+          // Bỏ qua khối chứa nội dung bài viết chính (tránh nhầm thân bài HR là bình luận)
+          if (node.querySelector('div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="story_message"]')) {
+            continue
+          }
+
+          const ariaLabel = node.getAttribute('aria-label') || ''
+          const isCommentAria = /bình\s*luận|comment|phản\s*hồi|reply/i.test(ariaLabel)
+          const isNestedArticle = node.getAttribute('role') === 'article' && Boolean(node.parentElement?.closest('div[role="article"]'))
+          const isListItem = node.tagName === 'LI' && Boolean(node.closest('ul'))
+          if (!isCommentAria && !isNestedArticle && !isListItem) continue
+
+          const rawText = (node.innerText || '').trim()
+          if (rawText.length < 1 || rawText.length > 500) continue
+          if (/^(?:thích|bình luận|chia sẻ|phù hợp nhất|xem thêm|xem tất cả|viết bình luận|write a comment)/i.test(rawText)) {
+            continue
+          }
+
+          const links = Array.from(node.querySelectorAll('a[href]')) as HTMLAnchorElement[]
+          const authorLink =
+            links.find((a) => {
+              const href = a.href || ''
+              const t = (a.innerText || '').trim()
+              if (!t || !href.includes('facebook.com')) return false
+              if (/\/(?:posts|permalink|photo|videos|reel|hashtag|watch|events|share)\b/i.test(href)) return false
+              if (/^\d+\s*(?:phút|giờ|ngày|tuần|tháng|năm|m|h|d|w|y)$/i.test(t)) return false
+              return true
+            }) || null
+
+          const strongAuthor = node.querySelector('strong, span[dir="auto"]') as HTMLElement | null
+          const authorName =
+            authorLink?.innerText?.replace(/\s+/g, ' ').trim() ||
+            strongAuthor?.innerText?.replace(/\s+/g, ' ').trim() ||
+            'Thành viên'
+
+          // Bỏ qua bình luận trả lời của chính HR đăng bài gốc
+          if (postAuthorLower && authorName.toLowerCase() === postAuthorLower) continue
+
+          let authorUrl: string | undefined
+          if (authorLink?.href) {
+            const profileIdMatch = authorLink.href.match(/profile\.php\?[^#]*\bid=(\d+)/i)
+            authorUrl = profileIdMatch
+              ? `https://www.facebook.com/profile.php?id=${profileIdMatch[1]}`
+              : authorLink.href.split('?')[0]
+          }
+
+          let commentText = ''
+          const dirCandidates = Array.from(node.querySelectorAll('div[dir="auto"], span[dir="auto"]')) as HTMLElement[]
+          for (const el of dirCandidates) {
+            const t = (el.innerText || el.textContent || '').trim()
+            if (!t || t === authorName) continue
+            if (/^(?:thích|phản hồi|chia sẻ|like|reply|share|tác giả|author|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần))/i.test(t)) {
+              continue
+            }
+            commentText = t
+            break
+          }
+          if (!commentText) {
+            commentText = rawText
+              .replace(authorName, '')
+              .replace(/\n\s*(?:Thích|Phản hồi|Chia sẻ|Like|Reply|Share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần)).*$/is, '')
+              .trim()
+          }
+          if (!commentText) commentText = rawText
+
+          const dedupKey = `${authorName.toLowerCase()}||${commentText.toLowerCase()}`
+          if (seen.has(dedupKey)) continue
+          seen.add(dedupKey)
+
+          results.push({
+            authorName,
+            authorUrl,
+            content: commentText,
+            postUrl,
+          })
+        }
+
+        return results
+      },
+      { sel: scopeSelector, postUrl: fallbackPostUrl, postAuthor: postAuthorName || '' },
+    ).catch(() => [])
   }
 
   /**
