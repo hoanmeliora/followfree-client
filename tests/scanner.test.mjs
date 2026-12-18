@@ -10,6 +10,8 @@ const {
   selectNextScannerAccount,
   computeNextGroupCursor,
   parsePostAgeDays,
+  evaluateGroupFeedAgeStep,
+  MAX_CONSECUTIVE_OLD_POSTS_STOP,
   evaluateCandidateComment,
   isRecruiterCommentText,
   isAnonymousAuthorName,
@@ -236,4 +238,84 @@ test('isAnonymousAuthorName and getCleanPostWords handle anonymous Facebook grou
   const words = getCleanPostWords('Người tham gia ẩn danh Em nữ 24t cần tìm việc làm KCN Đồng Văn', 'Thành viên ẩn danh')
   assert.equal(words.join(' ').toLowerCase().includes('ẩn danh'), false)
   assert.ok(words.length >= 6)
+})
+
+test('parsePostAgeDays parses Vietnamese, English, abbreviated thg/Dec, slash dates, and year-rollover accurately', () => {
+  const refDec18 = new Date(2026, 11, 18, 17, 0, 0) // 18/12/2026
+  assert.equal(parsePostAgeDays('Vừa xong', refDec18), 0)
+  assert.equal(parsePostAgeDays('2 giờ', refDec18), 0)
+  assert.equal(parsePostAgeDays('Hôm qua', refDec18), 1)
+  assert.equal(parsePostAgeDays('3 ngày', refDec18), 3)
+  assert.equal(parsePostAgeDays('4 ngày', refDec18), 4)
+  assert.equal(parsePostAgeDays('1 tuần', refDec18), 7)
+  assert.equal(parsePostAgeDays('2 tháng trước', refDec18), 60)
+  assert.equal(parsePostAgeDays('1 năm', refDec18), 365)
+
+  // Vietnamese calendar formats ("10 thg 12", full aria-label with weekday & time)
+  assert.equal(parsePostAgeDays('10 thg 12', refDec18), 8)
+  assert.equal(parsePostAgeDays('10 Tháng 12 lúc 14:20', refDec18), 8)
+  assert.equal(parsePostAgeDays('Thứ Năm, 10 tháng 12, 2026 lúc 14:00', refDec18), 8)
+  assert.equal(parsePostAgeDays('16 thg 12', refDec18), 2)
+
+  // English calendar & slash formats
+  assert.equal(parsePostAgeDays('Dec 10', refDec18), 8)
+  assert.equal(parsePostAgeDays('10 December at 09:15', refDec18), 8)
+  assert.equal(parsePostAgeDays('10/12/2026', refDec18), 8)
+
+  // Year rollover: viewing a "28 thg 12" post on Jan 5, 2027 must be 8 days old, NOT 0 days!
+  const refJan5 = new Date(2027, 0, 5, 10, 0, 0)
+  assert.equal(parsePostAgeDays('28 thg 12', refJan5), 8)
+})
+
+test('evaluateGroupFeedAgeStep skips >3-day posts, preserves streak on unknown timestamps, and stops after 3 consecutive old posts', () => {
+  // 1st old post (e.g. pinned) -> skip, streak=1, do not stop yet
+  const s1 = evaluateGroupFeedAgeStep({
+    ageDays: 10,
+    maxAgeDays: 3,
+    isPreviouslyScanned: false,
+    consecutiveOldPosts: 0,
+    consecutiveScannedPosts: 0,
+  })
+  assert.equal(s1.skipPost, true)
+  assert.equal(s1.stopGroup, false)
+  assert.equal(s1.nextConsecutiveOldPosts, 1)
+
+  // Unknown timestamp (null) in the middle MUST NOT reset the consecutive old-post streak!
+  const sNull = evaluateGroupFeedAgeStep({
+    ageDays: null,
+    maxAgeDays: 3,
+    isPreviouslyScanned: false,
+    consecutiveOldPosts: s1.nextConsecutiveOldPosts,
+    consecutiveScannedPosts: 0,
+  })
+  assert.equal(sNull.skipPost, false)
+  assert.equal(sNull.nextConsecutiveOldPosts, 1)
+
+  // Confirmed fresh post (<=3 days) resets old-post streak back to 0
+  const sFresh = evaluateGroupFeedAgeStep({
+    ageDays: 2,
+    maxAgeDays: 3,
+    isPreviouslyScanned: false,
+    consecutiveOldPosts: sNull.nextConsecutiveOldPosts,
+    consecutiveScannedPosts: 0,
+  })
+  assert.equal(sFresh.skipPost, false)
+  assert.equal(sFresh.nextConsecutiveOldPosts, 0)
+
+  // 3 consecutive posts older than 3 days -> stop scrolling the group immediately
+  let oldStreak = 0
+  let stopped = false
+  for (let i = 0; i < MAX_CONSECUTIVE_OLD_POSTS_STOP; i++) {
+    const res = evaluateGroupFeedAgeStep({
+      ageDays: 5 + i,
+      maxAgeDays: 3,
+      isPreviouslyScanned: false,
+      consecutiveOldPosts: oldStreak,
+      consecutiveScannedPosts: 0,
+    })
+    assert.equal(res.skipPost, true)
+    oldStreak = res.nextConsecutiveOldPosts
+    stopped = res.stopGroup
+  }
+  assert.equal(stopped, true)
 })

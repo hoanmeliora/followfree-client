@@ -25,50 +25,164 @@ interface RawPost {
   comments?: RawComment[]
 }
 
+const EN_MONTH_MAP: Record<string, number> = {
+  jan: 0, january: 0,
+  feb: 1, february: 1,
+  mar: 2, march: 2,
+  apr: 3, april: 3,
+  may: 4,
+  jun: 5, june: 5,
+  jul: 6, july: 6,
+  aug: 7, august: 7,
+  sep: 8, sept: 8, september: 8,
+  oct: 9, october: 9,
+  nov: 10, november: 10,
+  dec: 11, december: 11,
+}
+
+function diffDaysFromCalendarDate(
+  day: number,
+  monthZeroBased: number,
+  explicitYear: number | undefined,
+  referenceDate: Date,
+): number | null {
+  if (day < 1 || day > 31 || monthZeroBased < 0 || monthZeroBased > 11) return null
+  let year = explicitYear ?? referenceDate.getFullYear()
+  let postDate = new Date(year, monthZeroBased, day)
+  // If Facebook omitted the year (e.g. "28 thg 12" viewed in early January), roll back 1 year
+  if (!explicitYear && postDate.getTime() > referenceDate.getTime() + 24 * 60 * 60 * 1000) {
+    year -= 1
+    postDate = new Date(year, monthZeroBased, day)
+  }
+  const diffMs = referenceDate.getTime() - postDate.getTime()
+  return Math.max(0, Math.floor(diffMs / (24 * 60 * 60 * 1000)))
+}
+
 export function parsePostAgeDays(timeStr?: string, referenceDate: Date = new Date()): number | null {
   if (!timeStr) return null
-  const s = timeStr.trim().toLowerCase()
+  const s = timeStr.replace(/[·•🌐\n\r]+/gu, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+  if (!s) return null
 
-  // Vừa xong / Just now / Vừa đăng
-  if (/vừa xong|vừa đăng|just now/i.test(s)) return 0
+  // 1. Vừa xong / Just now / Vừa đăng
+  if (/\b(?:vừa xong|vua xong|vừa đăng|vua dang|just now|now)\b/i.test(s)) return 0
 
-  // Phút / minutes: "15 phút", "15m", "15 mins", "15min"
-  if (/(\d+)\s*(?:phút|phut|p|m|min|mins)(?:\s+trước|[^\w\u00C0-\u1EF9]|$)/i.test(s)) return 0
+  // 2. Hôm qua / Yesterday
+  if (/\b(?:hôm qua|hom qua|yesterday)\b/i.test(s)) return 1
 
-  // Giờ / hours: "2 giờ", "2h", "2 hrs", "2 hr"
-  if (/(\d+)\s*(?:giờ|gio|tiếng|tieng|h|hr|hrs)(?:\s+trước|[^\w\u00C0-\u1EF9]|$)/i.test(s)) return 0
-
-  // Hôm qua / Yesterday
-  if (/hôm qua|yesterday/i.test(s)) return 1
-
-  // Ngày / days: "2 ngày", "2d", "2 days", "2 ngày trước"
-  const dayMatch = s.match(/(\d+)\s*(?:ngày|ngay|d|day|days)(?:\s+trước|[^\w\u00C0-\u1EF9]|$)/i)
-  if (dayMatch) return parseInt(dayMatch[1], 10)
-
-  // Tuần / weeks: "1 tuần", "1w", "1 week", "2 tuần"
-  const weekMatch = s.match(/(\d+)\s*(?:tuần|tuan|w|week|weeks)(?:\s+trước|[^\w\u00C0-\u1EF9]|$)/i)
-  if (weekMatch) return parseInt(weekMatch[1], 10) * 7
-
-  // Tháng / months: "1 tháng", "1 month"
-  const monthMatch = s.match(/(\d+)\s*(?:tháng|thang|month|months)\s*(?:trước|ago)?$/i)
-  if (monthMatch) return parseInt(monthMatch[1], 10) * 30
-
-  // Năm / years: "1 năm", "2 years ago"
-  const yearMatch = s.match(/(\d+)\s*(?:năm|nam|year|years)\s*(?:trước|ago)?$/i)
-  if (yearMatch) return parseInt(yearMatch[1], 10) * 365
-
-  // Ngày tháng cụ thể: "24 Tháng 10 lúc 14:00", "24 tháng 10, 2024" hoặc "24 thg 10 năm 2024"
-  const vnDateMatch = s.match(/(\d{1,2})\s+(?:tháng|thg)\s+(\d{1,2})(?:\s*(?:năm|,)\s*(\d{4}))?/i)
+  // 3. Ngày tháng cụ thể tiếng Việt: "10 thg 12", "10 Tháng 12 lúc 14:00", "10 tháng 12, 2025", "Thứ Năm, 10 tháng 12, 2026 lúc 14:00"
+  const vnDateMatch = s.match(/(\d{1,2})\s+(?:tháng|thang|thg\.?)\s+(\d{1,2})(?:\s*(?:năm|nam|,)\s*(\d{4}))?/i)
   if (vnDateMatch) {
     const day = parseInt(vnDateMatch[1], 10)
     const month = parseInt(vnDateMatch[2], 10) - 1
-    const year = vnDateMatch[3] ? parseInt(vnDateMatch[3], 10) : referenceDate.getFullYear()
-    const postDate = new Date(year, month, day)
-    const diffMs = referenceDate.getTime() - postDate.getTime()
-    return Math.max(0, Math.floor(diffMs / (24 * 60 * 60 * 1000)))
+    const year = vnDateMatch[3] ? parseInt(vnDateMatch[3], 10) : undefined
+    return diffDaysFromCalendarDate(day, month, year, referenceDate)
   }
 
+  // 4. Ngày tháng tiếng Anh: "December 10", "Dec 10, 2025", "10 December at 14:00", "10 Dec 2026"
+  const enMonthDayMatch = s.match(
+    /\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?\s+(\d{1,2})(?:,?\s*(\d{4}))?\b/i,
+  )
+  if (enMonthDayMatch) {
+    const month = EN_MONTH_MAP[enMonthDayMatch[1].toLowerCase()]
+    const day = parseInt(enMonthDayMatch[2], 10)
+    const year = enMonthDayMatch[3] ? parseInt(enMonthDayMatch[3], 10) : undefined
+    return diffDaysFromCalendarDate(day, month, year, referenceDate)
+  }
+  const enDayMonthMatch = s.match(
+    /\b(\d{1,2})\s+(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec)\.?(?:,?\s*(\d{4}))?\b/i,
+  )
+  if (enDayMonthMatch) {
+    const day = parseInt(enDayMonthMatch[1], 10)
+    const month = EN_MONTH_MAP[enDayMonthMatch[2].toLowerCase()]
+    const year = enDayMonthMatch[3] ? parseInt(enDayMonthMatch[3], 10) : undefined
+    return diffDaysFromCalendarDate(day, month, year, referenceDate)
+  }
+
+  // 5. Định dạng số dd/mm/yyyy hoặc dd/mm
+  const slashDateMatch = s.match(/(?<!\d)(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?(?!\d)/)
+  if (slashDateMatch) {
+    const day = parseInt(slashDateMatch[1], 10)
+    const month = parseInt(slashDateMatch[2], 10) - 1
+    const year = slashDateMatch[3] ? parseInt(slashDateMatch[3], 10) : undefined
+    return diffDaysFromCalendarDate(day, month, year, referenceDate)
+  }
+
+  // 6. Thời lượng tương đối (kiểm tra đơn vị lớn trước để tránh nhầm lẫn)
+  const yearMatch = s.match(/(\d+)\s*(?:năm|nam|years?|yrs?|y)(?:\s+(?:trước|truoc|ago)|[^\w\u00C0-\u1EF9]|$)/i)
+  if (yearMatch) return parseInt(yearMatch[1], 10) * 365
+
+  const monthMatch = s.match(/(\d+)\s*(?:tháng|thang|months?|mos?)(?:\s+(?:trước|truoc|ago)|[^\w\u00C0-\u1EF9]|$)/i)
+  if (monthMatch) return parseInt(monthMatch[1], 10) * 30
+
+  const weekMatch = s.match(/(\d+)\s*(?:tuần|tuan|weeks?|wks?|w)(?:\s+(?:trước|truoc|ago)|[^\w\u00C0-\u1EF9]|$)/i)
+  if (weekMatch) return parseInt(weekMatch[1], 10) * 7
+
+  const dayMatch = s.match(/(\d+)\s*(?:ngày|ngay|days?|d)(?:\s+(?:trước|truoc|ago)|[^\w\u00C0-\u1EF9]|$)/i)
+  if (dayMatch) return parseInt(dayMatch[1], 10)
+
+  if (/(\d+)\s*(?:giờ|gio|tiếng|tieng|hours?|hrs?|h)(?:\s+(?:trước|truoc|ago)|[^\w\u00C0-\u1EF9]|$)/i.test(s)) return 0
+
+  if (/(\d+)\s*(?:phút|phut|mins?|minutes?|p|m)(?:\s+(?:trước|truoc|ago)|[^\w\u00C0-\u1EF9]|$)/i.test(s)) return 0
+
   return null
+}
+
+export const MAX_CONSECUTIVE_OLD_POSTS_STOP = 3
+export const MAX_CONSECUTIVE_SCANNED_POSTS_STOP = 5
+
+/**
+ * Pure state machine deciding whether to skip a post and/or stop scrolling a group
+ * when posts exceed `maxAgeDays` (default 3 days) or were already scanned before.
+ * - Posts older than `maxAgeDays` are ALWAYS skipped.
+ * - Unknown timestamps (`ageDays === null`) NEVER reset the consecutive old-post counter.
+ * - Stops the group as soon as 3 consecutive old posts (>maxAgeDays) are hit (even if
+ *   fewer than 5 total posts were collected — e.g. dead/inactive groups!).
+ */
+export function evaluateGroupFeedAgeStep(params: {
+  ageDays: number | null
+  maxAgeDays: number
+  isPreviouslyScanned: boolean
+  consecutiveOldPosts: number
+  consecutiveScannedPosts: number
+}): {
+  skipPost: boolean
+  stopGroup: boolean
+  nextConsecutiveOldPosts: number
+  nextConsecutiveScannedPosts: number
+  stopReason?: 'old_posts' | 'already_scanned'
+} {
+  if (params.isPreviouslyScanned) {
+    const nextScanned = params.consecutiveScannedPosts + 1
+    const stop = nextScanned >= MAX_CONSECUTIVE_SCANNED_POSTS_STOP
+    return {
+      skipPost: true,
+      stopGroup: stop,
+      nextConsecutiveOldPosts: params.consecutiveOldPosts,
+      nextConsecutiveScannedPosts: nextScanned,
+      ...(stop ? { stopReason: 'already_scanned' as const } : {}),
+    }
+  }
+
+  if (params.ageDays !== null && params.ageDays > params.maxAgeDays) {
+    const nextOld = params.consecutiveOldPosts + 1
+    const stop = nextOld >= MAX_CONSECUTIVE_OLD_POSTS_STOP
+    return {
+      skipPost: true,
+      stopGroup: stop,
+      nextConsecutiveOldPosts: nextOld,
+      nextConsecutiveScannedPosts: params.consecutiveScannedPosts,
+      ...(stop ? { stopReason: 'old_posts' as const } : {}),
+    }
+  }
+
+  // Fresh post (<= maxAgeDays) resets both streaks; unknown timestamp (null) preserves old-post streak
+  const isConfirmedFresh = params.ageDays !== null && params.ageDays <= params.maxAgeDays
+  return {
+    skipPost: false,
+    stopGroup: false,
+    nextConsecutiveOldPosts: isConfirmedFresh ? 0 : params.consecutiveOldPosts,
+    nextConsecutiveScannedPosts: 0,
+  }
 }
 
 const MIN_INTERVAL_MINUTES = 1
@@ -2382,8 +2496,8 @@ export class ScannerService {
     // Facebook virtualizes the feed (old posts leave the DOM), so accumulate posts across scroll rounds
     const collected = new Map<string, RawPost>()
     const maxAgeDays = config.maxPostAgeDays ?? 3
-    const MAX_CONSECUTIVE_OLD_POSTS = 5
-    let consecutiveOldOrScannedPosts = 0
+    let consecutiveOldPosts = 0
+    let consecutiveScannedPosts = 0
     const existingLeads = this.store.getLeads()
     const scannedPostIds = new Set(this.store.getScannedPostIds())
     const newlyScannedIds: string[] = []
@@ -2548,34 +2662,54 @@ export class ScannerService {
             }
 
             if (addedFreshCommentLeads > 0) {
-              consecutiveOldOrScannedPosts = 0
+              consecutiveScannedPosts = 0
               continue
             }
 
-            consecutiveOldOrScannedPosts++
-            this.log(`⏩ [Đã quét từ trước]: "${post.authorName}" (${consecutiveOldOrScannedPosts}/${MAX_CONSECUTIVE_OLD_POSTS} bài liên tiếp)`)
-            if (consecutiveOldOrScannedPosts >= MAX_CONSECUTIVE_OLD_POSTS && collected.size >= 5) {
-              this.log(`⏱ Gặp ${MAX_CONSECUTIVE_OLD_POSTS} bài liên tiếp đã quét từ trước -> Dừng nhóm để chuyển nhóm mới!`)
+            const scannedStep = evaluateGroupFeedAgeStep({
+              ageDays,
+              maxAgeDays,
+              isPreviouslyScanned: true,
+              consecutiveOldPosts,
+              consecutiveScannedPosts,
+            })
+            consecutiveOldPosts = scannedStep.nextConsecutiveOldPosts
+            consecutiveScannedPosts = scannedStep.nextConsecutiveScannedPosts
+            this.log(`⏩ [Đã quét từ trước]: "${post.authorName}" (${consecutiveScannedPosts}/${MAX_CONSECUTIVE_SCANNED_POSTS_STOP} bài liên tiếp)`)
+            if (scannedStep.stopGroup) {
+              this.log(`⏱ Gặp ${MAX_CONSECUTIVE_SCANNED_POSTS_STOP} bài liên tiếp đã quét từ trước -> Dừng nhóm để chuyển nhóm mới!`)
               return true
             }
             continue
           }
 
-          // 2. Lọc thời gian đăng bài (bỏ qua nếu đăng cũ hơn maxAgeDays)
-          if (ageDays !== null && ageDays > maxAgeDays) {
-            consecutiveOldOrScannedPosts++
-            this.log(`⏳ [Bỏ qua bài cũ] "${post.authorName}" đăng ${post.postTimeText || `${ageDays} ngày trước`} (${consecutiveOldOrScannedPosts}/${MAX_CONSECUTIVE_OLD_POSTS} bài liên tiếp)`)
-            if (consecutiveOldOrScannedPosts >= MAX_CONSECUTIVE_OLD_POSTS && collected.size >= 5) {
-              return true // Dừng cuộn nhóm khi đủ 5 bài cũ liên tiếp và đã duyệt ít nhất 5 bài
+          // 2. Lọc thời gian đăng bài (bỏ qua ngay bài cũ quá maxAgeDays; gặp 3 bài liên tiếp cũ quá maxAgeDays -> dừng nhóm luôn!)
+          const ageStep = evaluateGroupFeedAgeStep({
+            ageDays,
+            maxAgeDays,
+            isPreviouslyScanned: false,
+            consecutiveOldPosts,
+            consecutiveScannedPosts,
+          })
+          consecutiveOldPosts = ageStep.nextConsecutiveOldPosts
+          consecutiveScannedPosts = ageStep.nextConsecutiveScannedPosts
+
+          if (ageStep.skipPost) {
+            this.log(
+              `⏳ [Bỏ qua bài cũ > ${maxAgeDays} ngày] "${post.authorName}" (${post.postTimeText || `${ageDays} ngày trước`} · ${ageDays} ngày) [${consecutiveOldPosts}/${MAX_CONSECUTIVE_OLD_POSTS_STOP} bài cũ liên tiếp]`,
+            )
+            if (ageStep.stopGroup) {
+              this.log(
+                `⏭️ Gặp ${MAX_CONSECUTIVE_OLD_POSTS_STOP} bài liên tiếp cũ hơn ${maxAgeDays} ngày -> Bỏ qua phần còn lại của nhóm & chuyển nhóm mới ngay!`,
+              )
+              return true
             }
             continue
-          } else {
-            // Gặp bài đăng mới chưa từng quét -> reset bộ đếm bài cũ/đã quét
-            consecutiveOldOrScannedPosts = 0
-            if (postId) {
-              scannedPostIds.add(postId)
-              newlyScannedIds.push(postId)
-            }
+          }
+
+          if (postId) {
+            scannedPostIds.add(postId)
+            newlyScannedIds.push(postId)
           }
 
           // Thu thập ứng viên cmt từ cả post.comments (trực tiếp dưới bài) và matchedCommentsByPostUrl (từ feed stream)
@@ -2647,13 +2781,13 @@ export class ScannerService {
       return false
     }
 
-    // Đọc lứa bài đầu tiên trên màn hình
-    await collect()
+    // Đọc lứa bài đầu tiên trên màn hình — nếu cả đầu nhóm đã toàn bài cũ quá maxAgeDays -> bỏ qua nhóm ngay!
+    const stopImmediately = await collect()
 
     let stalledRounds = 0
     const MAX_ROUNDS = 80
 
-    for (let round = 0; round < MAX_ROUNDS && collected.size < TARGET_POSTS_PER_GROUP; round++) {
+    for (let round = 0; !stopImmediately && round < MAX_ROUNDS && collected.size < TARGET_POSTS_PER_GROUP; round++) {
       if (!this.isRunning() || page.isClosed()) break
 
       // 0. Nếu người dùng vừa chạm/lăn chuột/thao tác vào màn hình -> Tạm dừng 30s để người dùng xem
@@ -2674,8 +2808,7 @@ export class ScannerService {
       await this.checkUserPause(page)
 
       const reachedOld = await collect()
-      if (reachedOld && collected.size >= 5) {
-        this.log(`⏱ Đã phát hiện ${MAX_CONSECUTIVE_OLD_POSTS} bài liên tiếp cũ hơn ${maxAgeDays} ngày -> Dừng cuộn nhóm!`)
+      if (reachedOld) {
         break
       }
 
@@ -3177,7 +3310,7 @@ export class ScannerService {
           const href = a.getAttribute('href') || ''
           if (/\/(?:posts|permalink)\/[a-zA-Z0-9]+/i.test(href)) continue
           const text = ((a.textContent || '') + ' ' + (a.getAttribute('aria-label') || '')).trim()
-          const isTimestamp = /(?:vừa xong|just now|hôm qua|yesterday|\b\d+\s*(?:phút|giờ|ngày|tuần|tháng|mins?|hrs?|days?|m|h|d|w)\b)/i.test(text)
+          const isTimestamp = /(?:vừa xong|just now|hôm qua|yesterday|\b\d+\s*(?:phút|giờ|ngày|tuần|tháng|thg\.?|năm|mins?|hrs?|days?|weeks?|months?|years?|m|h|d|w|y)\b|\d{1,2}\s+(?:tháng|thg\.?)\s+\d{1,2}|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}|\d{1,2}\/\d{1,2})/i.test(text)
           if (!isTimestamp) continue
           const r = a.getBoundingClientRect()
           if (r.width < 4 || r.height < 4) continue
@@ -3425,21 +3558,61 @@ export class ScannerService {
           }
         }
 
-        // Tìm thời gian đăng bài
+        // Tìm thời gian đăng bài (CHỈ lấy trong phần HEADER bài viết, TUYỆT ĐỐI loại trừ bình luận
+        // và phần nội dung bài viết để bài cũ không bao giờ bị lấy nhầm mốc giờ của bình luận mới!)
         let postTimeText = ''
-        const timeCandidate = allLinks.find(a =>
-          /ngày|giờ|phút|hôm qua|tháng|vừa xong|mins?|hrs?|yesterday|just now/i.test(a.innerText || a.getAttribute('aria-label') || '')
-        )
-        if (timeCandidate) {
-          postTimeText = (timeCandidate.getAttribute('aria-label') || timeCandidate.innerText || '').trim()
+        const headerOnlyLinks = allLinks.filter((a) => !isInsideCommentArea(a) && !(cometMsg && cometMsg.contains(a)))
+        const timePattern =
+          /(?:vừa xong|vừa đăng|hôm qua|just now|yesterday|\d+\s*(?:phút|giờ|tiếng|ngày|tuần|tháng|thg\.?|năm|mins?|hrs?|days?|weeks?|months?|years?|\b[mhdwy]\b)|\d{1,2}\s+(?:tháng|thg\.?)\s+\d{1,2}|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b|\d{1,2}\/\d{1,2}(?:\/\d{4})?)/i
+
+        // Ưu tiên 1: Chính thẻ <a> permalink (/posts/ hoặc /permalink/) ở header bài viết — đây luôn là nút timestamp thật của Facebook
+        const permalinkHeaderLink = headerOnlyLinks.find((a) => {
+          const href = a.href || a.getAttribute('href') || ''
+          if (!/\/(?:posts|permalink)\/[a-zA-Z0-9]+|multi_permalinks=|story_fbid=/i.test(href)) return false
+          const label = (a.getAttribute('aria-label') || a.getAttribute('title') || a.innerText || '').trim()
+          return Boolean(label && timePattern.test(label))
+        })
+        if (permalinkHeaderLink) {
+          postTimeText = (
+            permalinkHeaderLink.getAttribute('aria-label') ||
+            permalinkHeaderLink.getAttribute('title') ||
+            permalinkHeaderLink.innerText ||
+            ''
+          ).trim()
         }
+
+        // Ưu tiên 2: Bất kỳ link nào ở header khớp định dạng thời gian (kể cả "10 thg 12", "2 tuần", "1 năm", "Dec 10")
         if (!postTimeText) {
-          const spans = Array.from(postCard.querySelectorAll('span[dir="auto"], span')) as HTMLElement[]
-          const timeSpan = spans.find(s =>
-            /(?:^\d+\s*(?:ngày|giờ|phút|h|d|m|w|tuần|tháng)|vừa xong|hôm qua)/i.test(s.innerText.trim())
-          )
+          const timeCandidate = headerOnlyLinks.find((a) => {
+            const label = (a.getAttribute('aria-label') || a.getAttribute('title') || a.innerText || '').trim()
+            return Boolean(label && label.length <= 60 && timePattern.test(label))
+          })
+          if (timeCandidate) {
+            postTimeText = (
+              timeCandidate.getAttribute('aria-label') ||
+              timeCandidate.getAttribute('title') ||
+              timeCandidate.innerText ||
+              ''
+            ).trim()
+          }
+        }
+
+        // Ưu tiên 3: Thẻ span/abbr ở phần header bài viết (ngoài comment & ngoài nội dung bài)
+        if (!postTimeText) {
+          const headerSpans = Array.from(postCard.querySelectorAll('abbr, span[dir="auto"], span')) as HTMLElement[]
+          const timeSpan = headerSpans.find((s) => {
+            if (isInsideCommentArea(s)) return false
+            if (cometMsg && cometMsg.contains(s)) return false
+            const txt = (s.getAttribute('aria-label') || s.getAttribute('title') || s.innerText || '').trim()
+            return Boolean(txt && txt.length <= 45 && timePattern.test(txt))
+          })
           if (timeSpan) {
-            postTimeText = timeSpan.innerText.trim()
+            postTimeText = (
+              timeSpan.getAttribute('aria-label') ||
+              timeSpan.getAttribute('title') ||
+              timeSpan.innerText ||
+              ''
+            ).trim()
           }
         }
         postTimeText = postTimeText.replace(/[·•🌐\n\r]/gu, ' ').replace(/\s+/g, ' ').trim()
