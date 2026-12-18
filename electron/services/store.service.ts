@@ -594,34 +594,59 @@ export class StoreService {
   }
 
   /**
-   * One-time seed of initial editable jobs from external JSON when the store
-   * has never been seeded and currently has 0 jobs. Once seeded, user edits
-   * and deletions (including deleting all jobs) are strictly preserved.
+   * Seeds initial editable jobs from external JSON on first launch, and performs
+   * safe versioned updates for built-in seed entries (`job_dongvan_*`) when the
+   * policy catalog updates — while strictly preserving any custom jobs added by
+   * the owner and any `paused` status set by the owner.
    */
   private ensureInitialJobsSeeded(): void {
+    const CURRENT_SEED_VERSION = '2026-12-18-qisda-wnc-v2'
     try {
-      if ((this.store as any).get('initialJobsSeeded') === true) return
+      const appliedVersion = (this.store as any).get('initialJobsSeedVersion')
+      if (appliedVersion === CURRENT_SEED_VERSION) return
+      if (!Array.isArray(initialJobsSeed) || initialJobsSeed.length === 0) return
+
       const current = this.getAiConfig()
+      const alreadySeededOnce = (this.store as any).get('initialJobsSeeded') === true
+      const existingJobs: JobItem[] = Array.isArray(current.jobs) ? current.jobs : []
       const hasExistingJobs =
-        (Array.isArray(current.jobs) && current.jobs.length > 0) ||
+        existingJobs.length > 0 ||
         (Array.isArray(current.jobList) && current.jobList.some((j) => j.trim().length > 0)) ||
         Boolean(current.jobsText?.trim())
-      if (!hasExistingJobs && Array.isArray(initialJobsSeed) && initialJobsSeed.length > 0) {
-        const seededJobs: JobItem[] = (initialJobsSeed as JobItem[]).map((j) => ({
-          ...j,
-          status: j.status === 'paused' ? 'paused' : 'active',
-        }))
-        const seededJobList = seededJobs
+
+      const seedMap = new Map<string, JobItem>()
+      const seedEntries: JobItem[] = (initialJobsSeed as JobItem[]).map((j) => {
+        const normalized: JobItem = { ...j, status: j.status === 'paused' ? 'paused' : 'active' }
+        seedMap.set(normalized.id, normalized)
+        return normalized
+      })
+
+      let nextJobs: JobItem[] | null = null
+      if (!alreadySeededOnce && !hasExistingJobs) {
+        nextJobs = seedEntries
+      } else if (existingJobs.some((j) => seedMap.has(j.id))) {
+        // Refresh only built-in seed entries that still exist in the owner's list (respecting deletions & paused state)
+        nextJobs = existingJobs.map((existing) => {
+          const fresh = seedMap.get(existing.id)
+          if (!fresh) return existing
+          return { ...fresh, status: existing.status === 'paused' ? 'paused' : 'active' }
+        })
+      }
+
+      if (nextJobs) {
+        const nextJobList = nextJobs
           .filter((j) => j.status !== 'paused')
           .map((j) => StoreService.formatJobItemToText(j))
           .filter((t) => t.trim().length > 0)
         ;(this.store as any).set('aiConfig', {
           ...current,
-          jobs: seededJobs,
-          jobList: seededJobList,
+          jobs: nextJobs,
+          jobList: nextJobList,
         })
       }
+
       ;(this.store as any).set('initialJobsSeeded', true)
+      ;(this.store as any).set('initialJobsSeedVersion', CURRENT_SEED_VERSION)
     } catch (err) {
       console.warn('[Store] Failed to seed initial jobs:', err)
     }

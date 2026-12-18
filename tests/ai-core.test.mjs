@@ -96,8 +96,12 @@ test('initial-jobs.json seed file is valid and prioritizes Qisda and WNC', () =>
   assert.equal(Array.isArray(jobs), true)
   assert.equal(jobs.length, 5)
   assert.match(jobs[0].title, /\[ƯU TIÊN\].*QISDA/i)
+  assert.match(jobs[0].salary || '', /35k\/giờ/i)
   assert.match(jobs[1].title, /\[ƯU TIÊN\].*WNC/i)
+  assert.match(jobs[1].salary || '', /1\.000\.000đ/i)
   assert.match(jobs[4].title, /QUẢN LÝ|DL-OF/i)
+  assert.match(jobs[4].description || '', /Risuntek/i)
+  assert.match(jobs[4].description || '', /KTV EE/i)
   assert.match(jobs[4].requirements || '', /CV/i)
   for (const job of jobs) {
     assert.ok(job.id && job.title && job.status === 'active')

@@ -102,6 +102,7 @@ export class AiOutreachRunner {
     private readonly stopOutreach: () => void,
     private readonly pushEvent: PushEvent,
     private readonly log: (message: string) => void,
+    private readonly onOutreachSent?: (accountId: string) => void,
   ) {}
 
   hasUnclaimedNewLeads(): boolean {
@@ -955,6 +956,7 @@ export class AiOutreachRunner {
                   this.pushEvent('ai:data_updated', {})
                 }
                 this.log(`✉️ [${account.username}] Đã nhắn tin mời việc cho "${cleanAuthorName}": "${message}"`)
+                this.onOutreachSent?.(account.id)
                 await this.closeOpenChatPopups(page)
               }
             } else {

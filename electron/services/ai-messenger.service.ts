@@ -217,6 +217,7 @@ export class AiMessengerService {
   private replyRunning = false
   private replyBusy = false
   private replyTimer: NodeJS.Timeout | null = null
+  private replyNextRunAt = 0
   private replyRotationIndex = 0
 
   private notifyCheckRunning = false
@@ -263,6 +264,7 @@ export class AiMessengerService {
       () => this.stopOutreach(),
       this.pushEvent,
       (msg) => this.log(msg),
+      (accountId) => this.handleOutreachSent(accountId),
     )
     this.nurtureService = new AccountNurtureService(
       this.store,
@@ -616,10 +618,31 @@ export class AiMessengerService {
     return this.watchService.sendDirectReply(threadKey, replyText)
   }
 
+  /**
+   * Called immediately when Outreach sends a fresh DM from `accountId`:
+   * marks the account as hot and pulls forward a long quiet reply timer (~1.5–2.2m)
+   * so online candidates who reply right away are greeted immediately.
+   */
+  private handleOutreachSent(accountId: string): void {
+    const now = Date.now()
+    this.hotAccountTimestamps.set(accountId, now)
+    this.consecutiveQuietCycles = 0
+    const cfg = this.store.getAiConfig()
+    if (!this.replyRunning || !cfg.autoReplyMessages || this.replyBusy) return
+    const wakeDelayMs = randomInt(90_000, 130_000)
+    if (this.replyNextRunAt === 0 || this.replyNextRunAt - now > wakeDelayMs + 20_000) {
+      this.scheduleReply(wakeDelayMs)
+      this.log(`⚡ Vừa nhắn mở lời xong -> tự đánh thức Trực Messenger sau ~2 phút để đón khách rep nóng hổi!`)
+    }
+  }
+
   private scheduleReply(delayMs: number): void {
     if (this.replyTimer) clearTimeout(this.replyTimer)
+    this.replyNextRunAt = 0
     if (!this.replyRunning) return
+    this.replyNextRunAt = Date.now() + delayMs
     this.replyTimer = setTimeout(() => {
+      this.replyNextRunAt = 0
       void this.runReplyLoop()
     }, delayMs)
   }
