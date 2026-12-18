@@ -16,8 +16,8 @@ jobs:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: write
-    
+      contents: read
+
     steps:
       - name: Check out Git repository
         uses: actions/checkout@v4
@@ -25,7 +25,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies
@@ -38,22 +38,23 @@ jobs:
         run: npm test
 
       - name: Build Electron (Windows)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
         run: npm run build:electron -- --win --publish never
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build Electron (macOS)
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'macos-latest' && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
         run: npm run build:electron -- --mac --publish never
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Release
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Upload Release Artifacts
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: release-assets-${{ matrix.os }}
+          path: |
             dist/*.exe
             dist/*.nsis
             dist/latest.yml
@@ -61,12 +62,33 @@ jobs:
             dist/*.dmg
             dist/*.zip
             dist/latest-mac.yml
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: followfree-artifacts-${{ matrix.os }}
-          path: |
-            dist/*.exe
-            dist/*.dmg
+          if-no-files-found: error
           retention-days: 7
+
+  release:
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify updater manifests and installers
+        run: |
+          ls -la release-assets
+          test -f release-assets/latest.yml
+          test -f release-assets/latest-mac.yml
+          ls release-assets/*.exe
+          ls release-assets/*.dmg
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
