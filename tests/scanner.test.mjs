@@ -10,6 +10,8 @@ const {
   selectNextScannerAccount,
   computeNextGroupCursor,
   parsePostAgeDays,
+  evaluateCandidateComment,
+  isRecruiterCommentText,
 } = require('../dist-electron/services/scanner/scanner.service.js')
 
 test('normalizeLocalProxyUrl keeps full proxy URL intact without double-prefixing', () => {
@@ -178,4 +180,37 @@ test('shouldRescanHrPostComments only allows fresh (<24h) HR posts and never res
     }),
     false,
   )
+})
+
+test('evaluateCandidateComment and isRecruiterCommentText block rival HR comments with inbox/phone while keeping real job seekers', () => {
+  const hrComments = [
+    'Ib mình nhé 0867623893',
+    'Ib em nhé 0867623893',
+    'Ib 0867623893',
+    'Kb zalo 0867623893',
+    'Zalo mình 0867623893',
+    'Lh 0867623893 đi làm luôn',
+    '0867623893',
+    'Ib mình nhé',
+    'Check ib nhé bạn',
+    'Đã ib ạ',
+    'Bên mình đang tuyển KCN Đồng Văn ib',
+  ]
+  for (const cmt of hrComments) {
+    assert.equal(isRecruiterCommentText(cmt, 'Nguyễn Lan'), true, `Should detect HR: ${cmt}`)
+    assert.equal(evaluateCandidateComment(cmt, 'Nguyễn Lan').matched, false, `Should reject HR comment: ${cmt}`)
+  }
+
+  // Genuine job seekers MUST still pass
+  const candidateComments = [
+    'Cho em xin 1 slot ạ',
+    'Còn tuyển nam không chị',
+    'Ib em ạ',
+    'Quan tâm ạ',
+    'Em nam 25t tìm việc ở Đồng Văn sđt 0987654321',
+  ]
+  for (const cmt of candidateComments) {
+    assert.equal(isRecruiterCommentText(cmt, 'Trần Minh'), false, `Must NOT flag candidate as HR: ${cmt}`)
+    assert.equal(evaluateCandidateComment(cmt, 'Trần Minh').matched, true, `Should match candidate comment: ${cmt}`)
+  }
 })

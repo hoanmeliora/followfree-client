@@ -63,6 +63,50 @@ export function isCommentLeadFromOtherPost(leadId?: string): boolean {
 }
 
 /**
+ * Deterministic pre-filter blocking rival HR / job-broker leads BEFORE spending LLM tokens
+ * (also cleans up any HR comments already queued in local storage from older scans, such as
+ * "Ib mình nhé 0867623893", "Kb zalo 09...", "Check ib nhé", "Bên mình đang tuyển...").
+ */
+export function isRecruiterOutreachLead(rawContent?: string, authorName?: string): boolean {
+  const stripAccents = (s: string) =>
+    s
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/\s+/g, ' ')
+      .trim()
+
+  const normAuthor = stripAccents(cleanLeadAuthorName(authorName || ''))
+  if (
+    normAuthor &&
+    /\b(?:tuyen\s*dung|nhan\s*su|viec\s*lam|\bhr\b|cung\s*ung|nha\s*thau|van\s*phong\s*tuyen)\b/i.test(normAuthor)
+  ) {
+    return true
+  }
+
+  const raw = (rawContent || '').trim()
+  if (!raw) return false
+  // Unwrap scanner comment wrapper `[Ứng viên bình luận xin việc]: "..."` so we inspect the real comment body
+  const wrappedMatch = raw.match(/^\[[^\]]+\]:\s*"([\s\S]*?)"(?:\s*\n|$)/)
+  const coreText = (wrappedMatch?.[1] ?? raw).trim()
+  const norm = stripAccents(coreText)
+
+  const hrSignal =
+    /\b(?:check\s*(?:ib|inbox|tin\s*nhan|tn)|da\s*(?:ib|inbox|nhan\s*tin)|(?:minh|em|e|anh|chi)\s*da\s*(?:ib|inbox|nhan)|(?:ib|inbox|nhan\s*tin|nt)\s*(?:cho\s*)?(?:minh|em|e|anh|chi|a|c|ad|ben\s*(?:minh|em|e))?\s*(?:tu\s*van|de\s*trao\s*doi|gui\s*(?:tt|thong\s*tin|bang\s*luong|cv)|ho\s*tro|dang\s*ky|nhe|nha|nha\s*ban|nhe\s*ban|nha\s*em|nhe\s*em)|(?:ket\s*ban|kb|nhan|nt|lien\s*he|lh|add|ib|inbox)\s*(?:zalo|zl)|(?:lien\s*he|lh|goi|alo|call)\s*(?:minh|em|e|anh|chi|hotline|truc\s*tiep)?\s*(?:0|\+84)|ben\s*(?:minh|em|e|anh|chi)\s*(?:dang|can|co)?\s*(?:tuyen|nhan|viec|slot|don)|(?:tuyen\s*(?:gap|cong\s*nhan|nam\s*nu)|mien\s*phi\s*ktx|khong\s*mat\s*phi|huong\s*dan\s*di\s*lam|ho\s*tro\s*di\s*lam))\b/i
+  if (hrSignal.test(norm)) return true
+
+  const hasPhone = /(?<!\d)(?:0|\+?84)[\s.-]*[35789](?:[\s.-]*\d){8}(?!\d)/.test(coreText)
+  const explicitJobSeeker =
+    /\b(?:tim\s*viec|xin\s*viec|can\s*tim\s*viec|can\s*viec|muon\s*di\s*lam|xin\s*di\s*lam|xin\s*slot|xin\s*1\s*slot|con\s*tuyen\s*(?:ko|k|khong|kh)|nam\s*\d{2}\s*t|nu\s*\d{2}\s*t|sinh\s*nam\s*(?:19|20)\d{2}|2k\d|9x|8x)\b/i
+  if (hasPhone && !explicitJobSeeker.test(norm)) {
+    return true
+  }
+
+  return false
+}
+
+/**
  * Validates aria-label / placeholder of a contenteditable textbox to ensure it is
  * a real Messenger chat composer (including Vietnamese popup label "Tin nhắn" / "Aa"
  * on locked profiles) and NEVER a wall post, public comment, or search input.
@@ -466,6 +510,29 @@ export class AiOutreachRunner {
         }
         if (userKey) this.claimedUserKeys.add(userKey)
         const cleanAuthorName = cleanLeadAuthorName(lead.authorName) || lead.authorName
+
+        // Tầng chặn cứng HR/cò đối thủ (vd "Ib mình nhé 0867623893", "Kb zalo...", "Check ib...") TRƯỚC khi gọi AI
+        if (isRecruiterOutreachLead(lead.content, cleanAuthorName)) {
+          this.store.updateLeadStatus(lead.id, 'read')
+          this.claimedLeadIds.delete(lead.id)
+          if (userKey) this.claimedUserKeys.delete(userKey)
+          rejectedCount++
+          const blockedRecord = this.store.addAiVerdict({
+            leadId: lead.id,
+            authorName: cleanAuthorName,
+            authorUrl: lead.authorUrl,
+            postUrl: lead.postUrl,
+            contentSnippet: lead.content.slice(0, 500),
+            isJobSeeker: false,
+            reason: 'Chặn cứng HR/cò tuyển dụng đối thủ (mời inbox / để lại SĐT-Zalo tuyển dụng)',
+            accountUsername: account.username,
+            outcome: 'rejected',
+          })
+          this.pushEvent('ai:verdict', blockedRecord)
+          this.log(`🛡️ Chặn cứng HR/cò đối thủ "${cleanAuthorName}" (không nhắn nhầm & tiết kiệm API).`)
+          continue
+        }
+
         this.log(`🤖 [${account.username}] AI đang thẩm định ứng viên "${cleanAuthorName}"...`)
         const verdict = await this.aiService.verifyAndCraftOutreach(
           lead.content,

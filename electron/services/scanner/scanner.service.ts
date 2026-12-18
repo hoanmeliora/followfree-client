@@ -982,7 +982,46 @@ export function isExactPostUrl(url?: string): boolean {
 
 /** Các mẫu bình luận của HR/đối thủ (trả lời ứng viên hoặc cmt tuyển ké dạo) */
 export const HR_COMMENT_PATTERN =
-  /\b(?:check\s*(?:ib|inbox|tin\s*nhan)|da\s*(?:ib|inbox|nhan\s*tin)|(?:da\s*)?check\s*(?:tin\s*nhan\s*cho|tn\s*cho)|(?:ib|inbox|nhan\s*tin)\s*(?:cho\s*)?(?:minh|anh|chi)\s*(?:tu\s*van|de\s*trao\s*doi|nhe|nha)|lien\s*he\s*zalo|nhan\s*zalo|ben\s*(?:minh|anh|chi)\s*(?:dang|can)?\s*tuyen)\b/i
+  /\b(?:check\s*(?:ib|inbox|tin\s*nhan|tn|tin\s*nhan\s*cho)|da\s*(?:ib|inbox|nhan\s*tin)|(?:minh|em|e|anh|chi)\s*da\s*(?:ib|inbox|nhan)|(?:ib|inbox|nhan\s*tin|nt)\s*(?:cho\s*)?(?:minh|em|e|anh|chi|a|c|ad|ben\s*(?:minh|em|e))?\s*(?:tu\s*van|de\s*trao\s*doi|gui\s*(?:tt|thong\s*tin|bang\s*luong|cv)|ho\s*tro|dang\s*ky|nhe|nha|nha\s*ban|nhe\s*ban|nha\s*em|nhe\s*em|nhe\s*b)|(?:ket\s*ban|kb|nhan|nt|lien\s*he|lh|add|ib|inbox)\s*(?:zalo|zl)|(?:lien\s*he|lh|goi|alo|call)\s*(?:minh|em|e|anh|chi|hotline|truc\s*tiep)?\s*(?:0|\+84)|ben\s*(?:minh|em|e|anh|chi)\s*(?:dang|can|co)?\s*(?:tuyen|nhan|viec|slot|don)|(?:co\s*viec|di\s*lam\s*(?:ngay|luon)|tuyen\s*(?:gap|cong\s*nhan|nam\s*nu)|mien\s*phi\s*ktx|khong\s*mat\s*phi).*?(?:ib|inbox|zalo|zl|lh|0\d{8,9})|(?:ib|inbox|nhan\s*tin|nt)\s*(?:cho\s*)?(?:minh|em|e|anh|chi|a|c)?\s*(?:nhe|nha|nha\s*ban|nhe\s*ban)?\s*(?:zalo|zl|sdt|lh|:|-|\.)?\s*(?:0|\+84)\d{8,9})\b/i
+
+const PHONE_IN_TEXT_PATTERN = /(?<!\d)(?:0|\+?84)[\s.-]*[35789](?:[\s.-]*\d){8}(?!\d)/
+const EXPLICIT_CANDIDATE_SEEKER_CONTEXT =
+  /\b(?:tim\s*viec|xin\s*viec|can\s*tim\s*viec|can\s*viec|muon\s*di\s*lam|xin\s*di\s*lam|xin\s*slot|xin\s*1\s*slot|con\s*tuyen\s*(?:ko|k|khong|kh)|nam\s*\d{2}\s*t|nu\s*\d{2}\s*t|sinh\s*nam\s*(?:19|20)\d{2}|2k\d|9x|8x)\b/i
+
+/**
+ * Returns true if a comment looks like a rival recruiter / job broker trying to poach
+ * candidates (e.g. "Ib mình nhé 0867623893", "Kb zalo 09...", "Check ib nhé", bare phone number).
+ */
+export function isRecruiterCommentText(content: string, authorName?: string): boolean {
+  if (
+    authorName &&
+    (RECRUITER_AUTHOR_PATTERN.test(normalizeText(authorName)) ||
+      TRANSPORT_AUTHOR_PATTERN.test(normalizeText(authorName)))
+  ) {
+    return true
+  }
+  const raw = (content || '').trim()
+  if (!raw) return false
+  const norm = normalizeText(raw)
+  const teencode = normalizeTeencode(norm)
+
+  if (HR_COMMENT_PATTERN.test(raw) || HR_COMMENT_PATTERN.test(norm) || HR_COMMENT_PATTERN.test(teencode)) {
+    return true
+  }
+
+  // Comment contains a Vietnamese mobile number without explicit self-introducing job-seeker context
+  // (e.g. "Ib mình nhé 0867623893", "0867623893", "Zalo 0867623893", "Ib 0867623893", "Gọi 0867...")
+  if (PHONE_IN_TEXT_PATTERN.test(raw) && !EXPLICIT_CANDIDATE_SEEKER_CONTEXT.test(norm) && !EXPLICIT_CANDIDATE_SEEKER_CONTEXT.test(teencode)) {
+    return true
+  }
+
+  // Short recruiter invitation phrases like "Ib mình nhé", "Ib em nha", "Inbox mình nhé bạn"
+  if (/^(?:ib|inbox|nt|nhan\s*tin)\s+(?:cho\s+)?(?:minh|em|e|anh|chi|a|c)\s+(?:nhe|nha|nha\s*ban|nhe\s*ban|nhe\s*b|nha\s*b|tu\s*van|gui\s*tt)[!.\s]*$/i.test(norm)) {
+    return true
+  }
+
+  return false
+}
 
 /** Các mẫu bình luận xin việc đặc trưng của Ứng viên */
 export const CANDIDATE_COMMENT_PATTERNS = [
@@ -1075,13 +1114,8 @@ export function evaluateCandidateComment(
   // ==========================================
   // CHẾ ĐỘ: TUYỂN DỤNG & VIỆC LÀM (RECRUITMENT)
   // ==========================================
-  // 1. Bỏ qua nếu là HR/đối thủ phản hồi (check ib, đã ib, liên hệ zalo...)
-  if (HR_COMMENT_PATTERN.test(content) || HR_COMMENT_PATTERN.test(norm)) {
-    return { matched: false, matchedKeywords: [] }
-  }
-
-  // 2. Bỏ qua nếu tên tác giả cmt là HR/tuyển dụng hoặc Nhà xe/Taxi
-  if (authorName && (RECRUITER_AUTHOR_PATTERN.test(normalizeText(authorName)) || TRANSPORT_AUTHOR_PATTERN.test(normalizeText(authorName)))) {
+  // 1 & 2. Chặn cứng HR/cò đối thủ (check ib, đã ib, ib mình nhé + SĐT, zalo/lh + SĐT, hoặc tên tác giả HR)
+  if (isRecruiterCommentText(content, authorName)) {
     return { matched: false, matchedKeywords: [] }
   }
 
@@ -1122,8 +1156,11 @@ export function evaluateCandidateComment(
     }
   }
 
-  // 6. Kiểm tra số điện thoại / Zalo kèm ngữ cảnh xin việc (VD: "e 0987...", "zalo 0987...")
-  if (/(?:zalo|sdt|lh|lien\s*he|e|em)?\s*:?\s*(?:0\d{9})\b/i.test(content)) {
+  // 6. Chỉ ghi nhận SĐT/Zalo khi bình luận ĐÃ có ngữ cảnh ứng viên tìm việc rõ ràng (tránh bắt nhầm HR thả SĐT mời ib)
+  if (
+    PHONE_IN_TEXT_PATTERN.test(content) &&
+    (EXPLICIT_CANDIDATE_SEEKER_CONTEXT.test(norm) || EXPLICIT_CANDIDATE_SEEKER_CONTEXT.test(teencode))
+  ) {
     matchedKeywords.push('Để lại SĐT/Zalo xin việc')
   }
 
@@ -2533,23 +2570,15 @@ export class ScannerService {
           const evalResult = evaluatePostMatch(post.content, config, post.authorName, groupName)
 
           // NẾU BÀI VIẾT KHỚP (ĐÃ LỌC SẠCH HR & KHÔNG QUÁ SỐ TỪ QUY ĐỊNH):
-          // Lưu bài viết đó vào danh sách khách hàng tiềm năng
+          // Lưu bài viết của chính ứng viên (KHÔNG gom comment phía dưới vì dưới bài ứng viên chủ yếu là HR đối thủ vào mời việc!)
           if (evalResult.matched) {
-            let finalContent = post.content.slice(0, 2000)
+            const finalContent = post.content.slice(0, 2000)
             const allKeywords = [...evalResult.matchedKeywords]
-
-            if (postCandidateComments.length > 0) {
-              allKeywords.unshift(`Có ${postCandidateComments.length} cmt xin việc`)
-              const cmtSummary = postCandidateComments.map((c) => `• ${c.authorName}: "${c.content}"`).join('\n')
-              finalContent = `${finalContent}\n\n💬 ỨNG VIÊN BÌNH LUẬN XIN VIỆC (${postCandidateComments.length}):\n${cmtSummary}`.slice(0, 3000)
-            }
 
             const lead: ScrapedLead = {
               id,
               groupName,
-              authorName: postCandidateComments.length > 0
-                ? `📌 ${post.authorName} (${postCandidateComments.length} cmt xin việc)`
-                : post.authorName,
+              authorName: post.authorName,
               authorUrl: post.authorUrl || undefined,
               content: finalContent,
               postUrl: post.postUrl,
@@ -2563,11 +2592,7 @@ export class ScannerService {
               existingLeads.unshift(lead)
               newLeads.push(lead)
               this.pushEvent('scanner:new_lead', lead)
-              if (postCandidateComments.length > 0) {
-                this.log(`🎯 [Bắt bài viết có cmt xin việc]: "${post.authorName}" (${postCandidateComments.length} ứng viên cmt)`)
-              } else {
-                this.log(`🎯 Khách mới: ${lead.authorName} (${evalResult.matchedKeywords.join(', ')})`)
-              }
+              this.log(`🎯 Khách mới: ${lead.authorName} (${evalResult.matchedKeywords.join(', ')})`)
             }
           } else if (postCandidateComments.length > 0) {
             // NẾU BÀI VIẾT LÀ BÀI DÀI / BẢN TIN TUYỂN DỤNG CỦA HR:
@@ -2604,36 +2629,7 @@ export class ScannerService {
         }
       }
 
-      // Xử lý các bình luận xin việc ở các bài chưa kịp nạp postCards
-      for (const [pUrl, cmts] of matchedCommentsByPostUrl.entries()) {
-        if (!isExactPostUrl(pUrl)) continue
-        if (!processedPostUrls.has(pUrl) && cmts.length > 0) {
-          for (const cmt of cmts) {
-            const fallbackCmtId = `fb_cmt_${createHash('sha1').update(`${pUrl}_${cmt.authorName}_${cmt.content}`).digest('hex').slice(0, 16)}`
-            if (!collected.has(fallbackCmtId)) {
-              collected.set(fallbackCmtId, { authorName: cmt.authorName, authorUrl: cmt.authorUrl || '', content: cmt.content, postUrl: pUrl })
-              const cmtLead: ScrapedLead = {
-                id: fallbackCmtId,
-                groupName,
-                authorName: `💬 ${cmt.authorName}`,
-                authorUrl: cmt.authorUrl || undefined,
-                content: `[Ứng viên bình luận xin việc]: "${cmt.content}"\n\n📌 Bài viết gốc: ${pUrl}`,
-                postUrl: pUrl,
-                matchedKeywords: ['Ứng viên bình luận xin việc', ...cmt.matchedKeywords],
-                timestamp: Date.now(),
-                status: 'new',
-              }
-              if (this.store.addLead(cmtLead)) {
-                existingLeads.unshift(cmtLead)
-                newLeads.push(cmtLead)
-                this.pushEvent('scanner:new_lead', cmtLead)
-                this.log(`🎯 [Bắt ứng viên từ cmt]: "${cmt.authorName}"`)
-              }
-            }
-          }
-        }
-      }
-
+      // Không tự động lấy comment từ bài chưa kịp phân tích postCard (tránh hốt nhầm HR bình luận dưới bài tìm việc của ứng viên)
       return false
     }
 

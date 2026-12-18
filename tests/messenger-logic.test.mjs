@@ -15,6 +15,7 @@ const {
   resolvePersonalProfileUrl,
   isCommentLeadFromOtherPost,
   isMessengerComposerLabel,
+  isRecruiterOutreachLead,
 } = require('../dist-electron/services/messenger/outreach.runner.js')
 const {
   parseSidebarTimestampDays,
@@ -139,6 +140,20 @@ test('outreach helpers clean author names, resolve personal profiles, and block 
   assert.equal(isMessengerComposerLabel('Write a comment...', ''), false)
   assert.equal(isMessengerComposerLabel('Bạn đang nghĩ gì thế?', ''), false)
   assert.equal(isMessengerComposerLabel('Tìm kiếm trên Facebook', ''), false)
+
+  // Deterministic HR/broker outreach pre-filter blocks even previously queued comment leads
+  assert.equal(
+    isRecruiterOutreachLead('[Ứng viên bình luận xin việc]: "Ib mình nhé 0867623893"\n\n📌 Bài viết gốc: https://fb.com/1', 'Mai Anh'),
+    true,
+  )
+  assert.equal(isRecruiterOutreachLead('Ib em nhé 0987654321', 'Hương'), true)
+  assert.equal(isRecruiterOutreachLead('Check ib bạn ơi', 'Lan'), true)
+  assert.equal(isRecruiterOutreachLead('Xin 1 slot ạ', 'Tuyển Dụng KCN Đồng Văn'), true)
+  assert.equal(
+    isRecruiterOutreachLead('[Ứng viên bình luận xin việc]: "Cho em xin 1 slot với ạ"\n\n📌 Bài viết gốc: https://fb.com/1', 'Nguyễn Hùng'),
+    false,
+  )
+  assert.equal(isRecruiterOutreachLead('Em nam 24t cần tìm việc làm KCN Đồng Văn 0987654321', 'Lê Nam'), false)
 })
 
 test('parseSidebarTimestampDays and parseSidebarThreadPreview extract message age accurately', () => {
