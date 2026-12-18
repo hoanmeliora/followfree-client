@@ -98,6 +98,7 @@ export function humanizeVietnameseMessengerText(raw: string): string {
     .replace(/^["'“”«»]+|["'“”«»]+$/g, '')
     .replace(/\*\*|__/g, '')
     .replace(/\s*[–—]\s*/g, ', ')
+    .replace(/(?<!\p{L})zalo(?!\p{L}|\.me)/giu, 'zl')
     .replace(/!{2,}/g, '!')
     .replace(/\s+([,?.!])/g, '$1')
     .replace(/\s+/g, ' ')
@@ -106,14 +107,14 @@ export function humanizeVietnameseMessengerText(raw: string): string {
 
 /**
  * Sanitizes and validates first-touch outreach text:
- * - Blocks URLs/phone numbers & abnormal lengths.
+ * - Blocks URLs/phone numbers & verbose/rambling paragraphs (strict <= 135 chars like a real phone chat).
  * - Requires a polite Vietnamese greeting at the start ("Chào...", "Em chào...", "Dạ chào...").
  * - Rejects blunt teen abbreviations ("lm", "kh", "ko", "k", "dc", "đc", "ntn").
  */
 export function sanitizeOutreachMessage(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
   const cleaned = humanizeVietnameseMessengerText(raw)
-  if (cleaned.length < 10 || cleaned.length > 240) return undefined
+  if (cleaned.length < 10 || cleaned.length > 135) return undefined
   // Chặn gửi link hoặc SĐT ở tin nhắn mở lời đầu tiên để tránh dính spam tin nhắn chờ Facebook
   if (/https?:\/\/|www\.|zalo\.me|\b0\d{8,10}\b/i.test(cleaned)) return undefined
   // Bắt buộc mở đầu bằng lời chào lịch sự trước khi hỏi
@@ -646,11 +647,11 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
   ): string {
     if (regionScope === 'remote_province') {
       const remotePool = [
-        'Em chào {xung_ho} ạ, không biết {xung_ho} có xuống Đồng Văn Hà Nam làm được không? Bên em đang có cty thưởng cao, miễn phí ký túc điều hòa với xe đưa đón đi làm luôn ý.',
-        'Chào {xung_ho} nha, mình tìm việc quanh nhà hay có đi làm ở KCN Đồng Văn Hà Nam được không ạ? Chỗ em hỗ trợ ký túc miễn phí với xe đưa đón đi làm luôn nha.',
-        'Chào {xung_ho} nha, bên em ở Đồng Văn Hà Nam đang có đợt cty tuyển thưởng cao, có chỗ ở với xe đưa đón đi làm, không biết {xung_ho} có đi xa được không ạ?',
-        'Dạ em chào {xung_ho}, nếu mình đi làm ở Đồng Văn Hà Nam được thì nhắn em nhé, bên em hỗ trợ sẵn chỗ ở với xe đưa đón đi làm luôn ạ.',
-        'Em chào {xung_ho}, em thấy {xung_ho} đang tìm việc, không biết mình có định xuống Đồng Văn Hà Nam làm không ạ? Bên em có cty miễn phí ký túc với xe đưa đón đi làm luôn.',
+        'Em chào {xung_ho} ạ, mình có xuống Đồng Văn Hà Nam làm được không ạ?',
+        'Chào {xung_ho} nha, mình tìm việc quanh nhà hay đi Hà Nam làm được ạ?',
+        'Dạ chào {xung_ho}, bên em ở Đồng Văn có chỗ ở miễn phí, mình đi làm được không ạ?',
+        'Em chào {xung_ho}, không biết mình có định xuống Đồng Văn Hà Nam làm không ạ?',
+        'Chào {xung_ho}, mình có xuống Hà Nam làm được không, bên em hỗ trợ chỗ ở luôn ạ?',
       ]
       const chosenRemote = remotePool[Math.floor(Math.random() * remotePool.length)]
       return chosenRemote.replace(/\{xung_ho\}/g, pronoun).replace(/\{ten\}/g, cleanName)
@@ -658,27 +659,24 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
 
     if (regionScope === 'local_hanam') {
       const localHaNamPool = [
-        'Em chào {xung_ho}, ở Đồng Văn bên em đang có mấy cty tuyển thưởng cao, cả chính thức lẫn thời vụ, {xung_ho} muốn làm ca ngày hay đi ca ạ?',
-        'Chào {xung_ho} ạ, mình đang tìm việc chính thức hay thời vụ ở Đồng Văn thế ạ? Bên em có mấy cty thưởng tốt với có xe đưa đón đi làm luôn nha.',
-        'Chào {xung_ho} nha, ở Đồng Văn bên em nhiều cty hành chính làm ngồi với cty xoay ca thưởng cao lắm, {xung_ho} đang muốn tìm việc kiểu nào ạ?',
-        'Dạ em chào {xung_ho}, bên em đang tuyển nhiều cty ở Đồng Văn, có cty thưởng rất cao luôn, {xung_ho} đã chọn được chỗ làm ưng ý chưa ạ?',
-        'Em chào {xung_ho}, không biết {xung_ho} đang tìm việc hành chính đi làm luôn hay muốn vào cty chính thức thưởng cao ở Đồng Văn ạ?',
+        'Em chào {xung_ho}, mình tìm việc chính thức hay thời vụ ở Đồng Văn ạ?',
+        'Chào {xung_ho} nha, mình muốn làm ca ngày hay đi 2 ca ạ?',
+        'Dạ chào {xung_ho}, mình đã chọn được cty nào ở Đồng Văn chưa ạ?',
+        'Em chào {xung_ho}, mình muốn làm ngồi hành chính hay cty thưởng cao ạ?',
+        'Chào {xung_ho}, mình đang tìm việc đi làm luôn ở Đồng Văn đúng không ạ?',
       ]
       const chosenLocal = localHaNamPool[Math.floor(Math.random() * localHaNamPool.length)]
       return chosenLocal.replace(/\{xung_ho\}/g, pronoun).replace(/\{ten\}/g, cleanName)
     }
 
     const extraNaturalPool = [
-      'Em chào {xung_ho}, em thấy {xung_ho} đang tìm việc, không biết mình đang muốn làm quanh khu vực nào ạ?',
-      'Em chào {xung_ho} nha, mình đang tìm việc làm ca ngày hay đi ca thế ạ?',
-      'Em chào {xung_ho} nha, mình đã tìm được chỗ làm ưng ý chưa ạ?',
-      'Dạ em chào {xung_ho}, {xung_ho} đang cần tìm việc đi làm luôn ở khu vực nào thế ạ?',
-      'Chào {xung_ho} nha, không biết mình đang muốn làm thời vụ hay vào chính thức lâu dài ạ?',
-      'Em chào {xung_ho}, hiện mình đang ở gần khu vực nào để em xem có cty nào hợp nhất ạ?',
-      'Dạ em chào {xung_ho}, bên em có mấy cty đi làm ngay, mình đang tìm công việc kiểu gì thế ạ?',
+      'Em chào {xung_ho}, mình đang tìm việc ở khu vực nào ạ?',
+      'Em chào {xung_ho} nha, mình muốn làm ca ngày hay đi ca ạ?',
+      'Chào {xung_ho} nha, mình tìm được chỗ làm ưng ý chưa ạ?',
+      'Dạ chào {xung_ho}, mình đang cần tìm việc đi làm luôn đúng không ạ?',
+      'Chào {xung_ho} nha, mình muốn làm thời vụ hay chính thức ạ?',
       'Dạ chào {xung_ho}, mình đang tìm việc quanh đâu thế ạ?',
-      'Chào {xung_ho}, em thấy mình đang tìm việc, không biết {xung_ho} muốn làm giờ hành chính hay đi ca ạ?',
-      'Em chào {xung_ho} nhé, mình đã chọn được chỗ làm phù hợp chưa ạ?',
+      'Em chào {xung_ho}, mình tìm việc công ty đúng không ạ?',
     ]
     const rawConfiguredPool =
       pronoun === 'anh'
@@ -749,10 +747,10 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
     const styleHint = this.pickOpeningStyleHint()
     const regionGuidance =
       regionScope === 'local_hanam'
-        ? 'Ứng viên thuộc khu vực Hà Nam -> KHÔNG cần hỏi đi làm xa; hãy mở lời bám nhẹ vào khu vực Hà Nam / KCN Đồng Văn và nhu cầu bài họ đăng (ca ngày, đi ca, thời vụ, chính thức, có xe đưa đón đi làm).'
+        ? 'Ứng viên ở Hà Nam -> KHÔNG hỏi đi xa; chào ngắn rồi hỏi gọn 1 ý (chính thức/thời vụ, ca ngày/đi ca, hoặc đã tìm được việc chưa).'
         : regionScope === 'remote_province'
-          ? 'Ứng viên thuộc tỉnh ngoài Hà Nam (như Hòa Bình, Thanh Hóa, Nghệ An, Sơn La, Điện Biên...) -> KHÔNG hỏi "bạn ở đâu", hãy hỏi khéo xem họ có đi làm ở KCN Đồng Văn – Hà Nam được không và nhắc nhẹ lợi thế bên mình có hỗ trợ chỗ ở và xe đưa đón đi làm để gỡ tâm lý ngại đi xa.'
-          : 'Chưa rõ khu vực ứng viên -> KHÔNG đoán bừa địa danh quê họ; hãy hỏi nhẹ họ đang muốn tìm việc khu vực nào hoặc có làm ở KCN Đồng Văn – Hà Nam (có hỗ trợ chỗ ở và xe đưa đón đi làm) được không.'
+          ? 'Ứng viên ở tỉnh ngoài Hà Nam -> KHÔNG hỏi "bạn ở đâu", chào ngắn rồi hỏi gọn 1 câu xem có xuống Đồng Văn Hà Nam làm được không (chỉ nhắc rất gọn "có chỗ ở miễn phí" nếu thật tự nhiên, KHÔNG rao dài dòng).'
+          : 'Chưa rõ khu vực ứng viên -> KHÔNG đoán bừa quê họ; chào ngắn rồi hỏi gọn xem họ đang tìm việc quanh khu vực nào hoặc có làm ở Đồng Văn Hà Nam được không.'
     const sampleStyle = [
       ...(config.outreachMaleGreetings || []).slice(0, 2),
       ...(config.outreachFemaleGreetings || []).slice(0, 2),
@@ -769,18 +767,15 @@ Nhiệm vụ gồm 3 bước:
    - LOẠI NGAY ("isJobSeeker": false): HR tuyển dụng, cò việc làm, bán hàng, cho vay, quảng cáo, tin rác — ĐẶC BIỆT CẢNH GIÁC các bình luận mời người khác nhắn tin / để lại SĐT hoặc Zalo kiểu "Ib mình nhé 0867...", "Ib em nhé 09...", "Kb zalo...", "Lh...", "Check ib", "Đã ib", "Bên mình có việc..." (dù nội dung có gắn nhãn "[Ứng viên bình luận xin việc]" thì đó VẪN LÀ HR/cò vào câu khách, PHẢI LOẠI NGAY!); VÀ các bài nói rõ CHỈ tìm việc NGOÀI KCN không vào nhà máy (phục vụ quán ăn/cafe/trà sữa/karaoke/bida, rửa bát, phụ bếp, bán hàng shop quần áo, thu ngân tạp hóa, shipper/tài xế chạy ngoài, thợ hồ/thợ xây/sơn nước, giúp việc/trông trẻ, gia sư, spa/nail/cắt tóc, làm online/CTV tại nhà, hoặc học sinh dưới 18 tuổi tìm việc làm thêm ca tối).
    - GIỮ LẠI ("isJobSeeker": true): Người đăng tìm việc chung chung ("cần tìm việc làm", "lao động phổ thông", "tìm việc có chỗ ở / bao ăn ở", "nam/nữ sinh năm... tìm việc") HOẶC tìm việc công ty/nhà máy/KCN (công nhân, điện tử, bao bì, cơ khí, kho, QC, tổ trưởng, ca trưởng, trợ lý, văn phòng KCN...).${anonymousGuidance}
 2. Xác định xưng hô tự nhiên nhất dựa theo tên và nội dung: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ giới tính). Luôn xưng "em".
-3. Nếu "isJobSeeker": true, hãy viết MỘT tin nhắn mở lời cá nhân hóa thật tự nhiên như một bạn nữ nhân sự nhắn thật trên điện thoại để gửi vào tin nhắn chờ Messenger:
-   - Chiến lược khu vực cho ứng viên này: ${regionGuidance}
-   - Phân biệt công nhân phổ thông vs khối quản lý/chuyên môn: Nếu bài đăng ứng viên nhắc tới bằng cấp, ngoại ngữ (tiếng Trung/Anh), kinh nghiệm hoặc vị trí khối quản lý / chuyên môn / văn phòng (Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh, Trợ lý, Kỹ thuật, Kế toán...), TUYỆT ĐỐI KHÔNG gọi họ là "làm công nhân"; hãy mở lời lịch sự bám đúng mảng họ tìm tại KCN Đồng Văn Hà Nam.
-   - TẬP TRUNG CHỦ LỰC QISDA & WNC (THƯỞNG CAO): 2 công ty mục tiêu số 1 của bên mình là QISDA (thưởng chính thức tới 16,55tr, KTX điều hòa & xe đưa đón miễn phí; có cả Thời vụ 35k/h trả lương tuần) và WNC / WISTRON (thưởng mới 9tr + chuyên cần tới 3,5tr). Ở tin mở lời đầu tiên, hãy khéo léo gợi mở lợi thế thưởng cao / miễn phí KTX / xe đưa đón (vd: "bên em đang có cty thưởng cao, miễn phí ký túc điều hòa với xe đưa đón đi làm luôn ý") để hút ứng viên rep — KHÔNG liệt kê bảng thưởng dài dòng hay bịa số ngoài danh sách. Chỉ bám nhu cầu công ty dự phòng nếu bài đăng ứng viên ghi rõ điều kiện không thể vào Qisda/WNC (vd: chỉ làm ngồi hành chính, nam 49–50t làm cơ khí...).
-   - Độ dài 14–32 từ, tối đa 1–2 câu ngắn, kết thúc bằng 1 câu hỏi dễ trả lời.
+3. Nếu "isJobSeeker": true, hãy viết MỘT tin nhắn mở lời SIÊU NGẮN GỌN, tự nhiên như bạn nữ HR cầm điện thoại nhắn nhanh trên Messenger:
+   - Chiến lược khu vực: ${regionGuidance}
+   - Phân biệt công nhân vs quản lý/chuyên môn: Nếu bài đăng nhắc bằng cấp, ngoại ngữ hoặc vị trí quản lý/văn phòng (Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh, Trợ lý, Kỹ thuật...), TUYỆT ĐỐI KHÔNG gọi là "làm công nhân"; hỏi gọn theo đúng vị trí họ tìm.
+   - ĐỘ DÀI CỰC GỌN (BẮT BUỘC): CHỈ ĐÚNG 1 CÂU NGẮN từ 9–18 từ (tối đa 110 ký tự)! Ví dụ chuẩn: "Em chào chị, mình đang tìm việc chính thức hay thời vụ ở Đồng Văn ạ?" hoặc "Chào anh nha, mình có xuống Đồng Văn Hà Nam làm được không ạ?". TUYỆT ĐỐI KHÔNG viết 2 câu dài lê thê, KHÔNG rao bảng thưởng / KTX / xe đưa đón dài dòng ngay ở tin chào đầu tiên (để khách rep lại rồi mới tư vấn!).
    - Phong cách gợi ý lượt này: ${styleHint}.
    - QUY TẮC TẨY MÙI AI & CHỐNG SPAM BẮT BUỘC:
-     * BẮT BUỘC phải CHÀO TRƯỚC rồi mới hỏi (mở đầu bằng "Em chào anh/chị...", "Dạ em chào anh/chị...", "Chào anh/chị nha..."). TUYỆT ĐỐI KHÔNG nhảy thẳng vào hỏi cộc lốc kiểu "chị đang tìm việc đúng không ạ" khi chưa chào, KHÔNG dùng viết tắt thiếu lịch sự ("lm", "kh", "ko", "dc", "đc"), và KHÔNG copy lặp nguyên 1 câu giống hệt nhau cho nhiều người.
-     * TUYỆT ĐỐI KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG viết hoa toàn bộ (MIỄN PHÍ), KHÔNG dùng ngoặc đơn giải thích dài kiểu văn bản.
-     * TUYỆT ĐỐI KHÔNG gửi danh sách công việc dài, KHÔNG kèm số điện thoại/Zalo/link, KHÔNG lặp 2 chữ "ạ" trong cùng 1 câu ngắn, KHÔNG dùng giọng tổng đài/quảng cáo ("Kính chào quý ứng viên", "Cơ hội hấp dẫn", "Đáp ứng điều kiện", "Tuyệt đối miễn phí 100%").
-     * Dùng ngôn ngữ đời thường mềm mại của nữ HR miền Bắc ("dạ", "anh ơi / chị ơi", "nhé / nha", "luôn ạ", "cty"), viết khác biệt tự nhiên mỗi lần.${config.systemPrompt?.trim() ? `\n   - Ghi chú phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
-        '\n\nCHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):\n{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn", "message": "câu mở lời ngắn gọn nếu isJobSeeker=true, rỗng nếu false"}'
+     * BẮT BUỘC phải CHÀO TRƯỚC rồi mới hỏi (mở đầu bằng "Em chào anh/chị...", "Dạ chào anh/chị...", "Chào anh/chị nha..."). TUYỆT ĐỐI KHÔNG hỏi cộc lốc khi chưa chào, KHÔNG viết tắt thô ("lm", "kh", "ko", "dc", "đc"), và KHÔNG copy lặp nguyên 1 câu giống hệt nhau.
+     * TUYỆT ĐỐI KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG viết hoa toàn bộ (MIỄN PHÍ), KHÔNG viết chữ "Zalo", KHÔNG kèm số điện thoại/link, KHÔNG lặp 2 chữ "ạ" trong 1 câu.${config.systemPrompt?.trim() ? `\n   - Ghi chú phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
+        '\n\nCHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):\n{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn", "message": "1 câu mở lời siêu ngắn 9-18 từ nếu isJobSeeker=true, rỗng nếu false"}'
 
       const userPrompt = `NGỮ CẢNH TUYỂN DỤNG:
 - Ngày hôm nay: ${todayLabel}
@@ -831,8 +826,8 @@ ${learnedText ? `- Kinh nghiệm đã tự học từ thực tế (áp dụng kh
 Nhiệm vụ gồm 3 bước:
 1. Kiểm tra xem tác giả "${candidateDisplayLabel}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM phù hợp với các CÔNG TY TRONG KHU CÔNG NGHIỆP (KCN) hay không (bên mình CHỈ tuyển cho các công ty/nhà máy trong KCN, cả công nhân sản xuất lẫn khối quản lý/chuyên môn/văn phòng nhà máy; loại trừ tuyệt đối HR tuyển dụng, cò việc làm — kể cả các bình luận có nhãn "[Ứng viên bình luận xin việc]" nhưng viết kiểu mời inbox kèm SĐT/Zalo như "Ib mình nhé 0867...", "Ib em nhé...", "Kb zalo...", "Check ib", "Lh...", shop bán hàng, quảng cáo, tin rác, và các bài chỉ tìm việc ngoài KCN như phục vụ quán/cafe/karaoke, phụ bếp, bán shop, shipper, phụ hồ/thợ xây, giúp việc, gia sư, spa/nail, làm online tại nhà, học sinh dưới 18 tuổi).${anonymousGuidance}
 2. Xác định xưng hô tự nhiên nhất: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ). Luôn xưng "em".
-3. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc khớp nhất trong danh sách (nếu bài đăng nhắc bằng cấp, ngoại ngữ hoặc vị trí quản lý/chuyên môn/văn phòng như Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh, Trợ lý... thì tuyệt đối KHÔNG gọi là làm công nhân; nếu là công nhân phổ thông thì ưu tiên các công việc [ƯU TIÊN] ở đầu danh sách nếu hợp, còn bài đăng có yêu cầu riêng thì chọn đúng cty khớp nhất) và viết 1 tin nhắn mở lời tự nhiên như bạn nữ nhắn điện thoại thật, ngắn gọn (18–36 từ), BẮT BUỘC chào trước rồi mới hỏi (vd "Em chào anh/chị..."), KHÔNG viết tắt cụt lủn ("lm", "kh", "ko", "dc"), KHÔNG lặp cùng 1 mẫu cho mọi người. ${regionGuidance} ${styleHint}, KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG ngoặc đơn giải thích dài, KHÔNG kèm SĐT/link, KHÔNG lặp 2 chữ "ạ" trong 1 câu, kết thúc bằng 1 câu hỏi nhẹ nhàng.${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
-      '\n\nCHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):\n{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn", "message": "nội dung tin nhắn nếu isJobSeeker=true, rỗng nếu false"}'
+3. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc khớp nhất trong danh sách (ưu tiên Qisda/WNC nếu hợp) và viết ĐÚNG 1 câu mở lời cực ngắn gọn (10–20 từ, tối đa 120 ký tự), BẮT BUỘC chào trước rồi mới hỏi (vd "Em chào anh, bên em đang tuyển Qisda thưởng cao ở Đồng Văn, anh quan tâm không ạ?"), KHÔNG viết tắt thô ("lm", "kh", "ko", "dc"), KHÔNG dài dòng giải thích. ${regionGuidance} ${styleHint}, KHÔNG dấu gạch ngang dài (–, —), KHÔNG chữ "Zalo", KHÔNG kèm SĐT/link, KHÔNG lặp 2 chữ "ạ".${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
+      '\n\nCHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):\n{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn", "message": "1 câu mở lời ngắn gọn 10-20 từ nếu isJobSeeker=true, rỗng nếu false"}'
 
     const userPrompt = `DANH SÁCH CÔNG VIỆC HIỆN CÓ:
 ${jobDatabaseText}
@@ -980,9 +975,10 @@ NGUYÊN TẮC BẮT BUỘC:
    - CHỐNG CHEN NGANG CHUYỆN RIÊNG: Nếu toàn bộ lịch sử chat rõ ràng là chuyện cá nhân, bạn bè, gia đình, mua bán/giao nhận đồ riêng (KHÔNG liên quan gì đến tuyển dụng hay tìm việc làm) -> KHÔNG trả lời xen vào, đặt "canAnswer": false, "suggestedStage": "rejected", "reason": "Hội thoại cá nhân, không phải ứng viên tìm việc".
    - XỬ LÝ ẢNH ỨNG VIÊN GỬI (khi có hình ảnh đính kèm): Hãy xem kỹ nội dung trong ảnh (ảnh chụp tin tuyển dụng, ảnh CV, ảnh CCCD, bảng lương, giấy tờ...). Nếu ảnh rõ ràng và khớp chắc chắn 100% với dữ liệu công ty KCN trong danh sách (hoặc là ảnh CCCD xác nhận thông tin đăng ký PV) -> trả lời tự nhiên chuẩn xác (nếu thấy SĐT trong ảnh CV hãy điền vào "detectedPhone"). NGƯỢC LẠI, nếu ảnh bị mờ, không đọc rõ chữ, là ảnh CV/hồ sơ cần Chủ duyệt trực tiếp, ảnh công ty lạ ngoài danh sách, hoặc không chắc chắn 100% nội dung trong ảnh -> TUYỆT ĐỐI KHÔNG đoán mò, đặt "canAnswer": false, "imageUnreadable": true, và ghi rõ "reason" để chuyển cả ảnh cho Chủ xem và rep trực tiếp.
 
-4. VĂN PHONG NỮ TƯ VẤN NHẮN MESSENGER THẬT TRÊN ĐIỆN THOẠI (TẨY SẠCH MÙI AI):
+4. VĂN PHONG NỮ TƯ VẤN NHẮN MESSENGER THẬT TRÊN ĐIỆN THOẠI (SIÊU NGẮN GỌN, TẨY SẠCH MÙI AI):
    - Xưng "em" xuyên suốt, giữ XƯNG HÔ NHẤT QUÁN với ứng viên ("anh" hoặc "chị" theo lịch sử chat/tên, không lúc gọi anh lúc gọi bạn).
-   - Mềm mại, gần gũi, dễ mến kiểu bạn nữ nhân sự miền Bắc ("dạ vâng", "anh ơi / chị ơi", "nhé / nha", "luôn ạ", "đỡ vất", "cty"), ngắn gọn 1–3 câu (tối đa ~60 từ).
+   - NHẮN CỰC NGẮN NHƯ NGƯỜI THẬT CẦM ĐIỆN THOẠI: Mặc định CHỈ 1–2 câu ngắn gọn (10–25 từ)! Đi thẳng đúng 1 ý khách vừa hỏi rồi hỏi lại tối đa 1 câu ngắn 5–8 từ. Chỉ khi phải báo lương + thưởng của 1 công ty thì tối đa 2 câu (~35 từ), nêu đúng 2 điểm đắt giá nhất — TUYỆT ĐỐI KHÔNG viết dài lê thê 3–4 câu, KHÔNG lặp lại thông tin đã nói ở tin trước, KHÔNG giải thích rào đón thừa thãi!
+   - Mềm mại, gần gũi kiểu bạn nữ nhân sự miền Bắc ("dạ", "anh ơi / chị ơi", "nhé / nha", "luôn ạ", "cty").
    - TUYỆT ĐỐI CẤM "dấu vân tay AI": KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG viết hoa cả cụm (MIỄN PHÍ, KTX), KHÔNG viết chữ "Zalo" (luôn viết "zl" hoặc ghi số điện thoại), KHÔNG dùng ngoặc đơn giải thích dài, KHÔNG dùng markdown/gạch đầu dòng, KHÔNG dùng từ ngữ tổng đài cứng nhắc ("tuyệt đối miễn phí 100%", "đáp ứng điều kiện", "mức thu nhập thực nhận", "kính chào quý ứng viên", "hỗ trợ ổn định chỗ ở").${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}
 
 5. CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown \`\`\`json):
@@ -1005,7 +1001,7 @@ Hãy phân tích theo phễu 4 bước và trả về JSON:`
       config,
       systemInstruction,
       userPrompt,
-      380,
+      260,
       incomingImages.length > 0 ? incomingImages : undefined,
     )
     if (!res.success || !res.text) {
@@ -1323,10 +1319,8 @@ Quy tắc BẮT BUỘC:
    - Ứng viên đã từ chối rõ ràng ("không làm đâu", "có việc rồi", "xa quá không đi") hoặc đã chốt xong lịch phỏng vấn / đã đi làm / hai bên đã chào tạm biệt kết thúc.
    - Tin nhắn gần nhất của bạn vốn đã là 1 câu nhắn nhắc lại hỏi thăm rồi (tuyệt đối không nhắn nhắc 2 lần liên tiếp!).
 2. Nếu nên nhắn nhắc nhẹ ("shouldFollowUp": true):
-   - Viết DUY NHẤT 1 tin nhắn cực ngắn gọn (15–35 từ, 1–2 câu), mở đầu tự nhiên ("Anh ơi...", "Chị ơi...", "Bạn ơi..." đúng xưng hô đã dùng trong đoạn chat).
-   - Nếu mới chỉ mở lời chưa nói gì sâu: hỏi thăm nhẹ xem anh/chị còn đang tìm việc làm không, bên em vẫn có công việc đi làm ngay tại KCN Đồng Văn (hoặc hỗ trợ chỗ ở nếu cần) để tham khảo.
-   - Nếu đang tư vấn dở 1 công ty (ví dụ Qisda, WNC, KTX, ca làm...): nhắc nhẹ đúng tên công ty/nội dung đang nói dở, hỏi xem anh/chị cân nhắc thế nào hoặc cần em hỗ trợ thêm gì không.
-   - TUYỆT ĐỐI KHÔNG gửi lại cả đoạn JD dài, KHÔNG kèm số điện thoại hay link, KHÔNG thúc ép hay trách móc kiểu "sao đã xem không trả lời", KHÔNG viết tắt thô (ko/k/dc/vs/lm), KHÔNG dùng dấu gạch ngang dài (–, —).
+   - Viết DUY NHẤT 1 câu cực ngắn gọn (8–18 từ), mở đầu tự nhiên ("Anh ơi...", "Chị ơi..." đúng xưng hô đã dùng). Ví dụ: "Chị ơi chị còn tìm việc ở Đồng Văn không ạ?" hoặc "Anh ơi bên Qisda anh cân nhắc sao rồi ạ?".
+   - TUYỆT ĐỐI KHÔNG viết dài dòng 2–3 câu, KHÔNG gửi lại JD, KHÔNG kèm SĐT/link, KHÔNG viết chữ "Zalo", KHÔNG thúc ép hay trách móc, KHÔNG viết tắt thô (ko/k/dc/vs/lm), KHÔNG dấu gạch ngang dài (–, —).
 3. CHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):
 {"shouldFollowUp": true/false, "reply": "nội dung tin nhắn nhắc nhẹ nếu true", "reason": "lý do ngắn gọn"}`
 
@@ -1362,7 +1356,7 @@ Hãy phân tích và trả về JSON:`
       return {
         success: true,
         shouldFollowUp: true,
-        reply: rawReply.slice(0, 260),
+        reply: rawReply.slice(0, 160),
         reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
       }
     } catch {
@@ -1392,10 +1386,10 @@ Hãy phân tích và trả về JSON:`
       kind === 'pre_interview'
         ? `MỤC TIÊU (CHỐNG BOM LỊCH PHỎNG VẤN): Ứng viên có lịch phỏng vấn ngày ${interviewDateKey}${company ? ` (${company})` : ''}.
 - Đặt "shouldSend": false nếu trong lịch sử chat ứng viên đã hủy lịch, báo không đi được, đã dời sang ngày khác, hoặc bạn vừa nhắn nhắc lịch xong ngay tin cuối cùng rồi.
-- Nếu vẫn đúng lịch: viết 1 tin nhắn cực thân thiện, ấm áp (18–40 từ, 1–2 câu) giọng nữ 21–28 tuổi, đúng xưng hô đã dùng: nhắc nhẹ lịch/giờ hẹn, dặn nhớ mang CCCD gốc (nhắc mang thêm bản CV in nếu trong chat là vị trí quản lý/chuyên môn/văn phòng DL-OF), dặn tới cổng công ty hoặc bến xe thì nhắn em đón cho yên tâm.`
-        : `MỤC TIÊU (CHĂM SÓC SAU PHỎNG VẤN — CỨU CA TRƯỢT & GIEO GIỚI THIỆU): Buổi phỏng vấn ngày ${interviewDateKey}${company ? ` (${company})` : ''} đã qua.
-- Đặt "shouldSend": false nếu trong lịch sử chat ứng viên đã báo rõ kết quả sau buổi phỏng vấn rồi, hoặc đã báo hủy không đi từ trước, hoặc bạn vừa hỏi thăm sau phỏng vấn rồi.
-- Nếu chưa thấy ứng viên báo kết quả: viết 1 tin nhắn quan tâm nhẹ nhàng (18–40 từ, 1–2 câu) giọng nữ 21–28 tuổi, đúng xưng hô đã dùng: hỏi thăm xem đi phỏng vấn ổn không, đã có lịch đi làm chưa, nếu có vướng gì hoặc cần em hỗ trợ chuyển sang công ty khác phù hợp hơn cứ nhắn em nhé.`
+- Nếu vẫn đúng lịch: viết 1 tin nhắn cực ngắn gọn (12–24 từ, 1–2 câu ngắn) giọng nữ thân thiện, đúng xưng hô: nhắc giờ hẹn, dặn mang CCCD gốc (thêm CV in nếu là vị trí quản lý/chuyên môn) và tới cổng nhắn em đón.`
+        : `MỤC TIÊU (CHĂM SÓC SAU PHỎNG VẤN): Buổi phỏng vấn ngày ${interviewDateKey}${company ? ` (${company})` : ''} đã qua.
+- Đặt "shouldSend": false nếu trong lịch sử chat ứng viên đã báo kết quả rồi, đã hủy lịch từ trước, hoặc bạn vừa hỏi thăm rồi.
+- Nếu chưa báo kết quả: viết ĐÚNG 1 câu ngắn gọn (10–20 từ) hỏi thăm đi phỏng vấn ổn chưa, đã có lịch đi làm chưa.`
 
     const systemInstruction = `Bạn là một bạn NỮ chuyên gia tuyển dụng KCN Đồng Văn (21–28 tuổi, giọng miền Bắc ấm áp, khéo léo, tận tâm như người thật nhắn Messenger) đang chăm sóc ứng viên "${candidateName}".
 ${goalInstruction}
@@ -1434,7 +1428,7 @@ Hãy phân tích và trả về JSON:`
       if (!reply || reply.length < 10 || /https?:\/\/|www\.|(?:\b0\d{9}\b)/i.test(reply)) {
         return { success: true, shouldSend: false, reason: 'Nội dung không hợp lệ hoặc chứa link/SĐT' }
       }
-      return { success: true, shouldSend: true, reply: reply.slice(0, 280) }
+      return { success: true, shouldSend: true, reply: reply.slice(0, 180) }
     } catch {
       return { success: false, shouldSend: false, error: 'Không đọc được JSON nhắc lịch phỏng vấn từ AI.' }
     }

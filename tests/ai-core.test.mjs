@@ -36,25 +36,29 @@ test('detectRegionScope classifies Ha Nam, remote provinces, and unknown regions
 
 test('humanizeVietnameseMessengerText removes AI fingerprints cleanly', () => {
   assert.equal(
-    humanizeVietnameseMessengerText('"**Chào anh** – bên em ở Đồng Văn — miễn phí KTX!!"'),
-    'Chào anh, bên em ở Đồng Văn, miễn phí KTX!',
+    humanizeVietnameseMessengerText('"**Chào anh** – bên em ở Đồng Văn — nhắn Zalo 0888928522 nha!!"'),
+    'Chào anh, bên em ở Đồng Văn, nhắn zl 0888928522 nha!',
   )
 })
 
-test('sanitizeOutreachMessage blocks links/phones and enforces clean length bounds', () => {
+test('sanitizeOutreachMessage blocks links/phones and enforces concise phone-chat length bounds', () => {
   assert.equal(sanitizeOutreachMessage('Chào anh'), undefined)
   assert.equal(sanitizeOutreachMessage('Inbox Zalo 0987654321 nhé anh ơi'), undefined)
   assert.equal(sanitizeOutreachMessage('Xem việc tại https://example.com nhé'), undefined)
   assert.equal(sanitizeOutreachMessage('Nhắn qua zalo.me/0912345678 nhé chị'), undefined)
 
-  const longRemoteGreeting =
+  const conciseRemoteGreeting =
+    'Em chào anh ạ, mình có xuống Đồng Văn Hà Nam làm được không ạ?'
+  assert.equal(sanitizeOutreachMessage(`"${conciseRemoteGreeting}"`), conciseRemoteGreeting)
+  // Rambling verbose first-touch outreach (>135 chars) must be rejected so fallback uses a short natural line
+  const ramblingGreeting =
     'Em chào anh ạ, bên em ở KCN Đồng Văn Hà Nam đang có cty thưởng cao, miễn phí ký túc điều hòa với xe đưa đón đi làm, không biết anh có đi xa được không ạ?'
-  assert.equal(sanitizeOutreachMessage(`"${longRemoteGreeting}"`), longRemoteGreeting)
+  assert.equal(sanitizeOutreachMessage(ramblingGreeting), undefined)
   assert.equal(
     sanitizeOutreachMessage('Chào anh – bên em ở Đồng Văn — đang tuyển ạ'),
     'Chào anh, bên em ở Đồng Văn, đang tuyển ạ',
   )
-  assert.equal(sanitizeOutreachMessage('a'.repeat(245)), undefined)
+  assert.equal(sanitizeOutreachMessage('a'.repeat(145)), undefined)
   // Must start with a polite greeting and must not contain blunt abbreviations
   assert.equal(sanitizeOutreachMessage('chị đang cần tìm việc lm đúng kh ạ'), undefined)
   assert.equal(sanitizeOutreachMessage('Chị đang tìm việc làm ở khu vực nào ạ?'), undefined)
@@ -128,6 +132,8 @@ test('initial-faqs.json seed file is emitted and contains 16 expert KCN recruitm
   assert.equal(faqs.length, 16)
   for (const item of faqs) {
     assert.ok(item.id && item.question && item.answer)
+    assert.ok(item.answer.length <= 170, `FAQ answer too verbose (${item.answer.length} chars): ${item.id}`)
+    assert.equal(/zalo/i.test(item.answer), false, `FAQ answer must not use full word "Zalo": ${item.id}`)
     assert.equal(/[–—]/.test(item.answer), false)
     assert.equal(/tuyệt đối miễn phí 100%|thu nhập thực nhận|quý ứng viên/i.test(item.answer), false)
   }

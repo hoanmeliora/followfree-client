@@ -497,14 +497,18 @@ export const LEGACY_DEFAULT_OUTREACH_COMMENT_TEMPLATES: readonly string[] = [
   'Chào {xung_ho} nha, bên em đang tuyển Qisda, WNC và nhiều cty KCN Đồng Văn miễn phí chỗ ở, xe đưa đón, {xung_ho} ib em hoặc nhắn Zalo 0888928522 em tư vấn cụ thể cho mình ạ!',
   'Dạ em chào {xung_ho} ạ, {xung_ho} muốn làm chính thức hay thời vụ thì ib em hoặc nhắn zl 0888928522 em hỗ trợ sắp lịch phỏng vấn đi làm ngay nhé!',
   'Em chào {xung_ho} nha, {xung_ho} đang tìm việc KCN chưa chọn được cty ưng ý thì ib em hoặc liên hệ Zalo 0888928522 em tư vấn hoàn toàn miễn phí nha ạ!',
-]
-
-export const DEFAULT_OUTREACH_COMMENT_TEMPLATES: readonly string[] = [
-  'Em chào {xung_ho} ạ, bên em đang có nhiều cty KCN Đồng Văn tuyển đi làm ngay, {xung_ho} ib em hoặc nhắn zl 0888928522 em hỗ trợ tư vấn kỹ cho mình nha!',
   'Dạ chào {xung_ho}, nếu {xung_ho} đang cần tìm việc đi làm luôn thì ib em hoặc nhắn 0888928522 em gửi thông tin cty thưởng cao với lịch phỏng vấn nhé ạ!',
   'Chào {xung_ho} nha, bên em đang tuyển Qisda, WNC và nhiều cty KCN Đồng Văn miễn phí chỗ ở, xe đưa đón, {xung_ho} ib em hoặc nhắn zl 0888928522 em tư vấn cụ thể cho mình ạ!',
   'Dạ em chào {xung_ho} ạ, {xung_ho} muốn làm chính thức hay thời vụ thì ib em hoặc nhắn 0888928522 em hỗ trợ sắp lịch phỏng vấn đi làm ngay nhé!',
   'Em chào {xung_ho} nha, {xung_ho} đang tìm việc KCN chưa chọn được cty ưng ý thì ib em hoặc nhắn zl 0888928522 em tư vấn hoàn toàn miễn phí nha ạ!',
+]
+
+export const DEFAULT_OUTREACH_COMMENT_TEMPLATES: readonly string[] = [
+  'Em chào {xung_ho}, {xung_ho} ib em hoặc nhắn zl 0888928522 em hỗ trợ nha',
+  '{xung_ho} ơi ib em hoặc nhắn 0888928522 em tư vấn việc Đồng Văn cho nhé',
+  'Chào {xung_ho}, bên em có việc đi làm ngay, ib em hoặc zl 0888928522 nha',
+  '{xung_ho} cần tìm việc ib em hoặc nhắn 0888928522 em gửi việc cho ạ',
+  'Dạ {xung_ho} ib em hoặc nhắn zl 0888928522 em tư vấn cho mình nhé',
 ]
 
 export function normalizePostContentForDedup(content?: string): string {
@@ -704,7 +708,7 @@ export class StoreService {
    * overwriting or deleting owner-edited FAQs.
    */
   private ensureInitialFaqsSeeded(): void {
-    const CURRENT_FAQ_SEED_VERSION = '2026-12-18-qisda-wnc-faq-v3'
+    const CURRENT_FAQ_SEED_VERSION = '2026-12-18-concise-faq-v4'
     try {
       const appliedVersion = (this.store as any).get('initialFaqsSeedVersion')
       if (appliedVersion === CURRENT_FAQ_SEED_VERSION) return
@@ -728,11 +732,15 @@ export class StoreService {
           ;(this.store as any).set('aiFaqItems', seedEntries)
         }
       } else if (existing.length > 0) {
-        const existingIds = new Set(existing.map((f) => f.id))
+        const seedById = new Map(seedEntries.map((f) => [f.id, f]))
+        const refreshed = existing.map((item) => {
+          const fresh = seedById.get(item.id)
+          if (!fresh || !item.id.startsWith('faq_expert_')) return item
+          return { ...item, question: fresh.question, answer: fresh.answer }
+        })
+        const existingIds = new Set(refreshed.map((f) => f.id))
         const newlyAdded = seedEntries.filter((f) => !existingIds.has(f.id))
-        if (newlyAdded.length > 0) {
-          ;(this.store as any).set('aiFaqItems', [...existing, ...newlyAdded])
-        }
+        ;(this.store as any).set('aiFaqItems', [...refreshed, ...newlyAdded])
       }
       ;(this.store as any).set('initialFaqsSeeded', true)
       ;(this.store as any).set('initialFaqsSeedVersion', CURRENT_FAQ_SEED_VERSION)
@@ -743,11 +751,11 @@ export class StoreService {
 
   /**
    * Safely upgrades untouched legacy outreach comment templates to the latest
-   * Zalo-enabled defaults (for anonymous posts & locked-DM fallback) without ever
+   * concise zl/phone defaults (for anonymous posts & locked-DM fallback) without ever
    * overwriting custom templates edited by the owner.
    */
   private ensureDefaultOutreachCommentTemplatesSeeded(): void {
-    const CURRENT_COMMENT_TEMPLATE_VERSION = '2026-12-18-zl-0888928522-v2'
+    const CURRENT_COMMENT_TEMPLATE_VERSION = '2026-12-18-concise-zl-0888928522-v3'
     try {
       const appliedVersion = (this.store as any).get('outreachCommentTemplatesSeedVersion')
       if (appliedVersion === CURRENT_COMMENT_TEMPLATE_VERSION) return

@@ -778,6 +778,7 @@ test('anonymous job-seeker posts route to public commenting with Zalo contact, s
   assert.equal(DEFAULT_OUTREACH_COMMENT_TEMPLATES.length, 5)
   for (const tpl of DEFAULT_OUTREACH_COMMENT_TEMPLATES) {
     assert.ok(tpl.includes('0888928522'), `Default template missing 0888928522: ${tpl}`)
+    assert.ok(tpl.length <= 95, `Default public comment template should stay short & natural (${tpl.length} chars): ${tpl}`)
     assert.equal(/zalo/i.test(tpl), false, `Public comment template must NOT contain full word "Zalo": ${tpl}`)
     assert.equal(/check\s*tin\s*nhắn|tin\s*nhắn\s*chờ/i.test(tpl), false, `Must not mention DM requests: ${tpl}`)
   }
