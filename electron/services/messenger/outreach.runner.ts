@@ -271,7 +271,7 @@ export function sanitizePublicCommentText(text: string): string {
 
 export const MIN_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY = 8
 export const MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY = 12
-export const MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS = 15 * 60 * 1000
+export const MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS = 0
 export const MAX_ANONYMOUS_LEAD_DEFER_ATTEMPTS = 3
 export const PENDING_GROUP_APPROVAL_RETRY_MS = 60 * 60 * 1000
 export const RATE_LIMITED_GROUP_JOIN_RETRY_MS = 16 * 60 * 1000
@@ -332,12 +332,12 @@ export function extractGroupRootUrlFromPostUrl(postUrl?: string): string | null 
 }
 
 /**
- * Enforces human-paced group-join safety caps for main accounts so joining a group
- * to comment on an anonymous job seeker never triggers Facebook join-spam restrictions.
+ * Enforces the daily group-join safety cap (8-12 groups/day per main account) without
+ * imposing an extra artificial wait interval between joins (outreach already spaces actions).
  */
 export function canAccountJoinGroupNow(
   stats: { groupJoinsToday?: number; lastGroupJoinAt?: number; dayKey?: string },
-  now = Date.now(),
+  _now = Date.now(),
   accountId?: string,
 ): { allowed: boolean; reason?: string; dailyCap: number } {
   const dailyCap = getDailyGroupJoinCapForAccount(accountId, stats.dayKey)
@@ -347,15 +347,6 @@ export function canAccountJoinGroupNow(
       allowed: false,
       dailyCap,
       reason: `Nick chính đã tham gia đủ ${joinsToday}/${dailyCap} nhóm hôm nay (giới hạn an toàn 8-12 nhóm/ngày)`,
-    }
-  }
-  const lastJoinAt = stats.lastGroupJoinAt ?? 0
-  if (lastJoinAt > 0 && now - lastJoinAt < MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS) {
-    const remainMins = Math.max(1, Math.ceil((MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS - (now - lastJoinAt)) / 60_000))
-    return {
-      allowed: false,
-      dailyCap,
-      reason: `Nick chính vừa tham gia nhóm khác, chờ giãn cách thêm ~${remainMins} phút cho an toàn`,
     }
   }
   return { allowed: true, dailyCap }

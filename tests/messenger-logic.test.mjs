@@ -839,17 +839,12 @@ test('anonymous job-seeker posts route to public commenting with Zalo contact, s
   assert.equal(extractGroupRootUrlFromPostUrl('https://www.facebook.com/permalink.php?story_fbid=123'), null)
 
   const now = Date.UTC(2026, 11, 18, 8, 0, 0)
+  assert.equal(MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS, 0)
   assert.equal(canAccountJoinGroupNow({ groupJoinsToday: 0, lastGroupJoinAt: 0 }, now).allowed, true)
+  // No artificial wait interval between joins while under the 8-12/day cap
   assert.equal(
-    canAccountJoinGroupNow(
-      { groupJoinsToday: 1, lastGroupJoinAt: now - (MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS + 1000) },
-      now,
-    ).allowed,
+    canAccountJoinGroupNow({ groupJoinsToday: 1, lastGroupJoinAt: now - 30_000 }, now).allowed,
     true,
-  )
-  assert.equal(
-    canAccountJoinGroupNow({ groupJoinsToday: 1, lastGroupJoinAt: now - 5 * 60_000 }, now).allowed,
-    false,
   )
   assert.equal(MIN_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY, 8)
   assert.equal(MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY, 12)
