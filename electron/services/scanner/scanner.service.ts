@@ -4159,7 +4159,7 @@ export class ScannerService {
     let openedModal = false
 
     const findBestCommentTriggerInCard = async (): Promise<{ x: number; y: number; isInline: boolean } | null> => {
-      return page.evaluate((selector: string): { x: number; y: number; isInline: boolean } | null => {
+      const prep = await page.evaluate((selector: string): { needsScroll: boolean; x?: number; y?: number; isInline: boolean } | null => {
         const card = document.querySelector(selector) as HTMLElement | null
         if (!card) return null
         const cometMsg = card.querySelector(
@@ -4218,24 +4218,48 @@ export class ScannerService {
         const target = inlineBtn || statsBtn
         if (!target) return null
 
+        const isInline = Boolean(inlineBtn && target === inlineBtn)
+        document.querySelectorAll('[data-agy-cmt-target]').forEach((el) => el.removeAttribute('data-agy-cmt-target'))
+        target.setAttribute('data-agy-cmt-target', '1')
+
         const rect = target.getBoundingClientRect()
         if (rect.top < 80 || rect.bottom > window.innerHeight - 60) {
           const w = window as any
           w.__agy_bot_scrolling = true
-          w.__agy_bot_scroll_until = Date.now() + 2000
-          target.scrollIntoView({ behavior: 'instant' as any, block: 'center' })
-          w.__agy_bot_scrolling = false
+          w.__agy_bot_scroll_until = Date.now() + 2200
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          return { needsScroll: true, isInline }
         }
 
-        const updated = target.getBoundingClientRect()
-        if (updated.width < 10 || updated.height < 8) return null
-        if (updated.top < 20 || updated.bottom > window.innerHeight - 10) return null
+        if (rect.width < 10 || rect.height < 8) return null
         return {
-          x: updated.left + updated.width / 2,
-          y: updated.top + updated.height / 2,
-          isInline: Boolean(inlineBtn && target === inlineBtn),
+          needsScroll: false,
+          x: rect.left + rect.width / 2,
+          y: rect.top + rect.height / 2,
+          isInline,
         }
       }, cardSelector).catch(() => null)
+
+      if (!prep) return null
+      if (!prep.needsScroll && prep.x !== undefined && prep.y !== undefined) {
+        return { x: prep.x, y: prep.y, isInline: prep.isInline }
+      }
+
+      // Chờ cuộn mượt hoàn tất rồi mới đo lại tọa độ thật để di chuột cong vào bấm
+      await sleep(randomBetween(480, 760))
+      const afterScroll = await page.evaluate((): { x: number; y: number } | null => {
+        const w = window as any
+        w.__agy_bot_scrolling = false
+        const target = document.querySelector('[data-agy-cmt-target="1"]') as HTMLElement | null
+        if (!target) return null
+        target.removeAttribute('data-agy-cmt-target')
+        const r = target.getBoundingClientRect()
+        if (r.width < 10 || r.height < 8) return null
+        if (r.top < 20 || r.bottom > window.innerHeight - 10) return null
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+      }).catch(() => null)
+
+      return afterScroll ? { ...afterScroll, isInline: prep.isInline } : null
     }
 
     const detectAndTagNewPostModal = async (): Promise<boolean> => {
@@ -4257,32 +4281,49 @@ export class ScannerService {
       for (let i = 0; i < maxClicks; i++) {
         if (!this.isRunning() || page.isClosed()) break
         await this.checkUserPause(page)
-        const pt = await page.evaluate((sel: string): { x: number; y: number } | null => {
+        const prep = await page.evaluate((sel: string): { needsScroll: boolean; x?: number; y?: number } | null => {
           const scope = document.querySelector(sel) as HTMLElement | null
           if (!scope) return null
           const inlineExpandRe =
-            /^(?:xem\s+(?:thêm|them|tất\s*cả|tat\s*ca)?\s*(?:\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|nghin|triệu|trieu|tr)?\s*)?(?:(?:thêm|them|trước|truoc)\s+)?(?:bình\s*luận|binh\s*luan)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?|view\s+(?:more|all|previous|other|\d+(?:[.,]\d+)?\s*[km]?)\s*(?:(?:more|previous|other)\s+)?comments?)$/i
+            /^(?:xem\s+(?:thêm|them|tất\s*cả|tat\s*ca)?\s*(?:\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|nghin|triệu|trieu|tr)?\s*)?(?:(?:thêm|them|trước|truoc)\s+)?(?:bình\s*luận|binh\s*luan)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?|view\s+(?:(?:all|more|previous|other)\s+)?(?:\d+(?:[.,]\d+)?\s*[km]?\s+)?(?:(?:more|previous|other)\s+)?comments?)$/i
           const buttons = Array.from(scope.querySelectorAll('div[role="button"], span[role="button"], button')) as HTMLElement[]
           for (const btn of buttons) {
             const txt = (btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim()
             if (!inlineExpandRe.test(txt)) continue
             const r = btn.getBoundingClientRect()
             if (r.width < 12 || r.height < 10 || r.height > 64) continue
+            document.querySelectorAll('[data-agy-cmt-more]').forEach((el) => el.removeAttribute('data-agy-cmt-more'))
+            btn.setAttribute('data-agy-cmt-more', '1')
             if (r.top < 70 || r.bottom > window.innerHeight - 50) {
               const w = window as any
               w.__agy_bot_scrolling = true
-              w.__agy_bot_scroll_until = Date.now() + 1800
-              btn.scrollIntoView({ behavior: 'instant' as any, block: 'center' })
-              w.__agy_bot_scrolling = false
+              w.__agy_bot_scroll_until = Date.now() + 2000
+              btn.scrollIntoView({ behavior: 'smooth', block: 'center' })
+              return { needsScroll: true }
             }
-            const ur = btn.getBoundingClientRect()
-            if (ur.width >= 10 && ur.height >= 8 && ur.top >= 20 && ur.bottom <= window.innerHeight - 10) {
-              return { x: ur.left + ur.width / 2, y: ur.top + ur.height / 2 }
-            }
+            return { needsScroll: false, x: r.left + r.width / 2, y: r.top + r.height / 2 }
           }
           return null
         }, scopeSelector).catch(() => null)
 
+        if (!prep) break
+        let pt: { x: number; y: number } | null =
+          !prep.needsScroll && prep.x !== undefined && prep.y !== undefined ? { x: prep.x, y: prep.y } : null
+        if (!pt) {
+          await sleep(randomBetween(450, 720))
+          pt = await page.evaluate((): { x: number; y: number } | null => {
+            const w = window as any
+            w.__agy_bot_scrolling = false
+            const btn = document.querySelector('[data-agy-cmt-more="1"]') as HTMLElement | null
+            if (!btn) return null
+            btn.removeAttribute('data-agy-cmt-more')
+            const ur = btn.getBoundingClientRect()
+            if (ur.width >= 10 && ur.height >= 8 && ur.top >= 20 && ur.bottom <= window.innerHeight - 10) {
+              return { x: ur.left + ur.width / 2, y: ur.top + ur.height / 2 }
+            }
+            return null
+          }).catch(() => null)
+        }
         if (!pt) break
         await this.safeHumanClickPoint(page, pt.x, pt.y)
         await sleep(randomBetween(950, 1550))
@@ -4363,6 +4404,8 @@ export class ScannerService {
   private async closeActivePostModalNaturally(page: Page): Promise<void> {
     if (page.isClosed()) return
     try {
+      // Dừng ngắn như người thật liếc đọc qua bình luận trước khi bấm nút Đóng modal
+      await sleep(randomBetween(750, 1450))
       const closePoint = await page.evaluate((): { x: number; y: number } | null => {
         const modal = document.querySelector('[data-agy-active-post-modal="1"]') as HTMLElement | null
         if (!modal) return null
