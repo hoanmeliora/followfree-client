@@ -117,6 +117,8 @@ export class AccountNurtureService {
     private readonly isAccountWatching: (accountId: string) => boolean,
     private readonly getActiveProfileCount: () => number,
     private readonly log: (message: string) => void,
+    private readonly isMessagingPriorityActive: () => boolean = () => false,
+    private readonly isAccountHotForMessaging: (accountId: string) => boolean = () => false,
   ) {}
 
   private listAllActiveFacebookAccounts(): SocialAccount[] {
@@ -201,7 +203,8 @@ export class AccountNurtureService {
       mainAccounts: this.store.getAiAccounts(),
       cloneAccounts: this.store.getAccounts(),
       stats: this.store.getAccountNurtureStats(),
-      isBusy: (id) => this.isProfileBusy(id) || this.isAccountWatching(id),
+      isBusy: (id) =>
+        this.isProfileBusy(id) || this.isAccountWatching(id) || this.isAccountHotForMessaging(id),
       cooldownMs: 30 * 60 * 1000, // Cho phép nuôi test nếu cách lần gần nhất > 30 phút
       maxSessionsPerDay: 4,
     })
@@ -240,7 +243,12 @@ export class AccountNurtureService {
     }
     this.offHoursLogged = false
 
-    if (this.busy || this.getActiveProfileCount() > MAX_ACTIVE_PROFILES_BEFORE_NURTURE) {
+    if (
+      this.busy ||
+      this.isMessagingPriorityActive() ||
+      this.getActiveProfileCount() > MAX_ACTIVE_PROFILES_BEFORE_NURTURE
+    ) {
+      // Nhường quyền ưu tiên tuyệt đối khi AI đang trực Messenger / nhắn khách hoặc máy đang bận
       this.scheduleNext(randomInt(90_000, 180_000))
       return
     }
@@ -249,7 +257,8 @@ export class AccountNurtureService {
       mainAccounts: this.store.getAiAccounts(),
       cloneAccounts: this.store.getAccounts(),
       stats: this.store.getAccountNurtureStats(),
-      isBusy: (id) => this.isProfileBusy(id) || this.isAccountWatching(id),
+      isBusy: (id) =>
+        this.isProfileBusy(id) || this.isAccountWatching(id) || this.isAccountHotForMessaging(id),
     })
 
     if (!candidate) {
@@ -270,7 +279,8 @@ export class AccountNurtureService {
     const { account, pool } = candidate
     const label = account.displayName || account.username
     const poolTag = pool === 'main' ? 'Nick chính' : 'Nick clone'
-    const shouldContinue = () => (forceRun || this.running) && Boolean(this.currentContext)
+    const shouldContinue = () =>
+      (forceRun || (this.running && !this.isMessagingPriorityActive())) && Boolean(this.currentContext)
 
     this.busy = true
     this.currentAccountName = label

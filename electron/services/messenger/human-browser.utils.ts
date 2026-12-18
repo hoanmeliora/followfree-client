@@ -77,9 +77,89 @@ export async function humanClickPoint(page: Page, x: number, y: number): Promise
 
 /** Waits a natural human reading pause proportional to incoming message length. */
 export async function humanReadDelay(textLength: number): Promise<void> {
-  const baseMs = Math.min(4200, Math.max(1300, 1100 + Math.max(0, textLength) * 18))
+  const baseMs = Math.min(4600, Math.max(1400, 1150 + Math.max(0, textLength) * 19))
   const jittered = Math.round(baseMs * (0.78 + Math.random() * 0.44))
   await sleep(jittered)
+}
+
+/** Brief natural pause after finishing typing before pressing Enter (re-reading own draft). */
+export async function humanPauseBeforeSend(replyLength: number): Promise<void> {
+  const minMs = replyLength > 70 ? 750 : 420
+  const maxMs = replyLength > 70 ? 1550 : 960
+  await sleep(randomInt(minMs, maxMs))
+}
+
+/** Natural pacing delay between switching from one candidate conversation to the next. */
+export async function humanSwitchThreadPause(): Promise<void> {
+  // Most transitions take 2.2-4.8s; occasionally (~18%) pause longer like a real HR taking a breather
+  if (Math.random() < 0.18) {
+    await sleep(randomInt(5200, 8800))
+    return
+  }
+  await sleep(randomInt(2200, 4800))
+}
+
+/**
+ * Subtle idle cursor drift or gentle scroll while waiting on an open Messenger window
+ * during a live stay-open session, so the browser never stays pixel-frozen for minutes.
+ */
+export async function humanIdleMicroAction(page: Page): Promise<void> {
+  if (page.isClosed()) return
+  const roll = Math.random()
+  if (roll > 0.38) return
+  const vp = page.viewportSize() ?? { width: 1280, height: 800 }
+  if (roll < 0.26) {
+    // Drift mouse naturally inside the chat reading area or sidebar without clicking anything
+    const targetX = randomInt(Math.round(vp.width * 0.12), Math.round(vp.width * 0.72))
+    const targetY = randomInt(Math.round(vp.height * 0.22), Math.round(vp.height * 0.74))
+    await humanMoveTo(page, targetX, targetY)
+    return
+  }
+  // Gentle tiny scroll up then back down inside the open chat panel (like glancing at earlier messages)
+  const chatX = randomInt(Math.round(vp.width * 0.48), Math.round(vp.width * 0.68))
+  const chatY = randomInt(Math.round(vp.height * 0.35), Math.round(vp.height * 0.62))
+  await humanMoveTo(page, chatX, chatY)
+  await sleep(randomInt(160, 340))
+  const delta = randomInt(80, 190)
+  await page.mouse.wheel(0, -delta).catch(() => {})
+  await sleep(randomInt(550, 1250))
+  await page.mouse.wheel(0, delta + randomInt(20, 60)).catch(() => {})
+}
+
+/**
+ * Executes the full human sequence for sending a Messenger reply:
+ * read incoming text -> natural glance -> click composer -> type with human cadence
+ * -> quick review pause -> Enter -> post-send settle.
+ */
+export async function humanSendMessage(
+  page: Page,
+  inputBox: ReturnType<Page['locator']>,
+  replyText: string,
+  incomingTextLength = 40,
+): Promise<boolean> {
+  if (page.isClosed()) return false
+  if (!(await inputBox.isVisible({ timeout: 3000 }).catch(() => false))) return false
+
+  await humanReadDelay(incomingTextLength)
+
+  // Occasionally move cursor lightly over the chat history area before moving down to the input box
+  if (Math.random() < 0.35) {
+    const vp = page.viewportSize() ?? { width: 1280, height: 800 }
+    await humanMoveTo(
+      page,
+      randomInt(Math.round(vp.width * 0.45), Math.round(vp.width * 0.68)),
+      randomInt(Math.round(vp.height * 0.42), Math.round(vp.height * 0.64)),
+    )
+    await sleep(randomInt(220, 560))
+  }
+
+  if (!(await humanClick(inputBox))) return false
+  await sleep(randomInt(340, 760))
+  await humanType(page, replyText)
+  await humanPauseBeforeSend(replyText.length)
+  await page.keyboard.press('Enter')
+  await sleep(randomInt(1500, 2800))
+  return true
 }
 
 export const getVietnamTimeParts = (): { hour: number; minute: number } => {

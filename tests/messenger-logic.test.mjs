@@ -6,6 +6,9 @@ const require = createRequire(import.meta.url)
 const {
   buildReplyMessageSignature,
   pickReplyAccountsForCycle,
+  shouldContinueLiveMessengerHold,
+  computeAdaptiveReplyDelayMs,
+  HOT_ACCOUNT_WINDOW_MS,
 } = require('../dist-electron/services/ai-messenger.service.js')
 const {
   cleanLeadAuthorName,
@@ -515,4 +518,163 @@ test('generateMessengerReply triggers silentOwnerEscalation without replying whe
   assert.equal(res.silentOwnerEscalation, true)
   assert.equal(res.detectedPhone, '0987654321')
   assert.match(res.reason || '', /không xem được/i)
+})
+
+test('pickReplyAccountsForCycle prioritizes recently active hot accounts before fair cold rotation', () => {
+  const accounts = [
+    { id: 'main_1', platform: 'FACEBOOK', status: 'ACTIVE' },
+    { id: 'main_2', platform: 'FACEBOOK', status: 'ACTIVE' },
+    { id: 'main_3', platform: 'FACEBOOK', status: 'ACTIVE' },
+    { id: 'main_4', platform: 'FACEBOOK', status: 'ACTIVE' },
+  ]
+  const now = Date.UTC(2026, 11, 18, 4, 0, 0)
+
+  const res = pickReplyAccountsForCycle({
+    accounts,
+    replyAccountId: 'auto',
+    rotationIndex: 1,
+    isBusy: () => false,
+    isWatching: () => false,
+    hotAccountTimestamps: {
+      main_3: now - 2 * 60_000, // hottest
+      main_1: now - 5 * 60_000, // second hot
+      main_2: now - HOT_ACCOUNT_WINDOW_MS - 60_000, // expired -> cold
+    },
+    now,
+  })
+
+  assert.deepEqual(
+    res.targets.map((a) => a.id),
+    ['main_3', 'main_1', 'main_4', 'main_2'],
+  )
+})
+
+test('shouldContinueLiveMessengerHold stays open during active chat and closes after quiet idle or rotation cap', () => {
+  // Single main account with recent candidate reply -> stays open
+  assert.equal(
+    shouldContinueLiveMessengerHold({
+      isAutoReplyActive: true,
+      isRunning: true,
+      hasActivityInSession: true,
+      sessionElapsedMs: 2 * 60_000,
+      idleSinceLastActivityMs: 60_000,
+      repliedCount: 4,
+      totalActiveAccounts: 1,
+      hasOtherHotAccounts: false,
+    }).stayOpen,
+    true,
+  )
+
+  // Single main account idle for 4+ minutes -> closes to rest/nurture
+  assert.equal(
+    shouldContinueLiveMessengerHold({
+      isAutoReplyActive: true,
+      isRunning: true,
+      hasActivityInSession: true,
+      sessionElapsedMs: 8 * 60_000,
+      idleSinceLastActivityMs: 4 * 60_000,
+      repliedCount: 6,
+      totalActiveAccounts: 1,
+      hasOtherHotAccounts: false,
+    }).stayOpen,
+    false,
+  )
+
+  // Multiple main accounts with another hot account waiting -> shorter 2m idle / 7m rotation cap
+  assert.equal(
+    shouldContinueLiveMessengerHold({
+      isAutoReplyActive: true,
+      isRunning: true,
+      hasActivityInSession: true,
+      sessionElapsedMs: 7 * 60_000,
+      idleSinceLastActivityMs: 30_000,
+      repliedCount: 8,
+      totalActiveAccounts: 5,
+      hasOtherHotAccounts: true,
+    }).stayOpen,
+    false,
+  )
+
+  // Quiet check with no activity -> never holds browser open unnecessarily
+  assert.equal(
+    shouldContinueLiveMessengerHold({
+      isAutoReplyActive: true,
+      isRunning: true,
+      hasActivityInSession: false,
+      sessionElapsedMs: 10_000,
+      idleSinceLastActivityMs: 10_000,
+      repliedCount: 0,
+      totalActiveAccounts: 1,
+      hasOtherHotAccounts: false,
+    }).stayOpen,
+    false,
+  )
+})
+
+test('computeAdaptiveReplyDelayMs returns short ~2m delay when hot and backs off smoothly when quiet', () => {
+  // Active candidate chat -> quick 2m check-back instead of sleeping 30m
+  assert.equal(
+    computeAdaptiveReplyDelayMs({
+      hadActivityInCycle: true,
+      consecutiveQuietCycles: 0,
+      configuredMaxMinutes: 30,
+      autoReplyMessages: true,
+      jitterFactor: 1,
+    }),
+    2 * 60_000,
+  )
+
+  // Consecutive quiet cycles gradually relax: 3.5m -> 7m -> 13m -> 30m
+  assert.equal(
+    computeAdaptiveReplyDelayMs({
+      hadActivityInCycle: false,
+      consecutiveQuietCycles: 1,
+      configuredMaxMinutes: 30,
+      autoReplyMessages: true,
+      jitterFactor: 1,
+    }),
+    3.5 * 60_000,
+  )
+  assert.equal(
+    computeAdaptiveReplyDelayMs({
+      hadActivityInCycle: false,
+      consecutiveQuietCycles: 2,
+      configuredMaxMinutes: 30,
+      autoReplyMessages: true,
+      jitterFactor: 1,
+    }),
+    7 * 60_000,
+  )
+  assert.equal(
+    computeAdaptiveReplyDelayMs({
+      hadActivityInCycle: false,
+      consecutiveQuietCycles: 3,
+      configuredMaxMinutes: 30,
+      autoReplyMessages: true,
+      jitterFactor: 1,
+    }),
+    13 * 60_000,
+  )
+  assert.equal(
+    computeAdaptiveReplyDelayMs({
+      hadActivityInCycle: false,
+      consecutiveQuietCycles: 5,
+      configuredMaxMinutes: 30,
+      autoReplyMessages: true,
+      jitterFactor: 1,
+    }),
+    30 * 60_000,
+  )
+
+  // Notify-only mode (autoReplyMessages=false) respects configured interval directly
+  assert.equal(
+    computeAdaptiveReplyDelayMs({
+      hadActivityInCycle: true,
+      consecutiveQuietCycles: 0,
+      configuredMaxMinutes: 25,
+      autoReplyMessages: false,
+      jitterFactor: 1,
+    }),
+    25 * 60_000,
+  )
 })
