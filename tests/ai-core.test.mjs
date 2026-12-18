@@ -98,7 +98,7 @@ test('initial-jobs.json seed file is valid and prioritizes Qisda and WNC', () =>
   assert.match(jobs[0].title, /\[ƯU TIÊN\].*QISDA/i)
   assert.match(jobs[0].salary || '', /35k\/giờ/i)
   assert.match(jobs[1].title, /\[ƯU TIÊN\].*WNC/i)
-  assert.match(jobs[1].salary || '', /1\.000\.000đ/i)
+  assert.match(jobs[1].salary || '', /1\.900\.000đ/i)
   assert.match(jobs[4].title, /QUẢN LÝ|DL-OF/i)
   assert.match(jobs[4].description || '', /Risuntek/i)
   assert.match(jobs[4].description || '', /KTV EE/i)

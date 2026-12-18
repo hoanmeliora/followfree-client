@@ -600,7 +600,7 @@ export class StoreService {
    * the owner and any `paused` status set by the owner.
    */
   private ensureInitialJobsSeeded(): void {
-    const CURRENT_SEED_VERSION = '2026-12-18-qisda-wnc-v2'
+    const CURRENT_SEED_VERSION = '2026-12-18-qisda-wnc-v3'
     try {
       const appliedVersion = (this.store as any).get('initialJobsSeedVersion')
       if (appliedVersion === CURRENT_SEED_VERSION) return
