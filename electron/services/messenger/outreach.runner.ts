@@ -65,6 +65,108 @@ export function isCommentLeadFromOtherPost(leadId?: string): boolean {
 }
 
 /**
+ * Returns true if a lead's author matches one of our own managed Facebook accounts
+ * so outreach never spends AI tokens or sends DMs to our own accounts.
+ */
+export function isOwnManagedAccountLead(
+  authorName: string | undefined,
+  authorUrl: string | undefined,
+  accounts: readonly Pick<SocialAccount, 'username' | 'displayName'>[],
+): boolean {
+  const norm = (s?: string) =>
+    cleanLeadAuthorName(s || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+
+  const leadName = norm(authorName)
+  const canonicalUrl = normalizeFacebookProfileLink(authorUrl)
+  const leadUid = canonicalUrl?.match(/[?&]id=(\d{8,})/i)?.[1]
+
+  for (const acc of accounts) {
+    const accDisplay = norm(acc.displayName)
+    if (accDisplay.length >= 3 && leadName && accDisplay === leadName) return true
+    const rawUser = (acc.username || '').trim()
+    if (/^\d{8,}$/.test(rawUser)) {
+      if (leadUid && rawUser === leadUid) return true
+    } else if (rawUser && !rawUser.includes('@')) {
+      const accUser = norm(rawUser)
+      if (accUser.length >= 3 && leadName && accUser === leadName) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Computes outreach priority tier (lower number = contacted first) so fresh candidates
+ * who just posted or commented while still holding their phone are messaged before stale leads.
+ */
+export function computeLeadOutreachPriority(
+  lead: {
+    id?: string
+    authorName?: string
+    authorUrl?: string
+    content?: string
+    postTimeText?: string
+    matchedKeywords?: string[]
+    timestamp: number
+  },
+  now = Date.now(),
+): number {
+  const isOwnPostComment =
+    /\[Ứng viên bình luận bài nhà mình\]/i.test(lead.content || '') ||
+    (lead.matchedKeywords || []).some((k) => /bài nhà mình/i.test(k))
+  const isAnon = isAnonymousLead(lead.authorName, lead.authorUrl)
+
+  const timeText = (lead.postTimeText || '').toLowerCase().trim()
+  const scrapedAgeMs = Math.max(0, now - (lead.timestamp || 0))
+  const isHotByText =
+    /(?:vừa xong|vua xong|just now|\b\d+\s*(?:phút|phut|mins?|m)\b|\b[12]\s*(?:giờ|gio|tiếng|tieng|hrs?|h)\b)/i.test(
+      timeText,
+    )
+  const isSameDayByText =
+    isHotByText || /\b\d{1,2}\s*(?:giờ|gio|tiếng|tieng|hrs?|h)\b/i.test(timeText)
+  const isExplicitlyOldByText =
+    /(?:hôm qua|hom qua|yesterday|\b\d+\s*(?:ngày|ngay|tuần|tuan|tháng|thang|days?|weeks?|months?|d|w)\b|\d{1,2}\s+(?:tháng|thg\.?)\s+\d{1,2})/i.test(
+      timeText,
+    )
+
+  const isHot = isHotByText || (!timeText && scrapedAgeMs <= 2 * 60 * 60 * 1000)
+  const isFreshToday = isSameDayByText || (!isExplicitlyOldByText && scrapedAgeMs <= 12 * 60 * 60 * 1000)
+
+  if (isOwnPostComment && !isAnon && isFreshToday) return 0
+  if (!isAnon && isHot) return 1
+  if (isOwnPostComment && !isAnon) return 2
+  if (!isAnon && isFreshToday) return 2
+  if (isAnon && isHot) return 3
+  if (!isAnon) return 4
+  return 5
+}
+
+/** Sorts eligible new leads by outreach priority tier first, then newest timestamp first. */
+export function rankLeadsForOutreach<
+  T extends {
+    id: string
+    authorName?: string
+    authorUrl?: string
+    content?: string
+    postTimeText?: string
+    matchedKeywords?: string[]
+    timestamp: number
+  },
+>(leads: readonly T[], now = Date.now()): T[] {
+  return [...leads].sort((a, b) => {
+    const prioDiff = computeLeadOutreachPriority(a, now) - computeLeadOutreachPriority(b, now)
+    if (prioDiff !== 0) return prioDiff
+    return b.timestamp - a.timestamp || a.id.localeCompare(b.id)
+  })
+}
+
+/**
  * Deterministic pre-filter blocking rival HR / job-broker leads BEFORE spending LLM tokens
  * (also cleans up any HR comments already queued in local storage from older scans, such as
  * "Ib mình nhé 0867623893", "Kb zalo 09...", "Check ib nhé", "Bên mình đang tuyển...").
@@ -478,9 +580,11 @@ export class AiOutreachRunner {
     postUrl: string | undefined,
     authorUrl: string,
     authorName: string,
+    skipPostVisit = false,
   ): Promise<'ok' | 'checkpoint' | 'warning'> {
+    const personalProfileUrl = resolvePersonalProfileUrl(authorUrl)
     let clickedIntoAuthor = false
-    if (postUrl && postUrl.includes('facebook.com')) {
+    if (!skipPostVisit && postUrl && postUrl.includes('facebook.com')) {
       await page.goto(postUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
       await sleep(randomInt(2400, 4000))
       if (await checkLoginScreen(page)) return 'checkpoint'
@@ -514,7 +618,6 @@ export class AiOutreachRunner {
       }
     }
 
-    const personalProfileUrl = resolvePersonalProfileUrl(authorUrl)
     if (!clickedIntoAuthor) {
       await page.goto(personalProfileUrl || authorUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
       await sleep(randomInt(2600, 4400))
@@ -664,10 +767,10 @@ export class AiOutreachRunner {
 
   private claimNextNewLead(accountId: string): ReturnType<StoreService['getLeads']>[number] | null {
     const now = Date.now()
-    const next = this.store
+    const eligible = this.store
       .getLeads()
       .filter((l) => l.status === 'new' && this.isLeadEligibleForAccount(l.id, accountId, now))
-      .sort((a, b) => a.timestamp - b.timestamp || a.id.localeCompare(b.id))[0]
+    const next = rankLeadsForOutreach(eligible, now)[0]
     if (!next) return null
     this.claimedLeadIds.add(next.id)
     return next
@@ -705,6 +808,14 @@ export class AiOutreachRunner {
           this.store.updateLeadStatus(lead.id, 'read')
           this.claimedLeadIds.delete(lead.id)
           rejectedCount++
+          continue
+        }
+        const ownAccounts = [...this.store.getAccounts(), ...this.store.getAiAccounts()]
+        if (!isAnonymous && isOwnManagedAccountLead(cleanAuthorName, lead.authorUrl, ownAccounts)) {
+          this.store.updateLeadStatus(lead.id, 'read')
+          this.claimedLeadIds.delete(lead.id)
+          rejectedCount++
+          this.log(`🏠 Bỏ qua "${cleanAuthorName}" vì đây là nick nhà mình trong hệ thống (không nhắn tin cho chính mình).`)
           continue
         }
         if (isAnonymous && isCommentFromOtherPost) {
@@ -1544,12 +1655,16 @@ export class AiOutreachRunner {
           `👤 [${account.username}] Ứng viên "${cleanAuthorName}" đăng bài ẩn danh -> mở thẳng bài viết để bình luận mời ib / zl...`,
         )
       } else if (lead.authorUrl && lead.authorUrl.includes('facebook.com')) {
+        // Với ứng viên bình luận dưới bài HR / bài người khác đã có link cá nhân hợp lệ:
+        // vào thẳng trang cá nhân đọc tự nhiên rồi nhắn tin (khỏi tốn 5-7s mở lại bài HR 50 bình luận bị ẩn!)
+        const skipHrPostVisit = isCommentLeadFromOtherPost(lead.id) && Boolean(resolvePersonalProfileUrl(lead.authorUrl))
         const navState = await this.visitPostAndOpenAuthorProfile(
           page,
           account,
           lead.postUrl,
           lead.authorUrl,
           cleanAuthorName,
+          skipHrPostVisit,
         )
         if (navState === 'checkpoint') {
           this.log(`🚨 Tài khoản ${account.username} hết phiên đăng nhập -> đánh dấu CHECKPOINT`)

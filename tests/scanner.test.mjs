@@ -20,7 +20,13 @@ const {
   isViewCommentsButtonLabel,
   isInlineExpandCommentsLabel,
   shouldInspectHrPostComments,
+  MAX_HR_COMMENT_INSPECT_AGE_DAYS,
+  buildOwnAccountIdentities,
+  isOwnAccountAuthor,
+  isOwnRecruitmentPost,
+  buildCommentLeadContent,
 } = require('../dist-electron/services/scanner/scanner.service.js')
+const { isSameLead } = require('../dist-electron/services/store.service.js')
 
 test('normalizeLocalProxyUrl keeps full proxy URL intact without double-prefixing', () => {
   assert.equal(normalizeLocalProxyUrl('http://127.0.0.1:8890'), 'http://127.0.0.1:8890')
@@ -543,4 +549,169 @@ test('shouldInspectHrPostComments opens comments only on fresh HR posts that hav
     }),
     false,
   )
+
+  // 9. Strict 2-day cap for opening comments: day 2 is allowed, day 3 is skipped even when maxAgeDays=3
+  assert.equal(MAX_HR_COMMENT_INSPECT_AGE_DAYS, 2)
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 2,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Phát hiện bài đăng tuyển dụng của HR/Công ty',
+      content: 'TUYỂN GẤP QISDA ĐV4',
+      industryMode: 'RECRUITMENT',
+      commentCount: 4,
+      hasCommentTrigger: true,
+      visibleCommentCount: 0,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 3,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Phát hiện bài đăng tuyển dụng của HR/Công ty',
+      content: 'TUYỂN GẤP QISDA ĐV4',
+      industryMode: 'RECRUITMENT',
+      commentCount: 10,
+      hasCommentTrigger: true,
+      visibleCommentCount: 0,
+    }),
+    false,
+  )
+
+  // 10. Own recruitment posts: re-checked for comments up to 2 days, stopped at day 3
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: true,
+      ageDays: 2,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      content: 'Tuyển gấp Qisda ĐV4 zl 0888928522',
+      industryMode: 'RECRUITMENT',
+      commentCount: 3,
+      hasCommentTrigger: true,
+      visibleCommentCount: 0,
+      isOwnPost: true,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: true,
+      ageDays: 3,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      content: 'Tuyển gấp Qisda ĐV4 zl 0888928522',
+      industryMode: 'RECRUITMENT',
+      commentCount: 3,
+      hasCommentTrigger: true,
+      visibleCommentCount: 0,
+      isOwnPost: true,
+    }),
+    false,
+  )
+})
+
+test('isSameLead keeps ALL distinct candidate comments under the same HR post while deduplicating repeat comments by the same person', () => {
+  const sharedHrPostUrl = 'https://www.facebook.com/groups/vieclamdongvan/posts/998877665544'
+
+  const cmtA = {
+    id: 'fb_cmt_aaaa1111',
+    groupName: 'Việc Làm Đồng Văn',
+    authorName: '💬 Nguyễn Văn A',
+    authorUrl: 'https://www.facebook.com/profile.php?id=100011111111111',
+    content: '[Ứng viên bình luận xin việc]: "Cho em xin một slot đi làm thời vụ Đồng Văn ngay ạ"\n\n📌 Bài viết gốc của HR: ' + sharedHrPostUrl,
+    postUrl: sharedHrPostUrl,
+    matchedKeywords: ['Ứng viên bình luận xin việc'],
+    timestamp: 1000,
+    status: 'new',
+  }
+  const cmtB = {
+    id: 'fb_cmt_bbbb2222',
+    groupName: 'Việc Làm Đồng Văn',
+    authorName: '💬 Trần Thị B',
+    authorUrl: 'https://www.facebook.com/profile.php?id=100022222222222',
+    // Same exact long comment text from a different person on the same HR post MUST NOT collide
+    content: '[Ứng viên bình luận xin việc]: "Cho em xin một slot đi làm thời vụ Đồng Văn ngay ạ"\n\n📌 Bài viết gốc của HR: ' + sharedHrPostUrl,
+    postUrl: sharedHrPostUrl,
+    matchedKeywords: ['Ứng viên bình luận xin việc'],
+    timestamp: 1001,
+    status: 'new',
+  }
+  const cmtASameNameDiffUid = {
+    ...cmtA,
+    id: 'fb_cmt_cccc3333',
+    authorUrl: 'https://www.facebook.com/profile.php?id=100033333333333',
+  }
+  const cmtARepeat = {
+    ...cmtA,
+    id: 'fb_cmt_dddd4444',
+    content: '[Ứng viên bình luận xin việc]: "Ib em với chị ơi"\n\n📌 Bài viết gốc của HR: ' + sharedHrPostUrl,
+  }
+  const hrPostShell = {
+    id: 'fb_998877665544',
+    groupName: 'Việc Làm Đồng Văn',
+    authorName: 'HR Đối Thủ',
+    authorUrl: 'https://www.facebook.com/profile.php?id=100099999999999',
+    content: 'TUYỂN GẤP QISDA ĐV4 THƯỞNG 16.55TR',
+    postUrl: sharedHrPostUrl,
+    matchedKeywords: [],
+    timestamp: 1002,
+    status: 'new',
+  }
+
+  assert.equal(isSameLead(cmtA, cmtB), false, 'Different candidates commenting on the same HR post must BOTH be saved')
+  assert.equal(isSameLead(cmtA, cmtASameNameDiffUid), false, 'Same name with different FB UID must BOTH be saved')
+  assert.equal(isSameLead(cmtA, cmtARepeat), true, 'Same person commenting twice on the same HR post must deduplicate')
+  assert.equal(isSameLead(cmtA, hrPostShell), false, 'A candidate comment must not mark the HR post shell as same-author duplicate')
+  assert.equal(isSameLead(hrPostShell, { ...hrPostShell, id: 'fb_other_hash' }), true, 'Two identical root posts in the same group still deduplicate')
+})
+
+test('own account identities, own recruitment post detection, and context-enriched comment lead content work cleanly', () => {
+  const own = buildOwnAccountIdentities([
+    { displayName: 'Maii Thanhh', username: 'maii@example.com' },
+    { displayName: 'Quỳnh Mai', username: '1000888777666' },
+  ])
+
+  assert.equal(isOwnAccountAuthor('Maii Thanhh', undefined, own), true)
+  assert.equal(isOwnAccountAuthor('💬 Quỳnh Mai', undefined, own), true)
+  assert.equal(isOwnAccountAuthor('Nick Khác', 'https://www.facebook.com/profile.php?id=1000888777666', own), true)
+  assert.equal(isOwnAccountAuthor('Nguyễn Văn Hùng', 'https://www.facebook.com/profile.php?id=1000123456789', own), false)
+
+  // Detects both personal own account posts AND Pro5 Page posts carrying our contact phone
+  assert.equal(
+    isOwnRecruitmentPost({
+      authorName: 'Tuyển Dụng KCN Hà Nam Pro5',
+      content: 'Qisda ĐV4 thưởng 16,55tr liên hệ zl 0888.928.522',
+      ownIdentities: own,
+      ownPhones: ['0888928522'],
+    }),
+    true,
+  )
+  assert.equal(
+    isOwnRecruitmentPost({
+      authorName: 'HR Đối Thủ',
+      content: 'Tuyển gấp Đồng Văn 3 lh 0912345678',
+      ownIdentities: own,
+      ownPhones: ['0888928522'],
+    }),
+    false,
+  )
+
+  const ownCommentContent = buildCommentLeadContent({
+    commentText: 'Cho em xin 1 slot ạ',
+    postUrl: 'https://www.facebook.com/groups/dv/posts/123',
+    postContent: 'TUYỂN GẤP QISDA ĐV4 THƯỞNG 16.55 TRIỆU Xem thêm',
+    isOwnPost: true,
+  })
+  assert.match(ownCommentContent, /^\[Ứng viên bình luận bài nhà mình\]: "Cho em xin 1 slot ạ"/)
+  assert.match(ownCommentContent, /📋 Ngữ cảnh bài gốc: "TUYỂN GẤP QISDA ĐV4 THƯỞNG 16\.55 TRIỆU"/)
 })

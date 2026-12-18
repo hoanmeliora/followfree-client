@@ -14,6 +14,9 @@ const {
   cleanLeadAuthorName,
   resolvePersonalProfileUrl,
   isCommentLeadFromOtherPost,
+  isOwnManagedAccountLead,
+  computeLeadOutreachPriority,
+  rankLeadsForOutreach,
   isMessengerComposerLabel,
   isRecruiterOutreachLead,
   isAnonymousLead,
@@ -884,5 +887,82 @@ test('anonymous job-seeker posts route to public commenting with Zalo contact, s
       hasOtherUntriedActiveAccount: true,
     }),
     { shouldDefer: false, retryAfterMs: 0, clearTriedAccounts: false },
+  )
+})
+
+test('outreach prioritizes own-post comments and hot fresh candidates, blocks own accounts, and preserves context-enriched comments', () => {
+  const ownAccounts = [
+    { displayName: 'Maii Thanhh', username: 'maii@example.com' },
+    { displayName: 'Mai Phương', username: '1000777666555' },
+  ]
+  assert.equal(isOwnManagedAccountLead('💬 Maii Thanhh', 'https://www.facebook.com/someone', ownAccounts), true)
+  assert.equal(isOwnManagedAccountLead('Tài Khoản Phụ', 'https://www.facebook.com/groups/dv/user/1000777666555/', ownAccounts), true)
+  assert.equal(isOwnManagedAccountLead('Nguyễn Văn Hùng', 'https://www.facebook.com/profile.php?id=1000111222333', ownAccounts), false)
+
+  // Context-enriched comment lead MUST NOT trigger false HR rejection despite HR keywords inside original post snippet
+  const contextEnrichedCandidate =
+    '[Ứng viên bình luận bài nhà mình]: "Cho em xin 1 slot ạ"\n📋 Ngữ cảnh bài gốc: "TUYỂN GẤP QISDA ĐV4 LCB 5TR6 THƯỞNG 16.55TR LH 0888928522"\n\n📌 Bài viết nhà mình: https://www.facebook.com/groups/dv/posts/123'
+  assert.equal(isRecruiterOutreachLead(contextEnrichedCandidate, 'Trần Văn Nam'), false)
+
+  // Rival HR comment under the same post MUST still be blocked
+  const contextEnrichedRivalHr =
+    '[Ứng viên bình luận bài nhà mình]: "Ib mình nhé 0867623893"\n📋 Ngữ cảnh bài gốc: "TUYỂN GẤP QISDA ĐV4"\n\n📌 Bài viết nhà mình: https://www.facebook.com/groups/dv/posts/123'
+  assert.equal(isRecruiterOutreachLead(contextEnrichedRivalHr, 'Lê Thu Hà'), true)
+
+  const now = Date.UTC(2026, 11, 18, 11, 0, 0)
+  const leads = [
+    {
+      id: 'old_direct',
+      authorName: 'Ứng viên cũ 2 ngày',
+      authorUrl: 'https://www.facebook.com/profile.php?id=1000001',
+      content: 'Em cần tìm việc ĐV4',
+      postTimeText: '2 ngày',
+      timestamp: now - 48 * 3600_000,
+    },
+    {
+      id: 'hot_anon',
+      authorName: 'Thành viên ẩn danh',
+      authorUrl: '',
+      content: 'Nữ tìm việc làm ngồi ĐV4',
+      postTimeText: '15 phút',
+      timestamp: now - 15 * 60_000,
+    },
+    {
+      id: 'same_day_direct',
+      authorName: 'Ứng viên sáng nay',
+      authorUrl: 'https://www.facebook.com/profile.php?id=1000002',
+      content: 'Tìm việc chính thức',
+      postTimeText: '7 giờ',
+      timestamp: now - 7 * 3600_000,
+    },
+    {
+      id: 'hot_direct',
+      authorName: 'Ứng viên vừa đăng 10 phút',
+      authorUrl: 'https://www.facebook.com/profile.php?id=1000003',
+      content: 'Nam 2k2 tìm việc thời vụ',
+      postTimeText: '10 phút',
+      timestamp: now - 10 * 60_000,
+    },
+    {
+      id: 'own_post_cmt',
+      authorName: '💬 Ứng viên cmt bài nhà mình',
+      authorUrl: 'https://www.facebook.com/profile.php?id=1000004',
+      content: '[Ứng viên bình luận bài nhà mình]: "Xin slot ạ"',
+      postTimeText: '3 giờ',
+      matchedKeywords: ['Ứng viên bình luận bài nhà mình'],
+      timestamp: now - 30 * 60_000,
+    },
+  ]
+
+  assert.equal(computeLeadOutreachPriority(leads[4], now), 0)
+  assert.equal(computeLeadOutreachPriority(leads[3], now), 1)
+  assert.equal(computeLeadOutreachPriority(leads[2], now), 2)
+  assert.equal(computeLeadOutreachPriority(leads[1], now), 3)
+  assert.equal(computeLeadOutreachPriority(leads[0], now), 4)
+
+  const ranked = rankLeadsForOutreach(leads, now)
+  assert.deepEqual(
+    ranked.map((l) => l.id),
+    ['own_post_cmt', 'hot_direct', 'same_day_direct', 'hot_anon', 'old_direct'],
   )
 })

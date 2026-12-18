@@ -559,7 +559,7 @@ export function normalizePostContentForDedup(content?: string): string {
 
 function getCoreContent(content: string): string {
   if (!content) return ''
-  const parts = content.split(/💬\s*ỨNG VIÊN BÌNH LUẬN XIN VIỆC|\[Ứng viên bình luận xin việc\]/i)
+  const parts = content.split(/💬\s*ỨNG VIÊN BÌNH LUẬN XIN VIỆC|\[Ứng viên bình luận[^\]]*\]/i)
   return parts[0] || content
 }
 
@@ -588,6 +588,23 @@ function extractGroupIdentifier(url?: string, groupName?: string): string {
   return ''
 }
 
+function isCommentLeadRecord(lead: ScrapedLead): boolean {
+  return (
+    lead.id.startsWith('fb_cmt_') ||
+    lead.id.startsWith('fb_page_cmt_') ||
+    /\[Ứng viên bình luận/i.test(lead.content || '')
+  )
+}
+
+function isSameAuthorIdentity(a: ScrapedLead, b: ScrapedLead): boolean {
+  const linkA = normalizeFacebookProfileLink(a.authorUrl)
+  const linkB = normalizeFacebookProfileLink(b.authorUrl)
+  if (linkA && linkB) return linkA === linkB
+  const authA = normalizeAuthorName(a.authorName)
+  const authB = normalizeAuthorName(b.authorName)
+  return Boolean(authA && authB && authA === authB)
+}
+
 export function isSameLead(a: ScrapedLead, b: ScrapedLead): boolean {
   if (!a || !b) return false
   if (a.id && b.id && a.id === b.id) return true
@@ -599,38 +616,47 @@ export function isSameLead(a: ScrapedLead, b: ScrapedLead): boolean {
     return false
   }
 
-  // TRONG CÙNG MỘT NHÓM: TUYỆT ĐỐI KHÔNG ĐƯỢC TRÙNG 1 BÀI VIẾT
-  // 1. So sánh Facebook Post ID (chính xác tuyệt đối)
-  const postIdA = extractFacebookPostId(a.postUrl) || (a.id.startsWith('fb_') && !a.id.startsWith('fb_cmt_') ? a.id.replace('fb_', '') : null)
-  const postIdB = extractFacebookPostId(b.postUrl) || (b.id.startsWith('fb_') && !b.id.startsWith('fb_cmt_') ? b.id.replace('fb_', '') : null)
-  if (postIdA && postIdB && postIdA.toLowerCase() === postIdB.toLowerCase()) {
-    return true
-  }
+  const isCmtA = isCommentLeadRecord(a)
+  const isCmtB = isCommentLeadRecord(b)
 
-  // 2. So sánh URL bài viết gốc đã chuẩn hóa
+  const postIdA =
+    extractFacebookPostId(a.postUrl) ||
+    (a.id.startsWith('fb_') && !isCmtA ? a.id.replace('fb_', '') : null)
+  const postIdB =
+    extractFacebookPostId(b.postUrl) ||
+    (b.id.startsWith('fb_') && !isCmtB ? b.id.replace('fb_', '') : null)
   const cleanUrlA = (a.postUrl || '').replace(/^https?:\/\//i, '').replace(/^(?:www|m|web)\./i, '').split('?')[0].split('#')[0].replace(/\/+$/, '')
   const cleanUrlB = (b.postUrl || '').replace(/^https?:\/\//i, '').replace(/^(?:www|m|web)\./i, '').split('?')[0].split('#')[0].replace(/\/+$/, '')
-  if (cleanUrlA && cleanUrlB && cleanUrlA === cleanUrlB && !cleanUrlA.endsWith('/groups')) {
+  const samePost = Boolean(
+    (postIdA && postIdB && postIdA.toLowerCase() === postIdB.toLowerCase()) ||
+    (cleanUrlA && cleanUrlB && cleanUrlA === cleanUrlB && !cleanUrlA.endsWith('/groups')),
+  )
+
+  // 1. CẢ HAI ĐỀU LÀ BÌNH LUẬN ỨNG VIÊN (fb_cmt_ / fb_page_cmt_):
+  // Nhiều ứng viên khác nhau có thể cùng bình luận dưới 1 bài HR / bài nhà mình!
+  // Chỉ coi là trùng khi CÙNG NGƯỜI bình luận trên cùng bài viết (hoặc cùng người + cùng nội dung trong nhóm).
+  if (isCmtA && isCmtB) {
+    if (samePost) {
+      return isSameAuthorIdentity(a, b)
+    }
+    if (!isSameAuthorIdentity(a, b)) return false
+    const coreA = normalizePostContentForDedup(a.content)
+    const coreB = normalizePostContentForDedup(b.content)
+    return Boolean(coreA.length >= 15 && coreA === coreB)
+  }
+
+  // 2. MỘT BÊN LÀ BÀI GỐC & MỘT BÊN LÀ BÌNH LUẬN:
+  // Không để comment lead của ứng viên làm trùng với bài HR gốc; chỉ coi là trùng nếu cùng bài VÀ cùng tác giả.
+  if (isCmtA !== isCmtB) {
+    return samePost && isSameAuthorIdentity(a, b)
+  }
+
+  // 3. CẢ HAI ĐỀU LÀ BÀI VIẾT GỐC TRONG CÙNG MỘT NHÓM: TUYỆT ĐỐI KHÔNG TRÙNG 1 BÀI VIẾT
+  if (samePost) {
     return true
   }
 
-  // 3. Nếu một bên là bài viết gốc và một bên là bình luận của bài viết đó trong nhóm -> TRÙNG (bài gốc đã tổng hợp cmt)
-  const isCmtA = a.id.startsWith('fb_cmt_') || a.content.includes('[Ứng viên bình luận xin việc]')
-  const isCmtB = b.id.startsWith('fb_cmt_') || b.content.includes('[Ứng viên bình luận xin việc]')
-  if (isCmtA !== isCmtB) {
-    if (postIdA && postIdB && postIdA.toLowerCase() === postIdB.toLowerCase()) return true
-    if (cleanUrlA && cleanUrlB && cleanUrlA === cleanUrlB && !cleanUrlA.endsWith('/groups')) return true
-  }
-
-  // 4. Nếu cả hai đều là bình luận trong cùng nhóm: trùng nếu cùng bài viết VÀ cùng người bình luận
-  if (isCmtA && isCmtB) {
-    const authA = normalizeAuthorName(a.authorName)
-    const authB = normalizeAuthorName(b.authorName)
-    const samePost = (postIdA && postIdB && postIdA.toLowerCase() === postIdB.toLowerCase()) || (cleanUrlA && cleanUrlB && cleanUrlA === cleanUrlB)
-    if (samePost && authA && authB && authA === authB) return true
-  }
-
-  // 5. So sánh nội dung cốt lõi & tác giả trong cùng một nhóm
+  // 4. So sánh nội dung cốt lõi & tác giả trong cùng một nhóm
   const coreA = normalizePostContentForDedup(getCoreContent(a.content))
   const coreB = normalizePostContentForDedup(getCoreContent(b.content))
 

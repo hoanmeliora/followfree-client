@@ -1,6 +1,6 @@
 import { BrowserContext, Page, Locator } from 'playwright'
 import { createHash } from 'crypto'
-import { StoreService, ScannerConfig, ScrapedLead, isSameLead } from '../store.service'
+import { StoreService, ScannerConfig, ScrapedLead, isSameLead, normalizeFacebookProfileLink } from '../store.service'
 import { Ipv6Service } from '../ipv6.service'
 import { LocalProxyService } from '../local-proxy.service'
 import { humanClick, humanClickPoint, humanMoveTo, randomInt } from '../messenger/human-browser.utils'
@@ -1497,6 +1497,113 @@ export function isHrRecruitmentPostCandidateForComments(params: {
   return RECRUITMENT_POST_SIGNAL_PATTERN.test(normContent)
 }
 
+export const MAX_HR_COMMENT_INSPECT_AGE_DAYS = 2
+
+export interface OwnAccountIdentities {
+  names: Set<string>
+  uids: Set<string>
+}
+
+function normalizeIdentityName(raw?: string): string {
+  return normalizeText(raw || '')
+    .replace(/^[💬📌]\s*/gu, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Builds a fast lookup structure of our own Facebook account names and numeric UIDs
+ * so we never save or DM our own accounts, while still inspecting comments under our own posts.
+ */
+export function buildOwnAccountIdentities(
+  accounts: readonly { username?: string; displayName?: string }[],
+): OwnAccountIdentities {
+  const names = new Set<string>()
+  const uids = new Set<string>()
+  for (const acc of accounts) {
+    const normDisplay = normalizeIdentityName(acc.displayName)
+    if (normDisplay.length >= 3) names.add(normDisplay)
+
+    const rawUser = (acc.username || '').trim()
+    if (/^\d{8,}$/.test(rawUser)) {
+      uids.add(rawUser)
+    } else if (rawUser && !rawUser.includes('@')) {
+      const normUser = normalizeIdentityName(rawUser)
+      if (normUser.length >= 3) names.add(normUser)
+    }
+  }
+  return { names, uids }
+}
+
+/**
+ * Returns true if the given post/comment author matches one of our own managed accounts.
+ */
+export function isOwnAccountAuthor(
+  authorName: string | undefined,
+  authorUrl: string | undefined,
+  own: OwnAccountIdentities,
+): boolean {
+  if (own.names.size === 0 && own.uids.size === 0) return false
+  const normName = normalizeIdentityName(authorName)
+  if (normName && own.names.has(normName)) return true
+
+  const canonicalUrl = normalizeFacebookProfileLink(authorUrl)
+  if (canonicalUrl) {
+    const idMatch = canonicalUrl.match(/[?&]id=(\d{8,})/i)
+    if (idMatch && own.uids.has(idMatch[1])) return true
+  }
+  return false
+}
+
+/**
+ * Detects whether a group post was published by our own team (either matching one of our
+ * managed accounts or containing our own recruitment contact phone such as 0888928522,
+ * which also catches posts published by our satellite Pro5 Pages).
+ */
+export function isOwnRecruitmentPost(params: {
+  authorName?: string
+  authorUrl?: string
+  content?: string
+  ownIdentities: OwnAccountIdentities
+  ownPhones?: readonly string[]
+}): boolean {
+  if (isOwnAccountAuthor(params.authorName, params.authorUrl, params.ownIdentities)) {
+    return true
+  }
+  if (params.content && params.ownPhones && params.ownPhones.length > 0) {
+    const digitsOnly = params.content.replace(/\D/g, '')
+    for (const phone of params.ownPhones) {
+      const cleanPhone = phone.replace(/\D/g, '')
+      if (cleanPhone.length >= 9 && digitsOnly.includes(cleanPhone)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Builds the stored lead text for a candidate who commented under an HR or own post,
+ * preserving a concise snippet of the original post so AI crafts a context-aware first DM.
+ */
+export function buildCommentLeadContent(params: {
+  commentText: string
+  postUrl: string
+  postContent?: string
+  isOwnPost?: boolean
+}): string {
+  const badge = params.isOwnPost ? '[Ứng viên bình luận bài nhà mình]' : '[Ứng viên bình luận xin việc]'
+  const snippet = (params.postContent || '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*(?:xem thêm|see more)\s*$/i, '')
+    .trim()
+    .slice(0, 140)
+  const contextLine = snippet ? `\n📋 Ngữ cảnh bài gốc: "${snippet}"` : ''
+  const sourceLabel = params.isOwnPost ? '📌 Bài viết nhà mình' : '📌 Bài viết gốc của HR'
+  return `${badge}: "${params.commentText}"${contextLine}\n\n${sourceLabel}: ${params.postUrl}`
+}
+
 /**
  * Decides whether the scanner should open/inspect comments on a rejected feed post
  * to harvest genuine job-seeker comments.
@@ -1505,7 +1612,9 @@ export function isHrRecruitmentPostCandidateForComments(params: {
  * - Never opens comments on candidate job-seeker posts (those comments are rival HRs).
  * - Never opens comments on spam, seller, room-rental, transport, or excluded-keyword posts.
  * - Never opens comments when the post has zero comments and no comment-view trigger.
- * - Never opens comments on stale posts (> maxAgeDays) or previously scanned posts >= 24h old.
+ * - Caps comment inspection strictly to <= 2 days old (`MAX_HR_COMMENT_INSPECT_AGE_DAYS`).
+ * - Previously scanned rival HR posts are re-checked ONLY while < 24h (`ageDays === 0`);
+ *   our own recruitment posts (`isOwnPost: true`) are re-checked for up to 2 days.
  */
 export function shouldInspectHrPostComments(params: {
   scanCommentsEnabled: boolean
@@ -1519,17 +1628,31 @@ export function shouldInspectHrPostComments(params: {
   commentCount: number
   hasCommentTrigger: boolean
   visibleCommentCount: number
+  isOwnPost?: boolean
+  maxCommentInspectAgeDays?: number
 }): boolean {
   if (!params.scanCommentsEnabled) return false
-  if (params.postMatchedAsCandidate) return false
+  if (params.postMatchedAsCandidate && !params.isOwnPost) return false
 
   const hasAnyComments =
     params.commentCount > 0 || params.hasCommentTrigger || params.visibleCommentCount > 0
   if (!hasAnyComments) return false
 
+  const commentAgeCap = Math.min(
+    Math.max(1, params.maxAgeDays),
+    Math.max(1, params.maxCommentInspectAgeDays ?? MAX_HR_COMMENT_INSPECT_AGE_DAYS),
+  )
+
+  if (params.isOwnPost) {
+    if (params.isPreviouslyScanned) {
+      return params.ageDays !== null && params.ageDays <= commentAgeCap
+    }
+    return params.ageDays === null || params.ageDays <= commentAgeCap
+  }
+
   if (params.isPreviouslyScanned) {
     if (params.ageDays !== 0) return false
-  } else if (params.ageDays !== null && params.ageDays > params.maxAgeDays) {
+  } else if (params.ageDays !== null && params.ageDays > commentAgeCap) {
     return false
   }
 
@@ -1683,6 +1806,7 @@ export class ScannerService {
     const intervalMinutes = Math.max(MIN_INTERVAL_MINUTES, Math.floor(Number(input.intervalMinutes) || 1))
     const maxPostAgeDays = Math.max(1, Math.min(30, Math.floor(Number(input.maxPostAgeDays) || 3)))
     const maxPostLength = Math.max(0, Math.floor(Number(input.maxPostLength) || 0))
+    const currentConfig = this.store.getScannerConfig()
     this.store.updateScannerConfig({
       industryMode: input.industryMode ?? 'RECRUITMENT',
       groupSourceMode,
@@ -1694,7 +1818,7 @@ export class ScannerService {
       commentKeywords,
       excludeKeywords,
       autoFilterSpam: input.autoFilterSpam ?? true,
-      scanComments: input.scanComments ?? false,
+      scanComments: input.scanComments ?? currentConfig.scanComments ?? true,
       scanCompetitorPages: input.scanCompetitorPages ?? false,
       competitorPageKeywords,
       maxPostAgeDays,
@@ -2684,6 +2808,17 @@ export class ScannerService {
     const newlyScannedIds: string[] = []
     const inspectedCommentPostKeys = new Set<string>()
     const MAX_HR_COMMENT_EXPANSIONS_PER_ROUND = 3
+    const ownIdentities = buildOwnAccountIdentities([
+      ...this.store.getAccounts(),
+      ...this.store.getAiAccounts(),
+    ])
+    const ownPhones: string[] = Array.from(
+      new Set(
+        (this.store.getAiConfig().jobs || [])
+          .map((j) => (j.contactInfo || '').replace(/\D/g, ''))
+          .filter((p) => p.length >= 9),
+      ),
+    )
 
     const defaultCandidateCommentKws = config.industryMode === 'SPA_BEAUTY' ? [
       'gia sao', 'giá sao', 'xin gia', 'xin giá', 'ib gia', 'ib giá', 'inbox gia', 'inbox giá',
@@ -2728,6 +2863,7 @@ export class ScannerService {
         evalResult: EvaluationResult,
         isPreviouslyScanned: boolean,
         ageDays: number | null,
+        isOwnPost: boolean,
       ): Promise<Array<{ authorName: string; authorUrl?: string; content: string; matchedKeywords: string[] }>> => {
         if (
           !shouldInspectHrPostComments({
@@ -2742,6 +2878,7 @@ export class ScannerService {
             commentCount: post.commentCount ?? 0,
             hasCommentTrigger: Boolean(post.hasCommentTrigger),
             visibleCommentCount: post.comments?.length ?? 0,
+            isOwnPost,
           })
         ) {
           return []
@@ -2756,17 +2893,19 @@ export class ScannerService {
           (expectedCount > 0 && visibleCount < expectedCount),
         )
 
+        const underRoundQuota = isOwnPost || hrCommentExpansionsThisRound < MAX_HR_COMMENT_EXPANSIONS_PER_ROUND
         if (
           needsClickExpansion &&
           !inspectedCommentPostKeys.has(cleanUrl) &&
-          hrCommentExpansionsThisRound < MAX_HR_COMMENT_EXPANSIONS_PER_ROUND &&
+          underRoundQuota &&
           this.isRunning() &&
           !page.isClosed()
         ) {
           inspectedCommentPostKeys.add(cleanUrl)
-          hrCommentExpansionsThisRound++
+          if (!isOwnPost) hrCommentExpansionsThisRound++
           const countHint = post.commentCount && post.commentCount > 0 ? ` (${post.commentCount} bình luận)` : ''
-          this.log(`💬 [Bài HR có bình luận] "${post.authorName}"${countHint} -> bấm xem bình luận tìm ứng viên...`)
+          const postTag = isOwnPost ? 'Bài nhà mình có bình luận' : 'Bài HR có bình luận'
+          this.log(`💬 [${postTag}] "${post.authorName}"${countHint} -> bấm xem bình luận tìm ứng viên...`)
 
           const expandedComments = await this.inspectCommentsForHrPost(page, post)
           for (const expanded of expandedComments) {
@@ -2784,6 +2923,9 @@ export class ScannerService {
 
         const matchedCandidates: Array<{ authorName: string; authorUrl?: string; content: string; matchedKeywords: string[] }> = []
         for (const cmt of mergedRawComments) {
+          // Tuyệt đối không lưu bình luận của chính các nick nhà mình làm ứng viên
+          if (isOwnAccountAuthor(cmt.authorName, cmt.authorUrl, ownIdentities)) continue
+
           const evalCmt = evaluateCandidateComment(cmt.content, cmt.authorName, commentFilterKws, config.industryMode)
           if (evalCmt.matched && evalCmt.matchedKeywords.length > 0) {
             if (
@@ -2822,8 +2964,9 @@ export class ScannerService {
           const cleanUrl = normalizePostUrl(post.postUrl)
 
           // 1. NẾU BÀI NÀY ĐÃ TỪNG ĐƯỢC BẮT HOẶC ĐÃ QUÉT QUA Ở CÁC LƯỢT TRƯỚC:
-          // - Bài HR đăng < 24h (ageDays === 0) khi bật quét bình luận và có bình luận: bấm xem bình luận để bóc thêm ứng viên MỚI (tuyệt đối không quét lại bài HR sau 24h).
-          // - Mọi bài khác hoặc đã quá 24h: bỏ qua ngay lập tức.
+          // - Bài nhà mình đăng (<= 2 ngày): tiếp tục bấm xem bình luận mới để không sót khách chính chủ.
+          // - Bài HR đối thủ đăng < 24h (ageDays === 0): bấm xem bình luận để bóc thêm ứng viên MỚI (quá 24h không quét lại).
+          // - Mọi bài khác: bỏ qua ngay lập tức.
           const tempLead: ScrapedLead = {
             id,
             authorName: post.authorName,
@@ -2833,15 +2976,27 @@ export class ScannerService {
             status: 'new',
             matchedKeywords: [],
           }
-          const isAlreadyInLeads = existingLeads.some(l => isSameLead(l, tempLead))
+          const isAlreadyInLeads = existingLeads.some((l) => !l.id.startsWith('fb_cmt_') && isSameLead(l, tempLead))
           const isPreviouslyScanned = Boolean((postId && scannedPostIds.has(postId)) || isAlreadyInLeads)
           const ageDays = parsePostAgeDays(post.postTimeText)
+          const isOwnPost = isOwnRecruitmentPost({
+            authorName: post.authorName,
+            authorUrl: post.authorUrl,
+            content: post.content,
+            ownIdentities,
+            ownPhones,
+          })
 
           if (isPreviouslyScanned) {
             let addedFreshCommentLeads = 0
-            if (ageDays === 0 && scanCommentsEnabled) {
+            const eligibleForCommentRecheck =
+              scanCommentsEnabled &&
+              (ageDays === 0 || (isOwnPost && ageDays !== null && ageDays <= MAX_HR_COMMENT_INSPECT_AGE_DAYS))
+
+            if (eligibleForCommentRecheck) {
               const prevEval = evaluatePostMatch(post.content, config, post.authorName, groupName)
-              if (
+              const canRecheck =
+                isOwnPost ||
                 shouldRescanHrPostComments({
                   isPreviouslyScanned: true,
                   ageDays,
@@ -2849,8 +3004,15 @@ export class ScannerService {
                   postMatchedAsCandidate: prevEval.matched,
                   rejectReason: prevEval.rejectReason,
                 })
-              ) {
-                const postCandidateComments = await harvestCandidateCommentsForHrPost(post, cleanUrl, prevEval, true, ageDays)
+              if (canRecheck) {
+                const postCandidateComments = await harvestCandidateCommentsForHrPost(
+                  post,
+                  cleanUrl,
+                  prevEval,
+                  true,
+                  ageDays,
+                  isOwnPost,
+                )
                 for (const cmt of postCandidateComments) {
                   const cmtLeadId = `fb_cmt_${createHash('sha1').update(`${cleanUrl}_${cmt.authorName}_${cmt.content}`).digest('hex').slice(0, 16)}`
                   const cmtLead: ScrapedLead = {
@@ -2858,10 +3020,18 @@ export class ScannerService {
                     groupName,
                     authorName: `💬 ${cmt.authorName}`,
                     authorUrl: cmt.authorUrl || undefined,
-                    content: `[Ứng viên bình luận xin việc]: "${cmt.content}"\n\n📌 Bài viết gốc của HR: ${post.postUrl}`,
+                    content: buildCommentLeadContent({
+                      commentText: cmt.content,
+                      postUrl: post.postUrl,
+                      postContent: post.content,
+                      isOwnPost,
+                    }),
                     postUrl: post.postUrl,
                     postTimeText: post.postTimeText,
-                    matchedKeywords: ['Ứng viên bình luận xin việc', ...cmt.matchedKeywords],
+                    matchedKeywords: [
+                      isOwnPost ? 'Ứng viên bình luận bài nhà mình' : 'Ứng viên bình luận xin việc',
+                      ...cmt.matchedKeywords,
+                    ],
                     timestamp: Date.now(),
                     status: 'new',
                   }
@@ -2870,7 +3040,8 @@ export class ScannerService {
                     newLeads.push(cmtLead)
                     addedFreshCommentLeads++
                     this.pushEvent('scanner:new_lead', cmtLead)
-                    this.log(`🎯 [Bắt thêm ứng viên cmt mới trên bài HR <24h]: "${cmt.authorName}" - "${cmt.content.slice(0, 50)}"`)
+                    const label = isOwnPost ? 'bài nhà mình ≤2 ngày' : 'bài HR <24h'
+                    this.log(`🎯 [Bắt thêm ứng viên cmt mới trên ${label}]: "${cmt.authorName}" - "${cmt.content.slice(0, 50)}"`)
                   }
                 }
               }
@@ -2929,9 +3100,9 @@ export class ScannerService {
 
           const evalResult = evaluatePostMatch(post.content, config, post.authorName, groupName)
 
-          // NẾU BÀI VIẾT KHỚP (ĐÃ LỌC SẠCH HR & KHÔNG QUÁ SỐ TỪ QUY ĐỊNH):
+          // NẾU BÀI VIẾT KHỚP (VÀ KHÔNG PHẢI BÀI NHÀ MÌNH ĐĂNG):
           // Lưu bài viết của chính ứng viên (KHÔNG bấm xem bình luận vì dưới bài ứng viên chủ yếu là HR đối thủ vào mời việc!)
-          if (evalResult.matched) {
+          if (evalResult.matched && !isOwnPost) {
             const finalContent = post.content.slice(0, 2000)
             const allKeywords = [...evalResult.matchedKeywords]
 
@@ -2955,11 +3126,19 @@ export class ScannerService {
               this.log(`🎯 Khách mới: ${lead.authorName} (${evalResult.matchedKeywords.join(', ')})`)
             }
           } else {
-            // NẾU BÀI VIẾT LÀ BÀI TUYỂN DỤNG CỦA HR VÀ CÓ BÌNH LUẬN:
-            // KHÔNG bấm "Xem thêm" bài HR — chỉ bấm xem bình luận để tìm ứng viên xin việc bên dưới!
-            const postCandidateComments = await harvestCandidateCommentsForHrPost(post, cleanUrl, evalResult, false, ageDays)
+            // NẾU BÀI VIẾT LÀ BÀI NHÀ MÌNH ĐĂNG HOẶC BÀI TUYỂN DỤNG CỦA HR VÀ CÓ BÌNH LUẬN (<= 2 ngày):
+            // KHÔNG bấm "Xem thêm" — chỉ bấm xem bình luận để tìm ứng viên xin việc bên dưới!
+            const postCandidateComments = await harvestCandidateCommentsForHrPost(
+              post,
+              cleanUrl,
+              evalResult,
+              false,
+              ageDays,
+              isOwnPost,
+            )
             if (postCandidateComments.length > 0) {
-              this.log(`🛡️ [Bỏ qua bài HR] "${post.authorName}": ${evalResult.rejectReason || 'Bài tuyển dụng'}. Giữ lại ${postCandidateComments.length} ứng viên cmt xin việc bên dưới.`)
+              const logPrefix = isOwnPost ? '🏠 [Bài nhà mình]' : '🛡️ [Bỏ qua bài HR]'
+              this.log(`${logPrefix} "${post.authorName}": giữ lại ${postCandidateComments.length} ứng viên cmt xin việc bên dưới.`)
               for (const cmt of postCandidateComments) {
                 const cmtLeadId = `fb_cmt_${createHash('sha1').update(`${cleanUrl}_${cmt.authorName}_${cmt.content}`).digest('hex').slice(0, 16)}`
                 const cmtLead: ScrapedLead = {
@@ -2967,10 +3146,18 @@ export class ScannerService {
                   groupName,
                   authorName: `💬 ${cmt.authorName}`,
                   authorUrl: cmt.authorUrl || undefined,
-                  content: `[Ứng viên bình luận xin việc]: "${cmt.content}"\n\n📌 Bài viết gốc của HR: ${post.postUrl}`,
+                  content: buildCommentLeadContent({
+                    commentText: cmt.content,
+                    postUrl: post.postUrl,
+                    postContent: post.content,
+                    isOwnPost,
+                  }),
                   postUrl: post.postUrl,
                   postTimeText: post.postTimeText,
-                  matchedKeywords: ['Ứng viên bình luận xin việc', ...cmt.matchedKeywords],
+                  matchedKeywords: [
+                    isOwnPost ? 'Ứng viên bình luận bài nhà mình' : 'Ứng viên bình luận xin việc',
+                    ...cmt.matchedKeywords,
+                  ],
                   timestamp: Date.now(),
                   status: 'new',
                 }
@@ -2978,9 +3165,12 @@ export class ScannerService {
                   existingLeads.unshift(cmtLead)
                   newLeads.push(cmtLead)
                   this.pushEvent('scanner:new_lead', cmtLead)
-                  this.log(`🎯 [Bắt ứng viên từ cmt bài HR]: "${cmt.authorName}" - "${cmt.content.slice(0, 50)}"`)
+                  const tag = isOwnPost ? 'Bắt ứng viên từ cmt bài nhà mình' : 'Bắt ứng viên từ cmt bài HR'
+                  this.log(`🎯 [${tag}]: "${cmt.authorName}" - "${cmt.content.slice(0, 50)}"`)
                 }
               }
+            } else if (isOwnPost) {
+              this.log(`🏠 [Bài nhà mình] "${post.authorName}": chưa có bình luận ứng viên mới.`)
             } else if (isSellerOrSpamRejectReason(evalResult.rejectReason)) {
               this.log(`🛡️ [Né bài bán hàng/quảng cáo] "${post.authorName}": ${evalResult.rejectReason}`)
             } else if (evalResult.rejectReason) {
@@ -2994,56 +3184,58 @@ export class ScannerService {
       return false
     }
 
-    // Đọc lứa bài đầu tiên trên màn hình — nếu cả đầu nhóm đã toàn bài cũ quá maxAgeDays -> bỏ qua nhóm ngay!
-    const stopImmediately = await collect()
+    try {
+      // Đọc lứa bài đầu tiên trên màn hình — nếu cả đầu nhóm đã toàn bài cũ quá maxAgeDays -> bỏ qua nhóm ngay!
+      const stopImmediately = await collect()
 
-    let stalledRounds = 0
-    const MAX_ROUNDS = 80
+      let stalledRounds = 0
+      const MAX_ROUNDS = 80
 
-    for (let round = 0; !stopImmediately && round < MAX_ROUNDS && collected.size < TARGET_POSTS_PER_GROUP; round++) {
-      if (!this.isRunning() || page.isClosed()) break
+      for (let round = 0; !stopImmediately && round < MAX_ROUNDS && collected.size < TARGET_POSTS_PER_GROUP; round++) {
+        if (!this.isRunning() || page.isClosed()) break
 
-      // 0. Nếu người dùng vừa chạm/lăn chuột/thao tác vào màn hình -> Tạm dừng 30s để người dùng xem
-      await this.checkUserPause(page)
-      if (!this.isRunning() || page.isClosed()) break
-
-      const sizeBefore = collected.size
-      // Cuộn tự nhiên bằng nhiều cú lăn chuột nhỏ giống người thật lướt bảng tin
-      const scrollAmount = randomBetween(760, 1140)
-      await this.humanWheelScroll(page, scrollAmount)
-
-      // Nhịp nghỉ tự nhiên giữa các lần lướt (thỉnh thoảng dừng lâu hơn như đang liếc đọc bài)
-      const pauseMs = Math.random() < 0.18
-        ? randomBetween(2100, 3400)
-        : randomBetween(1050, 1950)
-      await sleep(pauseMs)
-
-      await this.checkUserPause(page)
-
-      const reachedOld = await collect()
-      if (reachedOld) {
-        break
-      }
-
-      stalledRounds = collected.size > sizeBefore ? 0 : stalledRounds + 1
-
-      // Nếu Facebook tải chậm làm nghẽn lượt bóc bài: tiếp tục lăn chuột sâu hơn
-      if (stalledRounds >= 3 && stalledRounds < 6) {
+        // 0. Nếu người dùng vừa chạm/lăn chuột/thao tác vào màn hình -> Tạm dừng 30s để người dùng xem
         await this.checkUserPause(page)
-        await this.humanWheelScroll(page, randomBetween(1600, 2300))
-        await sleep(randomBetween(1300, 2100))
-      }
+        if (!this.isRunning() || page.isClosed()) break
 
-      // Ngưỡng dừng cuộn: Nếu nhóm mới bóc được ít bài (< 25 bài), kiên nhẫn thử đến 10 lần cuộn
-      const maxStalledLimit = collected.size < 25 ? 10 : 6
-      if (stalledRounds >= maxStalledLimit) {
-        this.log(`[Debug] Đã cuộn hết bảng tin nhóm hoặc không có thêm bài mới sau ${maxStalledLimit} lần cuộn, hoàn thành nhóm.`)
-        break
-      }
-    }
+        const sizeBefore = collected.size
+        // Cuộn tự nhiên bằng nhiều cú lăn chuột nhỏ giống người thật lướt bảng tin
+        const scrollAmount = randomBetween(760, 1140)
+        await this.humanWheelScroll(page, scrollAmount)
 
-    if (newlyScannedIds.length > 0) {
-      this.store.addScannedPostIds(newlyScannedIds)
+        // Nhịp nghỉ tự nhiên giữa các lần lướt (thỉnh thoảng dừng lâu hơn như đang liếc đọc bài)
+        const pauseMs = Math.random() < 0.18
+          ? randomBetween(2100, 3400)
+          : randomBetween(1050, 1950)
+        await sleep(pauseMs)
+
+        await this.checkUserPause(page)
+
+        const reachedOld = await collect()
+        if (reachedOld) {
+          break
+        }
+
+        stalledRounds = collected.size > sizeBefore ? 0 : stalledRounds + 1
+
+        // Nếu Facebook tải chậm làm nghẽn lượt bóc bài: tiếp tục lăn chuột sâu hơn
+        if (stalledRounds >= 3 && stalledRounds < 6) {
+          await this.checkUserPause(page)
+          await this.humanWheelScroll(page, randomBetween(1600, 2300))
+          await sleep(randomBetween(1300, 2100))
+        }
+
+        // Ngưỡng dừng cuộn: Nếu nhóm mới bóc được ít bài (< 25 bài), kiên nhẫn thử đến 10 lần cuộn
+        const maxStalledLimit = collected.size < 25 ? 10 : 6
+        if (stalledRounds >= maxStalledLimit) {
+          this.log(`[Debug] Đã cuộn hết bảng tin nhóm hoặc không có thêm bài mới sau ${maxStalledLimit} lần cuộn, hoàn thành nhóm.`)
+          break
+        }
+      }
+    } finally {
+      if (newlyScannedIds.length > 0) {
+        this.store.addScannedPostIds(newlyScannedIds)
+      }
     }
 
     this.log(`📄 ${groupName || groupUrl}: đọc ${collected.size} bài, ${newLeads.length} khách tiềm năng phù hợp`)
