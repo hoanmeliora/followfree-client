@@ -22,6 +22,11 @@ export interface LearnedInsightItem {
   rule: string
 }
 
+export interface InlineImageAttachment {
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp'
+  base64: string
+}
+
 /**
  * Validates an AI self-learned coaching rule so AI only evolves consultation tactics,
  * candidate psychology, and tone — never memorizing volatile salary/bonus figures,
@@ -211,12 +216,24 @@ export class AiService {
     model: string,
     systemInstruction: string,
     userPrompt: string,
-    maxTokens: number
+    maxTokens: number,
+    images?: InlineImageAttachment[]
   ): Promise<{ ok: boolean; text?: string; status?: number; error?: string }> {
     const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
     // Thinking models consume output budget on reasoning, so keep a generous ceiling.
     const outputBudget = Math.max(maxTokens * 4, 1024)
+    const userParts: Array<Record<string, unknown>> = [{ text: userPrompt }]
+    if (images && images.length > 0) {
+      for (const img of images.slice(0, 2)) {
+        userParts.push({
+          inline_data: {
+            mime_type: img.mimeType,
+            data: img.base64,
+          },
+        })
+      }
+    }
 
     let lastError = 'Lỗi kết nối Gemini API'
     let lastStatus: number | undefined
@@ -226,10 +243,10 @@ export class AiService {
           endpoint,
           {
             systemInstruction: { parts: [{ text: systemInstruction }] },
-            contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+            contents: [{ role: 'user', parts: userParts }],
             generationConfig: { temperature: 0.7, maxOutputTokens: outputBudget },
           },
-          { timeout: 30000 }
+          { timeout: images && images.length > 0 ? 45000 : 30000 }
         )
         const parts: any[] = res.data?.candidates?.[0]?.content?.parts ?? []
         const text = parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('').trim()
@@ -254,12 +271,13 @@ export class AiService {
     requestedModel: string,
     systemInstruction: string,
     userPrompt: string,
-    maxTokens: number
+    maxTokens: number,
+    images?: InlineImageAttachment[]
   ): Promise<{ success: boolean; text?: string; usedModel?: string; quotaExhausted?: boolean; error?: string }> {
     const cacheKey = `${apiKey}|${requestedModel}`
     const primary = this.resolvedGeminiModels.get(cacheKey) || requestedModel
 
-    const first = await this.callGeminiOnce(apiKey, primary, systemInstruction, userPrompt, maxTokens)
+    const first = await this.callGeminiOnce(apiKey, primary, systemInstruction, userPrompt, maxTokens, images)
     if (first.ok && first.text) return { success: true, text: first.text, usedModel: primary }
 
     if (AiService.isQuotaError(first.status, first.error)) {
@@ -280,7 +298,7 @@ export class AiService {
     }
 
     for (const candidate of candidates) {
-      const attempt = await this.callGeminiOnce(apiKey, candidate, systemInstruction, userPrompt, maxTokens)
+      const attempt = await this.callGeminiOnce(apiKey, candidate, systemInstruction, userPrompt, maxTokens, images)
       if (attempt.ok && attempt.text) {
         this.resolvedGeminiModels.set(cacheKey, candidate)
         console.warn(`[AI] Model "${primary}" không khả dụng, tự chuyển sang "${candidate}"`)
@@ -400,7 +418,8 @@ export class AiService {
     config: AiConfig,
     systemInstruction: string,
     userPrompt: string,
-    maxTokens = 250
+    maxTokens = 250,
+    images?: InlineImageAttachment[]
   ): Promise<{ success: boolean; text?: string; usedModel?: string; quotaExhausted?: boolean; error?: string }> {
     const provider = config.provider || 'gemini'
     const model = (config.modelName || '').trim()
@@ -422,7 +441,7 @@ export class AiService {
       let lastError = 'Lỗi kết nối Gemini API'
       let allQuota = true
       for (const candidateKey of keys) {
-        const result = await this.callGeminiWithFallback(candidateKey, geminiModel, systemInstruction, userPrompt, maxTokens)
+        const result = await this.callGeminiWithFallback(candidateKey, geminiModel, systemInstruction, userPrompt, maxTokens, images)
         if (result.success && result.text) {
           return {
             success: true,
@@ -479,13 +498,24 @@ export class AiService {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' }
         if (candidateKey) headers.Authorization = `Bearer ${candidateKey}`
 
+        const userContent: unknown =
+          images && images.length > 0
+            ? [
+                { type: 'text', text: userPrompt },
+                ...images.slice(0, 2).map((img) => ({
+                  type: 'image_url',
+                  image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+                })),
+              ]
+            : userPrompt
+
         const res = await axios.post(
           `${baseUrl}/chat/completions`,
           {
             model: chatModel,
             messages: [
               { role: 'system', content: systemInstruction },
-              { role: 'user', content: userPrompt },
+              { role: 'user', content: userContent },
             ],
             temperature: 0.7,
             max_tokens: maxTokens,
@@ -717,7 +747,10 @@ Trả về duy nhất JSON hợp lệ theo schema: {"risk":"low|medium|high","su
     if (introOnly) {
       const systemInstruction = `Bạn là một bạn NỮ nhân viên tuyển dụng trẻ (21–28 tuổi, giọng miền Bắc thân thiện, nhẹ nhàng, khéo léo) đang cầm điện thoại nhắn tin mở lời tự nhiên trên Messenger cho ứng viên "${cleanName}".
 Nhiệm vụ gồm 3 bước:
-1. Thẩm định xem "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM thật sự hay không (loại trừ HR tuyển dụng, cò việc làm, bán hàng, cho vay, quảng cáo, tin rác).
+1. Thẩm định xem "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM PHÙ HỢP VỚI CÁC CÔNG TY TRONG KHU CÔNG NGHIỆP (KCN) hay không:
+   - PHẠM VI TUYỂN DỤNG: Bên mình CHỈ tuyển dụng cho các CÔNG TY / NHÀ MÁY TRONG KHU CÔNG NGHIỆP (cả khối công nhân sản xuất trực tiếp lẫn khối quản lý, kỹ thuật, kho, QC, y tế, an ninh, trợ lý, văn phòng bên trong nhà máy KCN).
+   - LOẠI NGAY ("isJobSeeker": false): HR tuyển dụng, cò việc làm, bán hàng, cho vay, quảng cáo, tin rác; VÀ các bài nói rõ CHỈ tìm việc NGOÀI KCN không vào nhà máy (phục vụ quán ăn/cafe/trà sữa/karaoke/bida, rửa bát, phụ bếp, bán hàng shop quần áo, thu ngân tạp hóa, shipper/tài xế chạy ngoài, thợ hồ/thợ xây/sơn nước, giúp việc/trông trẻ, gia sư, spa/nail/cắt tóc, làm online/CTV tại nhà, hoặc học sinh dưới 18 tuổi tìm việc làm thêm ca tối).
+   - GIỮ LẠI ("isJobSeeker": true): Người đăng tìm việc chung chung ("cần tìm việc làm", "lao động phổ thông", "tìm việc có chỗ ở / bao ăn ở", "nam/nữ sinh năm... tìm việc") HOẶC tìm việc công ty/nhà máy/KCN (công nhân, điện tử, bao bì, cơ khí, kho, QC, tổ trưởng, ca trưởng, trợ lý, văn phòng KCN...).
 2. Xác định xưng hô tự nhiên nhất dựa theo tên và nội dung: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ giới tính). Luôn xưng "em".
 3. Nếu "isJobSeeker": true, hãy viết MỘT tin nhắn mở lời cá nhân hóa thật tự nhiên như một bạn nữ nhân sự nhắn thật trên điện thoại để gửi vào tin nhắn chờ Messenger:
    - Chiến lược khu vực cho ứng viên này: ${regionGuidance}
@@ -779,7 +812,7 @@ ${learnedText ? `- Kinh nghiệm đã tự học từ thực tế (áp dụng kh
 
     const systemInstruction = `Bạn là một bạn NỮ nhân viên tuyển dụng trẻ (21–28 tuổi, giọng miền Bắc thân thiện, nhẹ nhàng, khéo léo) đang nhắn tin mở lời trên Messenger cho ứng viên "${cleanName}".
 Nhiệm vụ gồm 3 bước:
-1. Kiểm tra xem tác giả "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM thật sự hay không (loại trừ HR tuyển dụng, cò việc làm, shop bán hàng, quảng cáo, tin rác).
+1. Kiểm tra xem tác giả "${cleanName}" với nội dung "${postContent}" có phải là NGƯỜI ĐANG TÌM VIỆC LÀM phù hợp với các CÔNG TY TRONG KHU CÔNG NGHIỆP (KCN) hay không (bên mình CHỈ tuyển cho các công ty/nhà máy trong KCN, cả công nhân sản xuất lẫn khối quản lý/chuyên môn/văn phòng nhà máy; loại trừ HR tuyển dụng, cò việc làm, shop bán hàng, quảng cáo, tin rác, và các bài chỉ tìm việc ngoài KCN như phục vụ quán/cafe/karaoke, phụ bếp, bán shop, shipper, phụ hồ/thợ xây, giúp việc, gia sư, spa/nail, làm online tại nhà, học sinh dưới 18 tuổi).
 2. Xác định xưng hô tự nhiên nhất: "anh" (nam), "chị" (nữ), hoặc "anh/chị" (chưa rõ). Luôn xưng "em".
 3. Nếu ĐÚNG là người tìm việc, hãy chọn 1 công việc khớp nhất trong danh sách (nếu bài đăng nhắc bằng cấp, ngoại ngữ hoặc vị trí quản lý/chuyên môn/văn phòng như Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh, Trợ lý... thì tuyệt đối KHÔNG gọi là làm công nhân; nếu là công nhân phổ thông thì ưu tiên các công việc [ƯU TIÊN] ở đầu danh sách nếu hợp, còn bài đăng có yêu cầu riêng thì chọn đúng cty khớp nhất) và viết 1 tin nhắn mở lời tự nhiên như bạn nữ nhắn điện thoại thật, ngắn gọn (18–36 từ), BẮT BUỘC chào trước rồi mới hỏi (vd "Em chào anh/chị..."), KHÔNG viết tắt cụt lủn ("lm", "kh", "ko", "dc"), KHÔNG lặp cùng 1 mẫu cho mọi người. ${regionGuidance} ${styleHint}, KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG ngoặc đơn giải thích dài, KHÔNG kèm SĐT/link, KHÔNG lặp 2 chữ "ạ" trong 1 câu, kết thúc bằng 1 câu hỏi nhẹ nhàng.${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}` +
       '\n\nCHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):\n{"isJobSeeker": true/false, "pronoun": "anh" | "chị" | "anh/chị", "reason": "lý do ngắn", "message": "nội dung tin nhắn nếu isJobSeeker=true, rỗng nếu false"}'
@@ -836,7 +869,8 @@ ${jobDatabaseText}
     recentMessages: Array<{ sender: 'them' | 'me'; text: string }>,
     config: AiConfig,
     faqItems: Array<{ question: string; answer: string }> = [],
-    learnedInsights: LearnedInsightItem[] = []
+    learnedInsights: LearnedInsightItem[] = [],
+    incomingImages: InlineImageAttachment[] = []
   ): Promise<{
     success: boolean
     canAnswer: boolean
@@ -844,6 +878,9 @@ ${jobDatabaseText}
     reason?: string
     detectedPhone?: string
     suggestedStage?: 'consulting' | 'interview' | 'rejected'
+    interviewDate?: string
+    interviewCompany?: string
+    silentOwnerEscalation?: boolean
     error?: string
   }> {
     const jobDatabaseText = this.buildJobDatabaseText(config)
@@ -851,14 +888,32 @@ ${jobDatabaseText}
       return { success: false, canAnswer: false, error: 'Chưa nạp danh sách công việc vào Trợ Lý AI.' }
     }
 
-    const todayLabel = getTodayVietnamDateLabel()
-    const learnedText = this.formatLearnedInsightsText(learnedInsights)
     const candidateIncomingText = recentMessages
       .filter((m) => m.sender === 'them')
       .map((m) => m.text)
       .join('\n')
     const detectedPhones = extractVietnamesePhones(candidateIncomingText)
     const detectedPhone = detectedPhones[detectedPhones.length - 1]
+
+    // Kiểm tra xem khối tin liên tiếp mới nhất của ứng viên có chứa ảnh/tệp đính kèm không
+    const trailingThemMsgs: string[] = []
+    for (let i = recentMessages.length - 1; i >= 0; i--) {
+      if (recentMessages[i].sender === 'them') trailingThemMsgs.unshift(recentMessages[i].text)
+      else break
+    }
+    const hasTrailingMedia = trailingThemMsgs.some((t) => t.includes('[Hình ảnh / Tệp đính kèm]'))
+    if (hasTrailingMedia && incomingImages.length === 0) {
+      return {
+        success: true,
+        canAnswer: false,
+        detectedPhone,
+        silentOwnerEscalation: true,
+        reason: 'Ứng viên vừa gửi ảnh/tệp nhưng AI không xem được -> chuyển Chủ xem và trả lời trực tiếp',
+      }
+    }
+
+    const todayLabel = getTodayVietnamDateLabel()
+    const learnedText = this.formatLearnedInsightsText(learnedInsights)
 
     const faqText = faqItems.length > 0
       ? faqItems.slice(0, 60).map((f, i) => `${i + 1}. Hỏi: ${f.question}\n   Đáp: ${f.answer}`).join('\n')
@@ -871,7 +926,9 @@ ${jobDatabaseText}
     const systemInstruction = `Bạn là một bạn NỮ chuyên gia tư vấn tuyển dụng Khu Công Nghiệp (21–28 tuổi, giọng miền Bắc nhẹ nhàng, khéo léo, kinh nghiệm nhiều năm tại KCN Đồng Văn Hà Nam — tư vấn cả công nhân sản xuất trực tiếp lẫn khối quản lý, chuyên môn, văn phòng DL-OF) đang cầm điện thoại nhắn Messenger trực tiếp với ứng viên "${candidateName}".
 
 NGUYÊN TẮC BẮT BUỘC:
-1. TRUNG THỰC 100% & KIỂM TRA HẠN CHÍNH SÁCH THƯỞNG:
+1. PHẠM VI TUYỂN DỤNG CHỈ TRONG KHU CÔNG NGHIỆP (KCN), TRUNG THỰC 100% & KIỂM TRA HẠN CHÍNH SÁCH THƯỞNG:
+   - CHỈ TUYỂN CHO CÁC CÔNG TY / NHÀ MÁY TRONG KHU CÔNG NGHIỆP (KCN Đồng Văn 1–4, Hà Nam — cả khối công nhân sản xuất DL lẫn khối quản lý, chuyên môn, văn phòng trong nhà máy KCN như Tổ trưởng, Ca trưởng, QC, Kho, Trợ lý, Kỹ thuật, Y tế, An ninh). TUYỆT ĐỐI KHÔNG nhận tuyển hay tự bịa việc ngoài KCN (phục vụ quán ăn, cafe, bán shop, shipper, lái xe ngoài, giúp việc, phụ hồ, spa/nail, làm online tại nhà...).
+   - Nếu ứng viên hỏi xin việc NGOÀI KCN -> KHÔNG làm phiền Chủ hỏi trên Telegram; hãy giải thích khéo rằng bên em chỉ chuyên tuyển cho các công ty nhà máy trong Khu công nghiệp (lương ổn định, bảo hiểm đầy đủ, nhiều cty có thưởng cao và KTX miễn phí) rồi hỏi nhẹ họ có muốn thử làm công ty trong KCN không. Nếu họ vẫn khăng khăng chỉ tìm việc ngoài KCN -> chúc họ sớm tìm được việc ưng ý một cách lịch sự và đặt "suggestedStage": "rejected".
    - Chỉ sử dụng thông tin có trong DANH SÁCH CÔNG VIỆC và KHO KIẾN THỨC FAQ. TUYỆT ĐỐI KHÔNG tự bịa mức lương, phụ cấp, tiền thưởng, lịch phỏng vấn, tuyến xe hay chế độ ngoài dữ liệu.
    - Luôn đối chiếu mốc thời gian áp dụng thưởng/ưu đãi trong danh sách với NGÀY HÔM NAY (${todayLabel}). Nếu ứng viên hỏi về gói thưởng đã QUÁ HẠN áp dụng so với ngày hôm nay -> TUYỆT ĐỐI không cam kết mức thưởng cũ, đặt "canAnswer": false và ghi rõ "reason" để Chủ cập nhật chính sách thưởng mới.
 
@@ -891,7 +948,7 @@ NGUYÊN TẮC BẮT BUỘC:
      * Nếu nói "để suy nghĩ / hỏi gia đình" -> tôn trọng, hỏi nhẹ xem còn lăn tăn nhất về chỗ ở, ca làm hay thu nhập để em giải đáp thêm cho dễ chọn.
      * Nếu ngại ca đêm -> chuyển mượt ngay sang 1 công ty hành chính tăng ca / làm ngồi phù hợp nhất có trong danh sách.
      * Nếu ứng viên nam trêu đùa / thả thính nhẹ (rủ đi ăn, đi cafe, khen xinh, hỏi có người yêu chưa, "yêu anh không") -> KHÔNG phũ gắt, KHÔNG hùa theo hứa hẹn tình cảm, KHÔNG làm phiền Chủ: hãy cười khéo từ chối duyên rồi đẩy ngay về công việc (vd: "Haha anh cứ trêu em, hôm nào anh xuống Đồng Văn đi làm nhận thưởng tháng đầu rồi khao em cốc trà sữa cũng chưa muộn nha. Mà anh đang muốn tìm công việc kiểu gì, có làm đứng được không ạ?"). Nếu đã lái khéo 1–2 lần rồi mà vẫn cố tình cù nhây thả thính, không nói gì đến công việc -> chốt ranh giới lịch sự ngắn gọn ("Dạ em chỉ hỗ trợ tìm việc làm ở Đồng Văn thôi anh ạ, lúc nào anh cần tìm việc thì nhắn em nhé.") và đặt "suggestedStage": "rejected". Nếu quấy rối thô tục, xúc phạm, chửi bậy -> không đôi co, đặt "canAnswer": false, "suggestedStage": "rejected", "reason": "Khách trêu quá đà / quấy rối không có nhu cầu tìm việc (nên bỏ qua hoặc đóng Topic)".
-   - Bước 4 (Chốt SĐT & Lịch phỏng vấn): Khi ứng viên đã tỏ ra ưng công ty vừa giới thiệu và chưa gửi SĐT -> khéo léo xin SĐT/Zalo và hỏi ngày đi phỏng vấn được để em đăng ký danh sách trước. Nếu ứng viên ĐÃ gửi SĐT hoặc chốt ngày đi phỏng vấn -> xác nhận lại giờ phỏng vấn theo danh sách, dặn mang theo CCCD gốc (và in CV mang theo nếu là vị trí quản lý/chuyên môn cần CV), và đặt "suggestedStage": "interview".
+   - Bước 4 (Chốt SĐT, Lịch phỏng vấn & Mở rộng giới thiệu): Khi ứng viên đã tỏ ra ưng công ty vừa giới thiệu và chưa gửi SĐT -> khéo léo xin SĐT/Zalo và hỏi ngày đi phỏng vấn được để em đăng ký danh sách trước. Nếu ứng viên ĐÃ gửi SĐT hoặc chốt ngày đi phỏng vấn -> xác nhận lại giờ phỏng vấn theo danh sách, dặn mang theo CCCD gốc (và in CV mang theo nếu là vị trí quản lý/chuyên môn cần CV), đặt "suggestedStage": "interview" và tính chính xác "interviewDate" (định dạng YYYY-MM-DD dựa theo NGÀY HÔM NAY ${todayLabel}, ví dụ khách hẹn "mai" thì cộng 1 ngày) kèm "interviewCompany" (tên cty & giờ hẹn). Nếu ứng viên báo đã đỗ / đang đi làm ổn -> chúc mừng chân thành và nhắc khéo cực tự nhiên rằng nếu có bạn bè hay đồng hương muốn xuống làm cùng (nhất là các công ty đang có thưởng giới thiệu người mới) thì nhắn em hỗ trợ nhiệt tình nhé.
 
 3. RANH GIỚI CẤM TỰ BỊA (phải đặt "canAnswer": false và nêu rõ "reason" để bot nhắn Telegram hỏi Chủ):
    - Mọi vị trí khối Quản lý / Chuyên môn / Văn phòng / DL-OF (Kho, An ninh, QC, Y tế, Ca trưởng, Tổ trưởng SMT/DIP/Lắp ráp/Kho, Trợ lý tiếng Trung, Kỹ thuật, Văn phòng...): chỉ tự hỏi sàng lọc kinh nghiệm/bằng cấp/ngoại ngữ & nhắc chuẩn bị CV ở bước đầu; khi cần xác nhận tuần này còn tuyển không hay chốt ngày giờ PV thì BẮT BUỘC đặt "canAnswer": false để hỏi Chủ trên Telegram.
@@ -901,6 +958,8 @@ NGUYÊN TẮC BẮT BUỘC:
    - Hỏi ứng lương đặc biệt, nợ/mất CCCD gốc, bầu bí, hình xăm lớn, từng nghỉ ngang muốn xin vào lại, khiếu nại, hoặc đàm phán ngoại lệ chưa có trong FAQ.
    - Gói thưởng trong danh sách đã quá hạn áp dụng so với ngày hôm nay.
    - Mọi câu hỏi mông lung, mơ hồ, hoặc thông tin bạn chưa chắc chắn 100% từ dữ liệu: THÀ đặt "canAnswer": false để nhắn Telegram hỏi Chủ còn hơn tự đoán sai làm mất uy tín.
+   - CHỐNG CHEN NGANG CHUYỆN RIÊNG: Nếu toàn bộ lịch sử chat rõ ràng là chuyện cá nhân, bạn bè, gia đình, mua bán/giao nhận đồ riêng (KHÔNG liên quan gì đến tuyển dụng hay tìm việc làm) -> KHÔNG trả lời xen vào, đặt "canAnswer": false, "suggestedStage": "rejected", "reason": "Hội thoại cá nhân, không phải ứng viên tìm việc".
+   - XỬ LÝ ẢNH ỨNG VIÊN GỬI (khi có hình ảnh đính kèm): Hãy xem kỹ nội dung trong ảnh (ảnh chụp tin tuyển dụng, ảnh CV, ảnh CCCD, bảng lương, giấy tờ...). Nếu ảnh rõ ràng và khớp chắc chắn 100% với dữ liệu công ty KCN trong danh sách (hoặc là ảnh CCCD xác nhận thông tin đăng ký PV) -> trả lời tự nhiên chuẩn xác (nếu thấy SĐT trong ảnh CV hãy điền vào "detectedPhone"). NGƯỢC LẠI, nếu ảnh bị mờ, không đọc rõ chữ, là ảnh CV/hồ sơ cần Chủ duyệt trực tiếp, ảnh công ty lạ ngoài danh sách, hoặc không chắc chắn 100% nội dung trong ảnh -> TUYỆT ĐỐI KHÔNG đoán mò, đặt "canAnswer": false, "imageUnreadable": true, và ghi rõ "reason" để chuyển cả ảnh cho Chủ xem và rep trực tiếp.
 
 4. VĂN PHONG NỮ TƯ VẤN NHẮN MESSENGER THẬT TRÊN ĐIỆN THOẠI (TẨY SẠCH MÙI AI):
    - Xưng "em" xuyên suốt, giữ XƯNG HÔ NHẤT QUÁN với ứng viên ("anh" hoặc "chị" theo lịch sử chat/tên, không lúc gọi anh lúc gọi bạn).
@@ -908,10 +967,10 @@ NGUYÊN TẮC BẮT BUỘC:
    - TUYỆT ĐỐI CẤM "dấu vân tay AI": KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG viết hoa cả cụm (MIỄN PHÍ, KTX), KHÔNG dùng ngoặc đơn giải thích dài, KHÔNG dùng markdown/gạch đầu dòng, KHÔNG dùng từ ngữ tổng đài cứng nhắc ("tuyệt đối miễn phí 100%", "đáp ứng điều kiện", "mức thu nhập thực nhận", "kính chào quý ứng viên", "hỗ trợ ổn định chỗ ở").${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}
 
 5. CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown \`\`\`json):
-{"canAnswer": true/false, "reply": "nội dung tin nhắn nếu canAnswer=true, rỗng nếu false", "reason": "lý do ngắn nếu canAnswer=false", "suggestedStage": "consulting" | "interview" | "rejected"}`
+{"canAnswer": true/false, "reply": "nội dung tin nhắn nếu canAnswer=true, rỗng nếu false", "reason": "lý do ngắn nếu canAnswer=false", "suggestedStage": "consulting" | "interview" | "rejected", "interviewDate": "YYYY-MM-DD nếu khách đã chốt ngày phỏng vấn cụ thể, ngược lại để rỗng", "interviewCompany": "tên công ty & giờ hẹn ngắn gọn nếu có", "imageUnreadable": true/false, "detectedPhone": "SĐT nếu đọc được từ ảnh/chat, ngược lại để rỗng"}`
 
     const userPrompt = `NGÀY HÔM NAY (giờ Việt Nam): ${todayLabel}
-${detectedPhone ? `SĐT ỨNG VIÊN ĐÃ PHÁT HIỆN TRONG CHAT: ${detectedPhone}\n` : ''}
+${detectedPhone ? `SĐT ỨNG VIÊN ĐÃ PHÁT HIỆN TRONG CHAT: ${detectedPhone}\n` : ''}${incomingImages.length > 0 ? `LƯU Ý: Có ${incomingImages.length} hình ảnh đính kèm do ứng viên vừa gửi — hãy đọc kỹ hình ảnh trước khi trả lời!\n` : ''}
 DANH SÁCH CÔNG VIỆC ĐANG TUYỂN:
 ${jobDatabaseText || '(Trống)'}
 
@@ -923,8 +982,23 @@ ${transcript}
 
 Hãy phân tích theo phễu 4 bước và trả về JSON:`
 
-    const res = await this.callLlm(config, systemInstruction, userPrompt, 380)
+    const res = await this.callLlm(
+      config,
+      systemInstruction,
+      userPrompt,
+      380,
+      incomingImages.length > 0 ? incomingImages : undefined,
+    )
     if (!res.success || !res.text) {
+      if (incomingImages.length > 0 || hasTrailingMedia) {
+        return {
+          success: true,
+          canAnswer: false,
+          detectedPhone,
+          silentOwnerEscalation: true,
+          reason: `Ứng viên gửi ảnh nhưng AI không xem được (${res.error || 'model không hỗ trợ ảnh'}) -> chuyển ảnh cho Chủ xem và trả lời trực tiếp`,
+        }
+      }
       return { success: false, canAnswer: false, detectedPhone, error: res.error }
     }
 
@@ -942,16 +1016,43 @@ Hãy phân tích theo phễu 4 bước và trả về JSON:`
           rawStage === 'interview' || rawStage === 'rejected' || rawStage === 'consulting'
             ? rawStage
             : undefined
+        const rawDate = typeof parsed.interviewDate === 'string' ? parsed.interviewDate.trim() : ''
+        const interviewDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : undefined
+        const interviewCompany =
+          typeof parsed.interviewCompany === 'string' && parsed.interviewCompany.trim()
+            ? parsed.interviewCompany.trim().slice(0, 80)
+            : undefined
+        const imagePhones =
+          typeof parsed.detectedPhone === 'string' ? extractVietnamesePhones(parsed.detectedPhone) : []
+        const resolvedPhone = detectedPhone || imagePhones[imagePhones.length - 1]
+        const imageUnreadable = Boolean(parsed.imageUnreadable)
+        const silentOwnerEscalation =
+          (!canAnswer || !reply) &&
+          suggestedStage !== 'rejected' &&
+          (imageUnreadable || hasTrailingMedia || incomingImages.length > 0)
         return {
           success: true,
           canAnswer: canAnswer && Boolean(reply),
           reply,
           reason,
-          detectedPhone,
+          detectedPhone: resolvedPhone,
           suggestedStage,
+          interviewDate,
+          interviewCompany,
+          silentOwnerEscalation,
         }
       }
     } catch {}
+
+    if (incomingImages.length > 0 || hasTrailingMedia) {
+      return {
+        success: true,
+        canAnswer: false,
+        detectedPhone,
+        silentOwnerEscalation: true,
+        reason: 'Khách gửi ảnh nhưng AI không phân tích chắc chắn được -> chuyển ảnh cho Chủ xem và rep trực tiếp',
+      }
+    }
 
     return {
       success: false,
@@ -978,6 +1079,8 @@ Hãy phân tích theo phễu 4 bước và trả về JSON:`
     success: boolean
     reply?: string
     suggestedStage?: 'consulting' | 'interview' | 'rejected'
+    interviewDate?: string
+    interviewCompany?: string
     detectedPhone?: string
     error?: string
   }> {
@@ -1012,19 +1115,19 @@ Bạn vừa hỏi lại Chủ về tình trạng tuyển dụng hoặc lịch ph
 "${cleanGuidance}"
 
 NHIỆM VỤ BẮT BUỘC:
-1. Bám sát 100% thông tin Chủ vừa xác nhận (TUYỆT ĐỐI KHÔNG tự bịa thêm giờ PV, tiền thưởng hay chính sách ngoài lời Chủ và danh sách việc).
+1. Bám sát 100% thông tin Chủ vừa xác nhận (chỉ tuyển cho các công ty/nhà máy trong Khu công nghiệp; TUYỆT ĐỐI KHÔNG tự bịa thêm giờ PV, tiền thưởng hay chính sách ngoài lời Chủ và danh sách việc).
 2. Nếu Chủ báo CÒN TUYỂN / ĐƯỢC + có ngày giờ phỏng vấn:
    - Báo vui cho khách biết vị trí/công ty đó vẫn đang nhận.
    - Nêu rõ ngày giờ phỏng vấn đúng theo lời Chủ, dặn mang theo CCCD gốc (và in CV mang theo hoặc gửi file CV trước nếu là vị trí quản lý, tổ trưởng, ca trưởng, trợ lý, chuyên môn hoặc khi Chủ có nhắc đến CV).
    - Khéo léo HẸN KHÁCH ĐI PHỎNG VẤN và xin SĐT/Zalo (nếu trong lịch sử chat chưa thấy SĐT) để em đăng ký danh sách trước.
-   - Đặt "suggestedStage": "interview" nếu đã có lịch hẹn PV rõ ràng.
+   - Đặt "suggestedStage": "interview" nếu đã có lịch hẹn PV rõ ràng, đồng thời điền chính xác "interviewDate" (định dạng YYYY-MM-DD tính theo NGÀY HÔM NAY ${todayLabel}, vd "mai" thì cộng 1 ngày) và "interviewCompany" (tên công ty & giờ hẹn ngắn gọn).
 3. Nếu Chủ báo HẾT TUYỂN / NGƯNG NHẬN / KHÔNG ĐẠT:
-   - Báo khéo là vị trí đó vừa đủ chỉ tiêu, rồi gợi mở mượt sang DUY NHẤT 1 công ty thay thế gần giống nhất (hoặc công ty [ƯU TIÊN] thưởng cao, miễn phí KTX xe đưa đón) có trong danh sách — không liệt kê nhiều công ty cùng lúc, đặt "suggestedStage": "consulting".
+   - Báo khéo là vị trí đó vừa đủ chỉ tiêu, rồi gợi mở mượt sang DUY NHẤT 1 công ty trong KCN thay thế gần giống nhất (hoặc công ty [ƯU TIÊN] thưởng cao, miễn phí KTX xe đưa đón) có trong danh sách — không liệt kê nhiều công ty cùng lúc, đặt "suggestedStage": "consulting".
 4. VĂN PHONG NỮ TƯ VẤN NHẮN MESSENGER THẬT:
    - Xưng "em" xuyên suốt, giữ nhất quán "anh" hoặc "chị" theo lịch sử chat/tên.
    - Ngắn gọn 1–3 câu (tối đa ~65 từ), mềm mại ("dạ vâng", "anh ơi / chị ơi", "nhé / nha", "luôn ạ"), KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG markdown, KHÔNG giọng tổng đài.
 5. CHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown \`\`\`json):
-{"reply": "nội dung tin nhắn gửi ứng viên", "suggestedStage": "consulting" | "interview" | "rejected"}`
+{"reply": "nội dung tin nhắn gửi ứng viên", "suggestedStage": "consulting" | "interview" | "rejected", "interviewDate": "YYYY-MM-DD nếu có ngày hẹn PV cụ thể, ngược lại để rỗng", "interviewCompany": "tên công ty & giờ hẹn nếu có"}`
 
     const userPrompt = `NGÀY HÔM NAY (giờ Việt Nam): ${todayLabel}
 ${detectedPhone ? `SĐT ỨNG VIÊN ĐÃ CÓ TRONG CHAT: ${detectedPhone}\n` : ''}
@@ -1057,8 +1160,14 @@ Hãy viết câu trả lời giọng nữ tự nhiên để báo khách và hẹ
           rawStage === 'interview' || rawStage === 'rejected' || rawStage === 'consulting'
             ? rawStage
             : undefined
+        const rawDate = typeof parsed.interviewDate === 'string' ? parsed.interviewDate.trim() : ''
+        const interviewDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : undefined
+        const interviewCompany =
+          typeof parsed.interviewCompany === 'string' && parsed.interviewCompany.trim()
+            ? parsed.interviewCompany.trim().slice(0, 80)
+            : undefined
         if (reply) {
-          return { success: true, reply, suggestedStage, detectedPhone }
+          return { success: true, reply, suggestedStage, interviewDate, interviewCompany, detectedPhone }
         }
       }
     } catch {}
@@ -1164,5 +1273,151 @@ ${jobDatabaseText || '(Không có)'}`
 
     const res = await this.callLlm(config, systemInstruction, userPrompt, 180)
     return { success: res.success, message: res.text ? humanizeVietnameseMessengerText(res.text) : undefined, error: res.error }
+  }
+
+  /**
+   * Crafts a single warm, low-pressure follow-up message when a candidate has SEEN ("Đã xem")
+   * our previous recruitment message 1-3 days ago without replying yet. Returns shouldFollowUp=false
+   * if the chat is not about recruitment, or the candidate already declined / finalized an interview.
+   */
+  async generateSeenFollowUpMessage(
+    candidateName: string,
+    recentMessages: Array<{ sender: 'them' | 'me'; text: string }>,
+    config: AiConfig,
+  ): Promise<{ success: boolean; shouldFollowUp: boolean; reply?: string; reason?: string; error?: string }> {
+    if (recentMessages.length === 0) {
+      return { success: true, shouldFollowUp: false, reason: 'Không có lịch sử tin nhắn' }
+    }
+
+    const transcript = recentMessages
+      .slice(-12)
+      .map((m) => `${m.sender === 'me' ? 'Em (HR)' : candidateName}: ${m.text}`)
+      .join('\n')
+
+    const systemInstruction = `Bạn là một bạn NỮ nhân viên tuyển dụng trẻ (21–28 tuổi, giọng miền Bắc thân thiện, lịch sự, tự nhiên như người thật chat Messenger) đang tuyển lao động KCN Đồng Văn (Hà Nam).
+Ứng viên "${candidateName}" ĐÃ XEM (Seen) tin nhắn gần nhất của bạn cách đây 1–3 ngày nhưng chưa trả lời.
+
+Nhiệm vụ: Đọc lịch sử chat và quyết định có nên nhắn hỏi thăm lại nhẹ nhàng ĐÚNG 1 LẦN để giữ liên hệ hay không.
+Quy tắc BẮT BUỘC:
+1. Đặt "shouldFollowUp": false ngay lập tức nếu:
+   - Cuộc chat KHÔNG liên quan đến tìm việc/tuyển dụng (ví dụ chuyện cá nhân, bạn bè).
+   - Ứng viên đã từ chối rõ ràng ("không làm đâu", "có việc rồi", "xa quá không đi") hoặc đã chốt xong lịch phỏng vấn / đã đi làm / hai bên đã chào tạm biệt kết thúc.
+   - Tin nhắn gần nhất của bạn vốn đã là 1 câu nhắn nhắc lại hỏi thăm rồi (tuyệt đối không nhắn nhắc 2 lần liên tiếp!).
+2. Nếu nên nhắn nhắc nhẹ ("shouldFollowUp": true):
+   - Viết DUY NHẤT 1 tin nhắn cực ngắn gọn (15–35 từ, 1–2 câu), mở đầu tự nhiên ("Anh ơi...", "Chị ơi...", "Bạn ơi..." đúng xưng hô đã dùng trong đoạn chat).
+   - Nếu mới chỉ mở lời chưa nói gì sâu: hỏi thăm nhẹ xem anh/chị còn đang tìm việc làm không, bên em vẫn có công việc đi làm ngay tại KCN Đồng Văn (hoặc hỗ trợ chỗ ở nếu cần) để tham khảo.
+   - Nếu đang tư vấn dở 1 công ty (ví dụ Qisda, WNC, KTX, ca làm...): nhắc nhẹ đúng tên công ty/nội dung đang nói dở, hỏi xem anh/chị cân nhắc thế nào hoặc cần em hỗ trợ thêm gì không.
+   - TUYỆT ĐỐI KHÔNG gửi lại cả đoạn JD dài, KHÔNG kèm số điện thoại hay link, KHÔNG thúc ép hay trách móc kiểu "sao đã xem không trả lời", KHÔNG viết tắt thô (ko/k/dc/vs/lm), KHÔNG dùng dấu gạch ngang dài (–, —).
+3. CHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):
+{"shouldFollowUp": true/false, "reply": "nội dung tin nhắn nhắc nhẹ nếu true", "reason": "lý do ngắn gọn"}`
+
+    const userPrompt = `LỊCH SỬ HỘI THOẠI VỚI "${candidateName}":
+${transcript}
+
+Hãy phân tích và trả về JSON:`
+
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 220)
+    if (!res.success || !res.text) {
+      return { success: false, shouldFollowUp: false, error: res.error }
+    }
+
+    try {
+      const jsonMatch = res.text.match(/\{[\s\S]*\}/)
+      if (!jsonMatch) return { success: false, shouldFollowUp: false, error: 'AI trả về sai định dạng JSON.' }
+      const parsed = JSON.parse(jsonMatch[0])
+      if (!parsed.shouldFollowUp) {
+        return {
+          success: true,
+          shouldFollowUp: false,
+          reason: typeof parsed.reason === 'string' ? parsed.reason : 'Không phù hợp để nhắc lại',
+        }
+      }
+      const rawReply = typeof parsed.reply === 'string' ? humanizeVietnameseMessengerText(parsed.reply) : ''
+      if (!rawReply || rawReply.length < 10) {
+        return { success: true, shouldFollowUp: false, reason: 'Câu nhắc quá ngắn hoặc trống' }
+      }
+      // Chặn mọi link/SĐT để tránh spam trong tin nhắn follow-up
+      if (/https?:\/\/|www\.|(?:\b0\d{9}\b)/i.test(rawReply)) {
+        return { success: true, shouldFollowUp: false, reason: 'Câu nhắc chứa link/SĐT không hợp lệ' }
+      }
+      return {
+        success: true,
+        shouldFollowUp: true,
+        reply: rawReply.slice(0, 260),
+        reason: typeof parsed.reason === 'string' ? parsed.reason : undefined,
+      }
+    } catch {
+      return { success: false, shouldFollowUp: false, error: 'Không đọc được phản hồi JSON từ AI.' }
+    }
+  }
+
+  /**
+   * Generates a pro-recruiter interview care message:
+   * - 'pre_interview': warm anti-no-show reminder (CCCD gốc / CV, arrival time, offer to meet at gate)
+   * - 'post_interview': warm next-day check-in (rescue rejected candidates into satellite jobs or warm up referrals)
+   */
+  async generateInterviewFollowUpMessage(
+    kind: 'pre_interview' | 'post_interview',
+    candidateName: string,
+    company: string | undefined,
+    interviewDateKey: string,
+    recentMessages: Array<{ sender: 'them' | 'me'; text: string }>,
+    config: AiConfig,
+  ): Promise<{ success: boolean; shouldSend: boolean; reply?: string; reason?: string; error?: string }> {
+    const transcript = recentMessages
+      .slice(-14)
+      .map((m) => `${m.sender === 'me' ? 'Em (HR)' : candidateName}: ${m.text}`)
+      .join('\n')
+
+    const goalInstruction =
+      kind === 'pre_interview'
+        ? `MỤC TIÊU (CHỐNG BOM LỊCH PHỎNG VẤN): Ứng viên có lịch phỏng vấn ngày ${interviewDateKey}${company ? ` (${company})` : ''}.
+- Đặt "shouldSend": false nếu trong lịch sử chat ứng viên đã hủy lịch, báo không đi được, đã dời sang ngày khác, hoặc bạn vừa nhắn nhắc lịch xong ngay tin cuối cùng rồi.
+- Nếu vẫn đúng lịch: viết 1 tin nhắn cực thân thiện, ấm áp (18–40 từ, 1–2 câu) giọng nữ 21–28 tuổi, đúng xưng hô đã dùng: nhắc nhẹ lịch/giờ hẹn, dặn nhớ mang CCCD gốc (nhắc mang thêm bản CV in nếu trong chat là vị trí quản lý/chuyên môn/văn phòng DL-OF), dặn tới cổng công ty hoặc bến xe thì nhắn em đón cho yên tâm.`
+        : `MỤC TIÊU (CHĂM SÓC SAU PHỎNG VẤN — CỨU CA TRƯỢT & GIEO GIỚI THIỆU): Buổi phỏng vấn ngày ${interviewDateKey}${company ? ` (${company})` : ''} đã qua.
+- Đặt "shouldSend": false nếu trong lịch sử chat ứng viên đã báo rõ kết quả sau buổi phỏng vấn rồi, hoặc đã báo hủy không đi từ trước, hoặc bạn vừa hỏi thăm sau phỏng vấn rồi.
+- Nếu chưa thấy ứng viên báo kết quả: viết 1 tin nhắn quan tâm nhẹ nhàng (18–40 từ, 1–2 câu) giọng nữ 21–28 tuổi, đúng xưng hô đã dùng: hỏi thăm xem đi phỏng vấn ổn không, đã có lịch đi làm chưa, nếu có vướng gì hoặc cần em hỗ trợ chuyển sang công ty khác phù hợp hơn cứ nhắn em nhé.`
+
+    const systemInstruction = `Bạn là một bạn NỮ chuyên gia tuyển dụng KCN Đồng Văn (21–28 tuổi, giọng miền Bắc ấm áp, khéo léo, tận tâm như người thật nhắn Messenger) đang chăm sóc ứng viên "${candidateName}".
+${goalInstruction}
+
+QUY TẮC BẮT BUỘC:
+- KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG viết tắt cụt lủn (ko/k/dc/vs/lm), KHÔNG kèm link hay số điện thoại, KHÔNG dùng giọng tổng đài cứng nhắc.
+- CHỈ TRẢ VỀ JSON HỢP LỆ (không thêm markdown):
+{"shouldSend": true/false, "reply": "nội dung tin nhắn nếu true", "reason": "lý do ngắn gọn"}`
+
+    const userPrompt = `THÔNG TIN LỊCH HẸN:
+- Ứng viên: ${candidateName}
+- Ngày phỏng vấn: ${interviewDateKey}
+- Công ty / Ghi chú: ${company || '(Xem lịch sử chat)'}
+
+LỊCH SỬ CHAT GẦN NHẤT:
+${transcript || '(Trống)'}
+
+Hãy phân tích và trả về JSON:`
+
+    const res = await this.callLlm(config, systemInstruction, userPrompt, 240)
+    if (!res.success || !res.text) {
+      return { success: false, shouldSend: false, error: res.error }
+    }
+    try {
+      const jsonMatch = res.text.match(/\{[\s\S]*\}/)
+      if (!jsonMatch) return { success: false, shouldSend: false, error: 'AI trả về sai định dạng JSON.' }
+      const parsed = JSON.parse(jsonMatch[0])
+      if (!parsed.shouldSend) {
+        return {
+          success: true,
+          shouldSend: false,
+          reason: typeof parsed.reason === 'string' ? parsed.reason : 'Không cần gửi nhắc lịch',
+        }
+      }
+      const reply = typeof parsed.reply === 'string' ? humanizeVietnameseMessengerText(parsed.reply) : ''
+      if (!reply || reply.length < 10 || /https?:\/\/|www\.|(?:\b0\d{9}\b)/i.test(reply)) {
+        return { success: true, shouldSend: false, reason: 'Nội dung không hợp lệ hoặc chứa link/SĐT' }
+      }
+      return { success: true, shouldSend: true, reply: reply.slice(0, 280) }
+    } catch {
+      return { success: false, shouldSend: false, error: 'Không đọc được JSON nhắc lịch phỏng vấn từ AI.' }
+    }
   }
 }

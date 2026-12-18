@@ -173,5 +173,7 @@ export async function humanClick(locator: ReturnType<Page['locator']>): Promise<
 
 export function normalizeThreadKey(url: string): string {
   const clean = (url || '').split('?')[0].split('#')[0].replace(/\/+$/, '')
-  return clean.replace(/^https?:\/\/(?:web|m|mbasic|touch)\.facebook\.com/i, 'https://www.facebook.com')
+  return clean
+    .replace(/^https?:\/\/(?:web|m|mbasic|touch)\.facebook\.com/i, 'https://www.facebook.com')
+    .replace(/\/messages\/requests\/t\//i, '/messages/t/')
 }

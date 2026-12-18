@@ -12,6 +12,17 @@ const {
   resolvePersonalProfileUrl,
   isCommentLeadFromOtherPost,
 } = require('../dist-electron/services/messenger/outreach.runner.js')
+const {
+  parseSidebarTimestampDays,
+  parseSidebarThreadPreview,
+  selectHumanPriorityThreads,
+  looksLikeRecruitmentText,
+  shouldFollowUpSeenThread,
+  evaluateInterviewFollowUpAction,
+} = require('../dist-electron/services/messenger/messenger-dom.helpers.js')
+const { normalizeThreadKey } = require('../dist-electron/services/messenger/human-browser.utils.js')
+const { formatInterviewScheduleReport } = require('../dist-electron/services/telegram-bridge.service.js')
+const { AiService } = require('../dist-electron/services/ai.service.js')
 
 test('buildReplyMessageSignature distinguishes repeated short replies after different AI questions', () => {
   const threadKey = 'https://www.facebook.com/messages/t/123456'
@@ -113,4 +124,395 @@ test('outreach helpers clean author names, resolve personal profiles, and block 
   assert.equal(isCommentLeadFromOtherPost('fb_cmt_abc123'), true)
   assert.equal(isCommentLeadFromOtherPost('fb_page_cmt_def456'), true)
   assert.equal(isCommentLeadFromOtherPost('fb_1234567890'), false)
+})
+
+test('parseSidebarTimestampDays and parseSidebarThreadPreview extract message age accurately', () => {
+  const refFriDec18 = new Date(2026, 11, 18, 9, 0, 0) // Friday, 18 Dec 2026
+  assert.equal(parseSidebarTimestampDays('Vừa xong', refFriDec18), 0)
+  assert.equal(parseSidebarTimestampDays('15 phút', refFriDec18), 0)
+  assert.equal(parseSidebarTimestampDays('3 giờ', refFriDec18), 0)
+  assert.equal(parseSidebarTimestampDays('14:25', refFriDec18), 0)
+  assert.equal(parseSidebarTimestampDays('Hôm qua', refFriDec18), 1)
+  assert.equal(parseSidebarTimestampDays('2 ngày', refFriDec18), 2)
+  assert.equal(parseSidebarTimestampDays('1 tuần', refFriDec18), 7)
+  assert.equal(parseSidebarTimestampDays('T4', refFriDec18), 2)
+  assert.equal(parseSidebarTimestampDays('15 thg 11', refFriDec18), 33)
+
+  const parsed = parseSidebarThreadPreview(['Nguyễn Hoa', 'Chị ơi còn tuyển không ạ · 2 giờ'])
+  assert.equal(parsed.label, 'Nguyễn Hoa')
+  assert.equal(parsed.preview, 'Chị ơi còn tuyển không ạ')
+  assert.equal(parsed.isOutgoing, false)
+  assert.equal(parsed.timeText, '2 giờ')
+  assert.equal(parsed.ageDays, 0)
+})
+
+test('selectHumanPriorityThreads prioritizes unread -> recent unanswered (<=3d) -> message requests and skips old/paused', () => {
+  assert.equal(
+    normalizeThreadKey('https://www.facebook.com/messages/requests/t/999001/'),
+    'https://www.facebook.com/messages/t/999001',
+  )
+
+  const chosen = selectHumanPriorityThreads({
+    unreadThreads: [
+      { href: 'https://www.facebook.com/messages/t/100', label: 'Unread A', preview: 'Chị ơi' },
+    ],
+    recentInboxThreads: [
+      // Duplicate of unread -> ignored
+      { href: 'https://www.facebook.com/messages/t/100', label: 'Unread A', preview: 'Chị ơi', ageDays: 0 },
+      // Paused thread (owner_takeover/hard_question) -> ignored
+      { href: 'https://www.facebook.com/messages/t/200', label: 'Paused B', preview: 'Dạ vâng', ageDays: 0 },
+      // Too old (>3 days) -> ignored
+      { href: 'https://www.facebook.com/messages/t/300', label: 'Old C', preview: 'Hỏi việc', ageDays: 7 },
+      // Eligible recent unanswered (2 days ago vs today -> today comes first)
+      { href: 'https://www.facebook.com/messages/t/400', label: 'Recent 2d', preview: 'Lương sao chị', ageDays: 2 },
+      { href: 'https://www.facebook.com/messages/t/401', label: 'Recent 0d', preview: 'Còn tuyển k ạ', ageDays: 0 },
+    ],
+    requestThreads: [
+      { href: 'https://www.facebook.com/messages/requests/t/500', label: 'Req Fresh', preview: 'Xin việc', ageDays: 1 },
+      { href: 'https://www.facebook.com/messages/requests/t/501', label: 'Req Old', preview: 'Xin việc', ageDays: 10 },
+    ],
+    normalizeKey: normalizeThreadKey,
+    isPaused: (key) => key.endsWith('/200'),
+    maxTotal: 5,
+    maxRecentInbox: 3,
+    maxRequests: 2,
+    maxRecentAgeDays: 3,
+  })
+
+  assert.deepEqual(
+    chosen.map((t) => ({ label: t.label, source: t.source })),
+    [
+      { label: 'Unread A', source: 'unread' },
+      { label: 'Recent 0d', source: 'recent_inbox' },
+      { label: 'Recent 2d', source: 'recent_inbox' },
+      { label: 'Req Fresh', source: 'message_request' },
+    ],
+  )
+})
+
+test('shouldFollowUpSeenThread enforces Seen-only, 1-3 day window, recruitment-only, and no-repeat-while-silent guards', () => {
+  const now = Date.UTC(2026, 11, 18, 5, 0, 0)
+
+  // Recruitment context detector allows owner-initiated candidate chats and rejects personal chats
+  assert.equal(looksLikeRecruitmentText('Em gửi anh thông tin bên Qisda Đồng Văn có KTX nhé'), true)
+  assert.equal(looksLikeRecruitmentText('Chị còn tìm việc làm hành chính không ạ'), true)
+  assert.equal(looksLikeRecruitmentText('Tối nay qua nhà ăn cơm nhé'), false)
+
+  // Valid first follow-up: recruitment thread (sent by AI or owner), candidate saw it 1-3 days ago, not hard-paused
+  assert.equal(
+    shouldFollowUpSeenThread({
+      isPaused: false,
+      isRecruitmentConversation: true,
+      lastSender: 'me',
+      lastOutgoingSeen: true,
+      ageDays: 1,
+      themMessageCount: 2,
+      record: null,
+      now,
+    }),
+    true,
+  )
+
+  // Candidate has NOT seen message yet -> never double-message
+  assert.equal(
+    shouldFollowUpSeenThread({
+      isPaused: false,
+      isRecruitmentConversation: true,
+      lastSender: 'me',
+      lastOutgoingSeen: false,
+      ageDays: 2,
+      themMessageCount: 0,
+      record: null,
+      now,
+    }),
+    false,
+  )
+
+  // Too soon (today = 0) or too old (>3 days) -> blocked
+  assert.equal(
+    shouldFollowUpSeenThread({
+      isPaused: false,
+      isRecruitmentConversation: true,
+      lastSender: 'me',
+      lastOutgoingSeen: true,
+      ageDays: 0,
+      themMessageCount: 1,
+      record: null,
+      now,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldFollowUpSeenThread({
+      isPaused: false,
+      isRecruitmentConversation: true,
+      lastSender: 'me',
+      lastOutgoingSeen: true,
+      ageDays: 4,
+      themMessageCount: 1,
+      record: null,
+      now,
+    }),
+    false,
+  )
+
+  // Personal chat (no recruitment context) or hard-paused thread -> blocked
+  assert.equal(
+    shouldFollowUpSeenThread({
+      isPaused: false,
+      isRecruitmentConversation: false,
+      lastSender: 'me',
+      lastOutgoingSeen: true,
+      ageDays: 1,
+      themMessageCount: 3,
+      record: null,
+      now,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldFollowUpSeenThread({
+      isPaused: true,
+      isRecruitmentConversation: true,
+      lastSender: 'me',
+      lastOutgoingSeen: true,
+      ageDays: 1,
+      themMessageCount: 3,
+      record: null,
+      now,
+    }),
+    false,
+  )
+
+  // Already nudged once and candidate stayed silent -> never nudge twice in a row
+  assert.equal(
+    shouldFollowUpSeenThread({
+      isPaused: false,
+      isRecruitmentConversation: true,
+      lastSender: 'me',
+      lastOutgoingSeen: true,
+      ageDays: 2,
+      themMessageCount: 2,
+      record: { count: 1, lastFollowUpAt: now - 30 * 60 * 60 * 1000, lastThemMessageCount: 2 },
+      now,
+    }),
+    false,
+  )
+
+  // Candidate replied after 1st follow-up and later went silent again (>22h) -> allows 2nd follow-up, then caps at 2
+  assert.equal(
+    shouldFollowUpSeenThread({
+      isPaused: false,
+      isRecruitmentConversation: true,
+      lastSender: 'me',
+      lastOutgoingSeen: true,
+      ageDays: 1,
+      themMessageCount: 4,
+      record: { count: 1, lastFollowUpAt: now - 30 * 60 * 60 * 1000, lastThemMessageCount: 2 },
+      now,
+    }),
+    true,
+  )
+  assert.equal(
+    shouldFollowUpSeenThread({
+      isPaused: false,
+      isRecruitmentConversation: true,
+      lastSender: 'me',
+      lastOutgoingSeen: true,
+      ageDays: 1,
+      themMessageCount: 6,
+      record: { count: 2, lastFollowUpAt: now - 48 * 60 * 60 * 1000, lastThemMessageCount: 4 },
+      now,
+    }),
+    false,
+  )
+})
+
+test('evaluateInterviewFollowUpAction schedules anti-no-show reminder before interview and check-in 1-2 days after', () => {
+  const baseSchedule = {
+    threadKey: 'https://www.facebook.com/messages/t/777',
+    threadUrl: 'https://www.facebook.com/messages/t/777',
+    accountId: 'acc_main',
+    candidateName: 'Nguyễn Văn A',
+    company: 'Qisda Đồng Văn 3 - 8h30',
+    interviewDateKey: '2026-12-19',
+    createdAt: Date.UTC(2026, 11, 18, 2, 0, 0),
+    updatedAt: Date.UTC(2026, 11, 18, 2, 0, 0),
+  }
+
+  // Afternoon before interview (14:00 VN on Dec 18) -> too early to remind
+  assert.equal(
+    evaluateInterviewFollowUpAction({
+      schedule: baseSchedule,
+      isHardPaused: false,
+      now: Date.UTC(2026, 11, 18, 7, 0, 0), // 14:00 VN
+    }),
+    null,
+  )
+
+  // Evening before interview (19:30 VN on Dec 18) -> triggers pre_interview reminder
+  assert.equal(
+    evaluateInterviewFollowUpAction({
+      schedule: baseSchedule,
+      isHardPaused: false,
+      now: Date.UTC(2026, 11, 18, 12, 30, 0), // 19:30 VN
+    }),
+    'pre_interview',
+  )
+
+  // Morning of interview (07:30 VN on Dec 19) -> triggers pre_interview if evening reminder wasn't sent
+  assert.equal(
+    evaluateInterviewFollowUpAction({
+      schedule: baseSchedule,
+      isHardPaused: false,
+      now: Date.UTC(2026, 11, 19, 0, 30, 0), // 07:30 VN
+    }),
+    'pre_interview',
+  )
+
+  // Once preReminderSentAt is recorded -> never sends pre_interview again
+  assert.equal(
+    evaluateInterviewFollowUpAction({
+      schedule: { ...baseSchedule, preReminderSentAt: Date.UTC(2026, 11, 18, 12, 30, 0) },
+      isHardPaused: false,
+      now: Date.UTC(2026, 11, 19, 0, 30, 0), // 07:30 VN
+    }),
+    null,
+  )
+
+  // Next day after interview (10:00 VN on Dec 20) -> triggers post_interview check-in (rescue/referral)
+  assert.equal(
+    evaluateInterviewFollowUpAction({
+      schedule: { ...baseSchedule, preReminderSentAt: Date.UTC(2026, 11, 18, 12, 30, 0) },
+      isHardPaused: false,
+      now: Date.UTC(2026, 11, 20, 3, 0, 0), // 10:00 VN
+    }),
+    'post_interview',
+  )
+
+  // Already checked post-interview OR hard-paused -> returns null
+  assert.equal(
+    evaluateInterviewFollowUpAction({
+      schedule: {
+        ...baseSchedule,
+        preReminderSentAt: Date.UTC(2026, 11, 18, 12, 30, 0),
+        postCheckSentAt: Date.UTC(2026, 11, 20, 3, 0, 0),
+      },
+      isHardPaused: false,
+      now: Date.UTC(2026, 11, 21, 3, 0, 0),
+    }),
+    null,
+  )
+  assert.equal(
+    evaluateInterviewFollowUpAction({
+      schedule: baseSchedule,
+      isHardPaused: true,
+      now: Date.UTC(2026, 11, 18, 12, 30, 0),
+    }),
+    null,
+  )
+})
+
+test('formatInterviewScheduleReport groups Today/Tomorrow/Later, skips past schedules, and supports onlyTomorrow DM recap', () => {
+  const schedules = [
+    {
+      threadKey: 'https://www.facebook.com/messages/t/past',
+      candidateName: 'Ứng viên Cũ',
+      company: 'Qisda',
+      interviewDateKey: '2026-12-17',
+      accountId: 'acc_1',
+    },
+    {
+      threadKey: 'https://www.facebook.com/messages/t/today',
+      candidateName: 'Nguyễn Minh',
+      company: 'Qisda Đồng Văn 3 - 8h30',
+      interviewDateKey: '2026-12-18',
+      accountId: 'acc_1',
+      preReminderSentAt: Date.UTC(2026, 11, 17, 12, 0, 0),
+    },
+    {
+      threadKey: 'https://www.facebook.com/messages/t/tomorrow',
+      candidateName: 'Trần Lan',
+      company: 'WNC Đồng Văn - 13h30',
+      interviewDateKey: '2026-12-19',
+      accountId: 'acc_2',
+    },
+    {
+      threadKey: 'https://www.facebook.com/messages/t/later',
+      candidateName: 'Lê Hùng',
+      company: 'Sumi Hà Nam',
+      interviewDateKey: '2026-12-22',
+      accountId: 'acc_1',
+    },
+  ]
+
+  const fullReport = formatInterviewScheduleReport({
+    schedules,
+    todayKey: '2026-12-18',
+    tomorrowKey: '2026-12-19',
+    getPhone: (name) => (name === 'Trần Lan' ? '0987654321' : undefined),
+    getAccountName: (id) => (id === 'acc_1' ? 'Maii Thanhh' : 'Ngọc Ánh'),
+    getTopicLink: (key) => (key.endsWith('/tomorrow') ? 'https://t.me/c/123456/88' : undefined),
+  })
+
+  assert.doesNotMatch(fullReport, /Ứng viên Cũ/)
+  assert.match(fullReport, /LỊCH HẸN PHỎNG VẤN \(3 ứng viên\)/)
+  assert.match(fullReport, /HÔM NAY \(18\/12\/2026 — 1 người\)/)
+  assert.match(fullReport, /Nguyễn Minh.*Qisda Đồng Văn 3 - 8h30.*Maii Thanhh.*✅ đã nhắc/)
+  assert.match(fullReport, /NGÀY MAI \(19\/12\/2026 — 1 người\)/)
+  assert.match(fullReport, /Trần Lan.*0987654321.*WNC Đồng Văn - 13h30.*Ngọc Ánh/)
+  assert.match(fullReport, /https:\/\/t\.me\/c\/123456\/88/)
+  assert.match(fullReport, /SẮP TỚI \(1 người\)/)
+  assert.match(fullReport, /\[22\/12\/2026\].*Lê Hùng/)
+
+  const tomorrowOnly = formatInterviewScheduleReport({
+    schedules,
+    todayKey: '2026-12-18',
+    tomorrowKey: '2026-12-19',
+    onlyTomorrow: true,
+  })
+  assert.match(tomorrowOnly, /DANH SÁCH HẸN PHỎNG VẤN NGÀY MAI \(19\/12\/2026 — 1 người\)/)
+  assert.match(tomorrowOnly, /Trần Lan/)
+  assert.doesNotMatch(tomorrowOnly, /Nguyễn Minh/)
+  assert.doesNotMatch(tomorrowOnly, /Lê Hùng/)
+
+  const emptyTomorrow = formatInterviewScheduleReport({
+    schedules: [schedules[1]],
+    todayKey: '2026-12-18',
+    tomorrowKey: '2026-12-19',
+    onlyTomorrow: true,
+  })
+  assert.match(emptyTomorrow, /chưa có ứng viên nào chốt lịch/)
+})
+
+test('generateMessengerReply triggers silentOwnerEscalation without replying when candidate sends unreadable media', async () => {
+  const ai = new AiService()
+  const config = {
+    provider: 'gemini',
+    apiKey: '',
+    modelName: 'gemini-2.5-flash',
+    jobList: ['Công ty Qisda KCN Đồng Văn 3, Hà Nam tuyển công nhân chính thức'],
+    autoReplyMessages: true,
+    autoOutreachLeads: false,
+  }
+
+  const res = await ai.generateMessengerReply(
+    'Phạm Minh Anh',
+    [
+      { sender: 'me', text: 'Em chào chị ạ, chị cần tìm việc KCN Đồng Văn đúng không ạ?' },
+      { sender: 'them', text: 'SĐT em 0987654321 chị xem giúp em ảnh này nhé' },
+      { sender: 'them', text: '[Hình ảnh / Tệp đính kèm]' },
+    ],
+    config,
+    [],
+    [],
+    [],
+  )
+
+  assert.equal(res.success, true)
+  assert.equal(res.canAnswer, false)
+  assert.equal(res.reply, undefined)
+  assert.equal(res.silentOwnerEscalation, true)
+  assert.equal(res.detectedPhone, '0987654321')
+  assert.match(res.reason || '', /không xem được/i)
 })

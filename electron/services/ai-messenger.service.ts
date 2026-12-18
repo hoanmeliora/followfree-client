@@ -13,14 +13,25 @@ import {
   sleep,
 } from './messenger/human-browser.utils'
 import {
+  captureLatestIncomingImages,
   checkLoginScreen,
   countUnreadMessengerBadges,
   detectOwnFacebookName,
+  evaluateInterviewFollowUpAction,
   isOutgoingPreviewText,
+  looksLikeRecruitmentText,
   readActiveChatPanel,
   recoverMessengerHistory,
+  scanAllInboxSidebarThreads,
+  scanDeeperOutgoingFollowUpThreads,
+  scanMessageRequestThreads,
   scanUnreadSidebarThreads,
+  selectHumanPriorityThreads,
+  shouldFollowUpSeenThread,
+  switchToAllInboxTab,
   switchToUnreadTab,
+  type CapturedChatImage,
+  type SidebarThreadPreview,
 } from './messenger/messenger-dom.helpers'
 import { MessengerWatchService } from './messenger/messenger-watch.service'
 import { AiOutreachRunner } from './messenger/outreach.runner'
@@ -108,6 +119,8 @@ export class AiMessengerService {
   private outreachOffHoursLogged = false
   private recentLogs: Array<{ time: string; message: string }> = []
   private telegramBridge: TelegramBridgeService | null = null
+  private readonly cleanCheckedRecentPreviews = new Map<string, string>()
+  private readonly recentFollowUpProbeAt = new Map<string, number>()
 
   private readonly watchService: MessengerWatchService
   private readonly outreachRunner: AiOutreachRunner
@@ -216,6 +229,7 @@ export class AiMessengerService {
       if (!hasJobs && !hasFaqs) {
         return { success: false, error: 'Chế độ AI tự trả lời cần có ít nhất 1 công việc hoặc mẫu FAQ để trả lời!' }
       }
+      this.store.clearOwnerTakeoverPauses()
     } else {
       const fbAccounts = this.store
         .getAiAccounts()
@@ -274,6 +288,7 @@ export class AiMessengerService {
         }
       }
       this.store.updateAiConfig({ autoReplyMessages: true, telegramAutoCheck: false })
+      this.store.clearOwnerTakeoverPauses()
       this.stopNotifyOnlyCheck()
       if (!this.replyRunning) {
         const started = this.startReply()
@@ -718,21 +733,58 @@ export class AiMessengerService {
 
       const detectedName = await detectOwnFacebookName(page, account, this.store, true)
       const accountLabel = detectedName || account.displayName || account.username
+      const isAutoReplyActive = this.replyRunning && Boolean(this.store.getAiConfig().autoReplyMessages)
+      if (isAutoReplyActive) {
+        this.store.clearOwnerTakeoverPauses()
+      }
 
+      // 1. Giống người thật mở Messenger: liếc trước top 14 hội thoại ở tab "Tất cả"
+      //    để thấy cả tin Chưa đọc lẫn tin Đã lỡ bấm xem nhưng chưa trả lời (trong 3 ngày gần đây).
+      const allInboxScan = await scanAllInboxSidebarThreads(page, 14, 3)
+
+      // 2. Sau đó ghé tab "Chưa đọc" để bắt thêm các tin chưa đọc bị trôi sâu xuống dưới top 14.
       const switchedToUnreadTab = await switchToUnreadTab(page, false)
       if (switchedToUnreadTab) {
-        this.log(`🔎 [${accountLabel}] Đã chuyển sang tab "Chưa đọc" để kiểm tra tin nhắn mới.`)
-        await sleep(randomInt(1900, 3100))
+        this.log(`🔎 [${accountLabel}] Đã kiểm tra hộp thư chính & chuyển sang tab "Chưa đọc"...`)
+        await sleep(randomInt(1800, 2900))
       }
 
-      const unreadThreads = await scanUnreadSidebarThreads(page, switchedToUnreadTab, true)
-      if (unreadThreads.length === 0) {
-        this.log(`✅ [${accountLabel}] Đã kiểm tra Messenger, hiện chưa có tin nhắn chưa đọc mới.`)
-        return 0
+      const unreadTabThreads = await scanUnreadSidebarThreads(page, switchedToUnreadTab, true)
+
+      // Gộp toàn bộ tin chưa đọc từ cả tab "Tất cả" và tab "Chưa đọc"
+      const mergedUnreadMap = new Map<string, SidebarThreadPreview>()
+      for (const item of [...allInboxScan.unread, ...unreadTabThreads]) {
+        const key = normalizeThreadKey(item.href)
+        if (!mergedUnreadMap.has(key)) mergedUnreadMap.set(key, item)
       }
+      const allUnreadThreads = Array.from(mergedUnreadMap.values())
+
+      // Tin cũ đã bấm xem (<= 3 ngày) chỉ quét trả lời bù khi AI đang bật tự động trả lời
+      // và loại trừ các cuộc chat ta đã kiểm tra sạch trước đó với đúng preview y hệt.
+      const candidateRecentThreads = isAutoReplyActive
+        ? allInboxScan.recentUnanswered.filter((item) => {
+            const key = normalizeThreadKey(item.href)
+            if (this.store.isAiThreadHardPaused(key)) return false
+            if (this.cleanCheckedRecentPreviews.get(key) === item.preview) return false
+            return true
+          })
+        : []
+
+      const turnCap = randomInt(4, 6)
+      const mainInboxThreads = selectHumanPriorityThreads({
+        unreadThreads: allUnreadThreads,
+        recentInboxThreads: candidateRecentThreads,
+        requestThreads: [],
+        normalizeKey: normalizeThreadKey,
+        isPaused: (key) => this.store.isAiThreadHardPaused(key),
+        maxTotal: turnCap,
+        maxRecentInbox: 3,
+        maxRequests: 0,
+        maxRecentAgeDays: 3,
+      })
 
       const now = Date.now()
-      for (const t of unreadThreads) {
+      for (const t of allUnreadThreads) {
         this.store.upsertAiInboxItem({
           threadKey: normalizeThreadKey(t.href),
           threadUrl: t.href,
@@ -744,20 +796,38 @@ export class AiMessengerService {
           updatedAt: now,
         })
       }
-      this.pushEvent('ai:data_updated', {})
+      if (allUnreadThreads.length > 0) {
+        this.pushEvent('ai:data_updated', {})
+      }
 
-      const threadsToProcess = unreadThreads.slice(0, 4)
-      this.log(`📩 Phát hiện ${unreadThreads.length} tin nhắn chưa đọc trên ${accountLabel}`)
+      const unreadSelectedCount = mainInboxThreads.filter((t) => t.source === 'unread').length
+      const recentSelectedCount = mainInboxThreads.filter((t) => t.source === 'recent_inbox').length
+      if (mainInboxThreads.length > 0) {
+        const summaryParts: string[] = []
+        if (unreadSelectedCount > 0) summaryParts.push(`${unreadSelectedCount} chưa đọc`)
+        if (recentSelectedCount > 0) summaryParts.push(`${recentSelectedCount} tin cũ chưa rep (≤3 ngày)`)
+        this.log(`📩 [${accountLabel}] Sẽ xử lý ${summaryParts.join(' + ')} ở Hộp thư chính`)
+      }
+
       const repliedSigs = new Set(this.store.getAiRepliedSignatures())
       const faqItems = this.store.getAiFaqItems()
+      const rememberCheckedRecent = (key: string, preview: string) => {
+        this.cleanCheckedRecentPreviews.set(key, preview)
+        if (this.cleanCheckedRecentPreviews.size > 500) {
+          const oldest = this.cleanCheckedRecentPreviews.keys().next().value
+          if (oldest) this.cleanCheckedRecentPreviews.delete(oldest)
+        }
+      }
 
       let sentAnyInCycle = false
-      for (const thread of threadsToProcess) {
-        if ((!this.replyRunning && !forceManualCheck) || page.isClosed()) break
+      let processedThreadsCount = 0
+
+      const processThread = async (thread: SidebarThreadPreview): Promise<void> => {
+        if ((!this.replyRunning && !forceManualCheck) || page.isClosed()) return
         const threadKey = normalizeThreadKey(thread.href)
 
         // Ưu tiên di chuột bấm trực tiếp vào cuộc trò chuyện ở cột trái (giống người thật, không reload cả trang)
-        const tidMatch = thread.href.match(/\/messages\/(?:e2ee\/)?t\/([a-zA-Z0-9._-]+)/i)
+        const tidMatch = thread.href.match(/\/messages\/(?:requests\/|e2ee\/)?t\/([a-zA-Z0-9._-]+)/i)
         const tid = tidMatch?.[1] || ''
         let clickedSidebar = false
         if (tid && page.url().includes('/messages/')) {
@@ -784,6 +854,21 @@ export class AiMessengerService {
             text: m.text || (m.isNonText ? '[Hình ảnh / Tệp đính kèm]' : ''),
           }))
           .filter((m) => m.text.length > 0)
+
+        // Kiểm tra xem khối tin liên tiếp mới nhất của ứng viên có chứa ảnh/tệp không -> chụp ảnh thật (ăn cả E2EE)
+        let hasTrailingCandidateMedia = false
+        for (let i = normalizedMsgs.length - 1; i >= 0; i--) {
+          if (normalizedMsgs[i].sender === 'them') {
+            if (normalizedMsgs[i].text.includes('[Hình ảnh / Tệp đính kèm]')) {
+              hasTrailingCandidateMedia = true
+            }
+          } else {
+            break
+          }
+        }
+        const incomingImages: CapturedChatImage[] = hasTrailingCandidateMedia
+          ? await captureLatestIncomingImages(page, 2)
+          : []
 
         if (normalizedMsgs.length > 0) {
           const latestMsg = normalizedMsgs[normalizedMsgs.length - 1]
@@ -816,7 +901,10 @@ export class AiMessengerService {
               accountLabel,
               candidateName: convo.candidateName,
               messages: normalizedMsgs.slice(-15),
+              incomingImages: incomingImages.length > 0 ? incomingImages : undefined,
             })
+          } else if (thread.source === 'recent_inbox') {
+            rememberCheckedRecent(threadKey, thread.preview)
           }
         } else if (!isOutgoingPreviewText(thread.preview)) {
           if (thread.href.includes('/e2ee/') && !account.messengerPin?.trim()) {
@@ -824,44 +912,29 @@ export class AiMessengerService {
               `🔐 [${accountLabel}] Đoạn chat "${convo.candidateName || thread.label}" đang mã hóa đầu cuối (E2EE) nhưng nick chưa điền mã PIN 6 số -> hãy nhập PIN Messenger 6 số cho nick này trong tab Trợ lý AI để đọc đủ tin nhắn & tự tư vấn!`,
             )
           }
-          await this.telegramBridge?.syncThreadMessages({
-            threadKey,
-            threadUrl: thread.href,
-            candidateProfileUrl: convo.profileUrl,
-            presenceStatus: convo.presenceStatus,
-            accountId: account.id,
-            accountLabel,
-            candidateName: convo.candidateName || thread.label,
-            messages: [{ sender: 'them', text: thread.preview || 'Có tin nhắn mới trên Messenger' }],
-          })
+          if (thread.source !== 'recent_inbox') {
+            await this.telegramBridge?.syncThreadMessages({
+              threadKey,
+              threadUrl: thread.href,
+              candidateProfileUrl: convo.profileUrl,
+              presenceStatus: convo.presenceStatus,
+              accountId: account.id,
+              accountLabel,
+              candidateName: convo.candidateName || thread.label,
+              messages: [{ sender: 'them', text: thread.preview || 'Có tin nhắn mới trên Messenger' }],
+            })
+          } else {
+            rememberCheckedRecent(threadKey, thread.preview)
+          }
         }
 
         const latestConfig = this.store.getAiConfig()
-        if (!this.replyRunning || !latestConfig.autoReplyMessages) continue
-        if (this.store.isAiThreadPaused(threadKey)) continue
-        if (convo.messages.length === 0) continue
+        if (!this.replyRunning || !latestConfig.autoReplyMessages) return
+        if (this.store.isAiThreadHardPaused(threadKey)) return
+        if (convo.messages.length === 0) return
 
-        // Kiểm tra xem Chủ có vừa tự nhắn tay trên điện thoại/trình duyệt khác không
-        const recentOutgoing = convo.messages.filter((m) => m.sender === 'me').slice(-3)
-        const ownerChattedManually = recentOutgoing.some((m) => {
-          if (m.isNonText) return true
-          const norm = m.text.replace(/\s+/g, ' ').trim()
-          return norm.length > 0 && !this.store.isKnownAiSentText(threadKey, norm)
-        })
-        if (ownerChattedManually) {
-          this.store.pauseAiThread({
-            threadKey,
-            threadUrl: thread.href,
-            candidateName: convo.candidateName,
-            reason: 'owner_takeover',
-          })
-          this.pushEvent('ai:data_updated', {})
-          this.log(`🙋 Phát hiện Chủ vừa tự chat với "${convo.candidateName}" -> AI tự rút lui, không chen ngang!`)
-          continue
-        }
-
-        const textMessages = convo.messages.filter((m) => m.text.length > 0).map(({ sender, text }) => ({ sender, text }))
-        if (textMessages.length === 0) continue
+        const textMessages = normalizedMsgs
+        if (textMessages.length === 0) return
         const lastMsg = textMessages[textMessages.length - 1]
         const lastCandidateSnippet =
           textMessages
@@ -869,10 +942,35 @@ export class AiMessengerService {
             .slice(-2)
             .map((m) => m.text)
             .join(' | ') || lastMsg.text
-        if (lastMsg.sender === 'me') continue
+        if (lastMsg.sender === 'me') {
+          if (thread.source === 'recent_inbox') rememberCheckedRecent(threadKey, thread.preview)
+          return
+        }
 
-        const sig = buildReplyMessageSignature(threadKey, textMessages)
-        if (repliedSigs.has(sig)) continue
+        const sigBaseMessages =
+          incomingImages.length > 0
+            ? [
+                ...textMessages,
+                { sender: 'them' as const, text: `img:${incomingImages.map((im) => im.hash).join(',')}` },
+              ]
+            : textMessages
+        const sig = buildReplyMessageSignature(threadKey, sigBaseMessages)
+        if (repliedSigs.has(sig)) {
+          if (thread.source === 'recent_inbox') rememberCheckedRecent(threadKey, thread.preview)
+          return
+        }
+
+        // Nếu đây là Tin nhắn đang chờ (Message Request) có nút "Chấp nhận / Accept" chắn trước ô chat -> bấm chấp nhận tự nhiên
+        if (thread.source === 'message_request') {
+          const acceptBtn = page
+            .locator('div[role="main"] div[role="button"], div[role="main"] button')
+            .filter({ hasText: /^Chấp nhận$|^Accept$/i })
+            .first()
+          if (await acceptBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+            await humanClick(acceptBtn)
+            await sleep(randomInt(1200, 2100))
+          }
+        }
 
         const learnedInsights = this.store.getAiLearnedInsights()
         const aiReply = await this.aiService.generateMessengerReply(
@@ -881,6 +979,7 @@ export class AiMessengerService {
           latestConfig,
           faqItems,
           learnedInsights,
+          incomingImages.map(({ mimeType, base64 }) => ({ mimeType, base64 })),
         )
         if (aiReply.detectedPhone) {
           const existingCare = this.store
@@ -900,7 +999,7 @@ export class AiMessengerService {
         }
         if (!aiReply.success) {
           this.log(`⚠️ AI chưa tạo được câu trả lời cho ${convo.candidateName}: ${aiReply.error}`)
-          continue
+          return
         }
 
         if (!aiReply.canAnswer || !aiReply.reply) {
@@ -922,7 +1021,7 @@ export class AiMessengerService {
             accountUsername: accountLabel,
             candidateName: convo.candidateName,
             lastMessage: lastCandidateSnippet,
-            status: 'owner_needed',
+            status: isRejectedSpam ? 'read' : 'owner_needed',
             updatedAt: Date.now(),
             messages: textMessages.slice(-25),
           })
@@ -934,8 +1033,11 @@ export class AiMessengerService {
           })
           this.store.addAiRepliedSignature(sig)
           repliedSigs.add(sig)
+          if (thread.source === 'recent_inbox') rememberCheckedRecent(threadKey, thread.preview)
 
-          if (!isRejectedSpam && latestConfig.pauseReplyMessage?.trim()) {
+          // Khi không xem được ảnh khách gửi (silentOwnerEscalation) -> TUYỆT ĐỐI KHÔNG trả lời khách (kể cả câu chờ), chỉ gửi ảnh + tin báo cho Chủ!
+          const suppressHoldMessage = isRejectedSpam || Boolean(aiReply.silentOwnerEscalation)
+          if (!suppressHoldMessage && latestConfig.pauseReplyMessage?.trim()) {
             const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
             if (await inputBox.isVisible({ timeout: 2500 }).catch(() => false)) {
               const holdMsg = latestConfig.pauseReplyMessage.trim()
@@ -964,13 +1066,17 @@ export class AiMessengerService {
             messages: textMessages.slice(-10),
             hardQuestionReason: aiReply.reason || (isRejectedSpam ? 'Khách quấy rối / không có nhu cầu tìm việc' : 'Ngoài dữ liệu công việc & FAQ'),
             isRejectedSpam,
+            incomingImages: incomingImages.length > 0 ? incomingImages : undefined,
+            silentImageEscalation: Boolean(aiReply.silentOwnerEscalation),
           })
           this.log(
             isRejectedSpam
               ? `🚫 AI tạm dừng hội thoại với "${convo.candidateName}" (${aiReply.reason || 'quấy rối / không tìm việc'}).`
-              : `❓ Câu hỏi khó từ "${convo.candidateName}" đã đẩy về bảng Chờ Chủ trả lời & Telegram.`,
+              : aiReply.silentOwnerEscalation
+                ? `📸 Khách "${convo.candidateName}" gửi ảnh nhưng AI không xem được -> AI KHÔNG trả lời khách, đã gửi cả ảnh + thông báo cho Chủ trên Telegram!`
+                : `❓ Câu hỏi khó từ "${convo.candidateName}" đã đẩy về bảng Chờ Chủ trả lời & Telegram.`,
           )
-          continue
+          return
         }
 
         const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
@@ -994,6 +1100,19 @@ export class AiMessengerService {
                 reason: 'hard_question',
               })
             }
+            if (aiReply.interviewDate) {
+              this.store.upsertAiInterviewSchedule({
+                threadKey,
+                threadUrl: thread.href,
+                accountId: account.id,
+                candidateName: convo.candidateName,
+                company: aiReply.interviewCompany,
+                interviewDateKey: aiReply.interviewDate,
+              })
+              this.log(
+                `📅 [${accountLabel}] Đã lưu lịch hẹn PV cho "${convo.candidateName}" (${aiReply.interviewDate}${aiReply.interviewCompany ? ` · ${aiReply.interviewCompany}` : ''}) -> sẽ tự nhắc chống bom lịch & hỏi thăm sau PV!`,
+              )
+            }
             this.store.upsertAiInboxItem({
               threadKey,
               threadUrl: thread.href,
@@ -1015,14 +1134,353 @@ export class AiMessengerService {
               messages: [...textMessages.slice(-10), { sender: 'me', text: aiReply.reply }],
               suggestedStage: aiReply.suggestedStage,
             })
-            this.log(`✅ AI đã trả lời "${convo.candidateName}": "${aiReply.reply}"`)
+            const sourceTag =
+              thread.source === 'recent_inbox'
+                ? ' (trả lời bù tin cũ)'
+                : thread.source === 'message_request'
+                  ? ' (Tin nhắn đang chờ)'
+                  : ''
+            this.log(`✅ AI đã trả lời "${convo.candidateName}"${sourceTag}: "${aiReply.reply}"`)
           }
         }
+      }
+
+      // Xử lý Hộp thư chính trước (Chưa đọc -> Đã đọc chưa trả lời <= 3 ngày)
+      let returnedToAllTab = !switchedToUnreadTab
+      for (let idx = 0; idx < mainInboxThreads.length; idx++) {
+        if ((!this.replyRunning && !forceManualCheck) || page.isClosed()) break
+        const nextThread = mainInboxThreads[idx]
+        if (nextThread.source === 'recent_inbox' && !returnedToAllTab) {
+          returnedToAllTab = true
+          if (await switchToAllInboxTab(page)) {
+            await sleep(randomInt(1200, 2100))
+          }
+        }
+        await processThread(nextThread)
+        processedThreadsCount += 1
+        if (idx < mainInboxThreads.length - 1 && !page.isClosed()) {
+          await sleep(randomInt(1800, 3800))
+        }
+      }
+
+      // 2.2. Chống "BOM" phỏng vấn (nhắc tối hôm trước / sáng hôm PV) & Chăm sau PV (+1-2 ngày cứu ca trượt / gieo giới thiệu)
+      let interviewCareSentCount = 0
+      if (isAutoReplyActive && processedThreadsCount < turnCap && !page.isClosed()) {
+        const dueSchedules = this.store
+          .getAiInterviewSchedules()
+          .filter((sch) => sch.accountId === account.id)
+          .map((sch) => ({
+            schedule: sch,
+            action: evaluateInterviewFollowUpAction({
+              schedule: sch,
+              isHardPaused: this.store.isAiThreadHardPaused(sch.threadKey),
+            }),
+          }))
+          .filter(
+            (entry): entry is { schedule: (typeof entry)['schedule']; action: 'pre_interview' | 'post_interview' } =>
+              entry.action !== null,
+          )
+          .slice(0, Math.min(2, turnCap - processedThreadsCount))
+
+        for (let idx = 0; idx < dueSchedules.length; idx++) {
+          if (!this.replyRunning || page.isClosed()) break
+          const { schedule, action } = dueSchedules[idx]
+          const tidMatch = schedule.threadUrl.match(/\/messages\/(?:e2ee\/)?t\/([a-zA-Z0-9._-]+)/i)
+          const tid = tidMatch?.[1] || ''
+          let clickedSidebar = false
+          if (tid && page.url().includes('/messages/')) {
+            const sidebarLink = page.locator(`a[href*="/t/${tid}"]`).first()
+            if (await sidebarLink.isVisible({ timeout: 1500 }).catch(() => false)) {
+              clickedSidebar = await humanClick(sidebarLink)
+            }
+          }
+          if (!clickedSidebar) {
+            await page.goto(schedule.threadUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
+          }
+          await page.waitForSelector('div[role="main"]', { timeout: 8000 }).catch(() => {})
+          await sleep(randomInt(1800, 2900))
+          await recoverMessengerHistory(page, account.messengerPin)
+          await sleep(randomInt(800, 1400))
+
+          const convo = await readActiveChatPanel(page, schedule.candidateName, true)
+          const textMessages = convo.messages.filter((m) => m.text.length > 0).map(({ sender, text }) => ({ sender, text }))
+          const latestConfig = this.store.getAiConfig()
+          if (!this.replyRunning || !latestConfig.autoReplyMessages) break
+
+          const careRes = await this.aiService.generateInterviewFollowUpMessage(
+            action,
+            convo.candidateName || schedule.candidateName,
+            schedule.company,
+            schedule.interviewDateKey,
+            textMessages,
+            latestConfig,
+          )
+          if (!careRes.success) {
+            this.log(`⚠️ Chưa tạo được tin chăm lịch PV cho "${schedule.candidateName}": ${careRes.error}`)
+            continue
+          }
+          if (!careRes.shouldSend || !careRes.reply) {
+            this.store.markAiInterviewReminderSent(schedule.threadKey, action)
+            this.log(`⏭️ Bỏ qua nhắc lịch PV "${schedule.candidateName}" (${careRes.reason || 'không cần gửi'}).`)
+            continue
+          }
+
+          const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
+          if (await inputBox.isVisible({ timeout: 3000 }).catch(() => false)) {
+            await sleep(randomInt(1400, 2600))
+            if (await humanClick(inputBox)) {
+              await sleep(randomInt(420, 860))
+              await humanType(page, careRes.reply)
+              await sleep(randomInt(480, 960))
+              await page.keyboard.press('Enter')
+              await sleep(randomInt(1600, 2900))
+              sentAnyInCycle = true
+              interviewCareSentCount += 1
+              processedThreadsCount += 1
+              this.store.recordAiSentText(schedule.threadKey, careRes.reply)
+              this.store.markAiInterviewReminderSent(schedule.threadKey, action)
+              this.store.upsertAiInboxItem({
+                threadKey: schedule.threadKey,
+                threadUrl: schedule.threadUrl,
+                accountId: account.id,
+                accountUsername: accountLabel,
+                candidateName: convo.candidateName || schedule.candidateName,
+                lastMessage: careRes.reply,
+                status: 'ai_replied',
+                updatedAt: Date.now(),
+                messages: [...textMessages.slice(-24), { sender: 'me', text: careRes.reply }],
+              })
+              this.pushEvent('ai:data_updated', {})
+              await this.telegramBridge?.syncThreadMessages({
+                threadKey: schedule.threadKey,
+                threadUrl: schedule.threadUrl,
+                accountId: account.id,
+                accountLabel,
+                candidateName: convo.candidateName || schedule.candidateName,
+                messages: [...textMessages.slice(-10), { sender: 'me', text: careRes.reply }],
+              })
+              this.log(
+                action === 'pre_interview'
+                  ? `📅 [${accountLabel}] Đã nhắc lịch chống bom PV cho "${schedule.candidateName}" (${schedule.interviewDateKey}): "${careRes.reply}"`
+                  : `🌟 [${accountLabel}] Đã hỏi thăm sau PV cho "${schedule.candidateName}" (${schedule.interviewDateKey}): "${careRes.reply}"`,
+              )
+            }
+          }
+
+          if (idx < dueSchedules.length - 1 && !page.isClosed()) {
+            await sleep(randomInt(2000, 3800))
+          }
+        }
+      }
+
+      // 2.5. Kiểm tra & nhắn nhắc nhẹ ứng viên ĐÃ XEM (Seen) tin tuyển dụng (do AI hoặc Chủ đã nhắn) cách đây 1-3 ngày nhưng chưa trả lời
+      //      (cuộn nhẹ cột trái tới ~36 dòng để bắt cả khách nhắn 1-3 ngày trước đã trôi xuống dưới dòng #14).
+      let followUpSentCount = 0
+      const FOLLOWUP_PROBE_COOLDOWN_MS = 6 * 60 * 60 * 1000
+      if (isAutoReplyActive && processedThreadsCount < turnCap && !page.isClosed()) {
+        const filterEligibleFollowUps = (items: SidebarThreadPreview[]) =>
+          items.filter((item) => {
+            const key = normalizeThreadKey(item.href)
+            if (!key || this.store.isAiThreadHardPaused(key)) return false
+            if (
+              !this.store.isKnownAiRecruitmentThread(key, item.preview) &&
+              !looksLikeRecruitmentText(item.preview)
+            ) {
+              return false
+            }
+            const lastProbed = this.recentFollowUpProbeAt.get(key) ?? 0
+            if (lastProbed > 0 && Date.now() - lastProbed < FOLLOWUP_PROBE_COOLDOWN_MS) return false
+            const rec = this.store.getAiThreadFollowUp(key)
+            if (rec && rec.count >= 2) return false
+            return true
+          })
+
+        let rawFollowUpPool = [...allInboxScan.outgoingFollowUpCandidates]
+        if (filterEligibleFollowUps(rawFollowUpPool).length < 2) {
+          if (!returnedToAllTab) {
+            returnedToAllTab = true
+            if (await switchToAllInboxTab(page)) {
+              await sleep(randomInt(1200, 2100))
+            }
+          }
+          const deeper = await scanDeeperOutgoingFollowUpThreads(page, 36, 3)
+          const merged = new Map<string, SidebarThreadPreview>()
+          for (const item of [...rawFollowUpPool, ...deeper]) {
+            const k = normalizeThreadKey(item.href)
+            if (k && !merged.has(k)) merged.set(k, item)
+          }
+          rawFollowUpPool = Array.from(merged.values())
+        }
+
+        const eligibleFollowUpCandidates = filterEligibleFollowUps(rawFollowUpPool)
+          .sort((a, b) => (a.ageDays ?? 1) - (b.ageDays ?? 1))
+          .slice(0, Math.min(2, turnCap - processedThreadsCount))
+
+        for (let idx = 0; idx < eligibleFollowUpCandidates.length; idx++) {
+          if (!this.replyRunning || page.isClosed()) break
+          const thread = eligibleFollowUpCandidates[idx]
+          const threadKey = normalizeThreadKey(thread.href)
+
+          if (!returnedToAllTab) {
+            returnedToAllTab = true
+            if (await switchToAllInboxTab(page)) {
+              await sleep(randomInt(1200, 2100))
+            }
+          }
+
+          this.recentFollowUpProbeAt.set(threadKey, Date.now())
+          if (this.recentFollowUpProbeAt.size > 500) {
+            const oldestKey = this.recentFollowUpProbeAt.keys().next().value
+            if (oldestKey) this.recentFollowUpProbeAt.delete(oldestKey)
+          }
+
+          const tidMatch = thread.href.match(/\/messages\/(?:e2ee\/)?t\/([a-zA-Z0-9._-]+)/i)
+          const tid = tidMatch?.[1] || ''
+          let clickedSidebar = false
+          if (tid && page.url().includes('/messages/')) {
+            const sidebarLink = page.locator(`a[href*="/t/${tid}"]`).first()
+            if (await sidebarLink.isVisible({ timeout: 1500 }).catch(() => false)) {
+              clickedSidebar = await humanClick(sidebarLink)
+            }
+          }
+          if (!clickedSidebar) {
+            await page.goto(thread.href, { waitUntil: 'domcontentloaded', timeout: 30000 })
+          }
+          await page.waitForSelector('div[role="main"]', { timeout: 8000 }).catch(() => {})
+          await sleep(randomInt(1800, 2900))
+          await recoverMessengerHistory(page, account.messengerPin)
+          await sleep(randomInt(800, 1400))
+
+          const convo = await readActiveChatPanel(page, thread.label, true)
+          const textMessages = convo.messages.filter((m) => m.text.length > 0).map(({ sender, text }) => ({ sender, text }))
+          if (textMessages.length === 0) continue
+
+          const lastMsg = textMessages[textMessages.length - 1]
+          const themMessageCount = textMessages.filter((m) => m.sender === 'them').length
+          const fullTranscript = textMessages.map((m) => m.text).join('\n')
+          const isRecruitmentConversation =
+            this.store.isKnownAiRecruitmentThread(threadKey, thread.preview) ||
+            (lastMsg.sender === 'me' && this.store.isKnownAiSentText(threadKey, lastMsg.text)) ||
+            looksLikeRecruitmentText(fullTranscript)
+
+          const canFollowUp = shouldFollowUpSeenThread({
+            isPaused: this.store.isAiThreadHardPaused(threadKey),
+            isRecruitmentConversation,
+            lastSender: lastMsg.sender,
+            lastOutgoingSeen: Boolean(convo.lastOutgoingSeen),
+            ageDays: thread.ageDays ?? null,
+            themMessageCount,
+            record: this.store.getAiThreadFollowUp(threadKey),
+          })
+
+          if (!canFollowUp) {
+            if (lastMsg.sender === 'me' && !convo.lastOutgoingSeen) {
+              this.log(`👀 [${accountLabel}] "${convo.candidateName}" chưa xem tin trước đó -> không nhắn giục.`)
+            }
+            continue
+          }
+
+          const latestConfig = this.store.getAiConfig()
+          if (!this.replyRunning || !latestConfig.autoReplyMessages) break
+
+          const followUpRes = await this.aiService.generateSeenFollowUpMessage(
+            convo.candidateName,
+            textMessages,
+            latestConfig,
+          )
+          if (!followUpRes.success) {
+            this.log(`⚠️ AI chưa tạo được câu nhắc cho "${convo.candidateName}": ${followUpRes.error}`)
+            continue
+          }
+          if (!followUpRes.shouldFollowUp || !followUpRes.reply) {
+            this.store.recordAiThreadFollowUp(threadKey, themMessageCount)
+            this.log(`⏭️ Bỏ qua nhắn nhắc "${convo.candidateName}" (${followUpRes.reason || 'không phù hợp'}).`)
+            continue
+          }
+
+          const inputBox = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
+          if (await inputBox.isVisible({ timeout: 3000 }).catch(() => false)) {
+            await sleep(randomInt(1500, 2800))
+            if (await humanClick(inputBox)) {
+              await sleep(randomInt(420, 860))
+              await humanType(page, followUpRes.reply)
+              await sleep(randomInt(480, 960))
+              await page.keyboard.press('Enter')
+              await sleep(randomInt(1600, 2900))
+              sentAnyInCycle = true
+              followUpSentCount += 1
+              processedThreadsCount += 1
+              this.store.recordAiSentText(threadKey, followUpRes.reply)
+              this.store.recordAiThreadFollowUp(threadKey, themMessageCount)
+              this.store.upsertAiInboxItem({
+                threadKey,
+                threadUrl: thread.href,
+                accountId: account.id,
+                accountUsername: accountLabel,
+                candidateName: convo.candidateName,
+                lastMessage: followUpRes.reply,
+                status: 'ai_replied',
+                updatedAt: Date.now(),
+                messages: [...textMessages.slice(-24), { sender: 'me', text: followUpRes.reply }],
+              })
+              this.pushEvent('ai:data_updated', {})
+              await this.telegramBridge?.syncThreadMessages({
+                threadKey,
+                threadUrl: thread.href,
+                accountId: account.id,
+                accountLabel,
+                candidateName: convo.candidateName,
+                messages: [...textMessages.slice(-10), { sender: 'me', text: followUpRes.reply }],
+              })
+              this.log(
+                `🔔 [${accountLabel}] Đã nhắn nhắc nhẹ "${convo.candidateName}" (đã xem ${thread.ageDays} ngày chưa trả lời): "${followUpRes.reply}"`,
+              )
+            }
+          }
+
+          if (idx < eligibleFollowUpCandidates.length - 1 && !page.isClosed()) {
+            await sleep(randomInt(2200, 4200))
+          }
+        }
+      }
+
+      // 3. Nếu vẫn còn suất trong lượt -> ghé qua "Tin nhắn đang chờ" (Message Requests <= 3 ngày)
+      //    để không bỏ sót ứng viên lạ chủ động nhắn tin xin việc.
+      let requestCount = 0
+      if (processedThreadsCount < turnCap && (this.replyRunning || forceManualCheck) && !page.isClosed()) {
+        const rawRequests = await scanMessageRequestThreads(page, 5, 3)
+        const selectedRequests = selectHumanPriorityThreads({
+          unreadThreads: [],
+          recentInboxThreads: [],
+          requestThreads: rawRequests,
+          normalizeKey: normalizeThreadKey,
+          isPaused: (key) => this.store.isAiThreadHardPaused(key),
+          maxTotal: Math.min(2, turnCap - processedThreadsCount),
+          maxRequests: 2,
+          maxRecentAgeDays: 3,
+        })
+        requestCount = selectedRequests.length
+        if (selectedRequests.length > 0) {
+          this.log(`📬 [${accountLabel}] Phát hiện ${selectedRequests.length} Tin nhắn đang chờ gần đây (≤3 ngày), đang kiểm tra...`)
+          for (let idx = 0; idx < selectedRequests.length; idx++) {
+            if ((!this.replyRunning && !forceManualCheck) || page.isClosed()) break
+            await processThread(selectedRequests[idx])
+            processedThreadsCount += 1
+            if (idx < selectedRequests.length - 1 && !page.isClosed()) {
+              await sleep(randomInt(1800, 3600))
+            }
+          }
+        }
+      }
+
+      const totalFoundCount = allUnreadThreads.length + recentSelectedCount + requestCount + followUpSentCount + interviewCareSentCount
+      if (totalFoundCount === 0) {
+        this.log(`✅ [${accountLabel}] Đã kiểm tra Hộp thư chính, Chưa đọc, Lịch hẹn PV, Đã xem chưa rep & Tin nhắn chờ — hiện chưa có tin cần xử lý.`)
       }
       if (sentAnyInCycle && !page.isClosed()) {
         await sleep(randomInt(1800, 3400))
       }
-      return unreadThreads.length
+      return totalFoundCount
     } finally {
       if (!isCheckpoint && !page.isClosed()) {
         const latestCookies = await context.cookies().catch(() => [])

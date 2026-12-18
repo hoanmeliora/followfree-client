@@ -49,6 +49,90 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+export interface TelegramImagePayload {
+  mimeType: string
+  base64: string
+  hash: string
+}
+
+/**
+ * Formats upcoming interview schedules grouped by Today / Tomorrow / Later
+ * for the `/lichpv` command and evening DM daily recap.
+ */
+export function formatInterviewScheduleReport(params: {
+  schedules: ReadonlyArray<{
+    threadKey: string
+    candidateName: string
+    company?: string
+    interviewDateKey: string
+    accountId: string
+    preReminderSentAt?: number
+  }>
+  todayKey: string
+  tomorrowKey: string
+  getPhone?: (candidateName: string, threadKey: string) => string | undefined
+  getAccountName?: (accountId: string) => string | undefined
+  getTopicLink?: (threadKey: string) => string | undefined
+  onlyTomorrow?: boolean
+}): string {
+  const active = params.schedules
+    .filter((s) => s.interviewDateKey >= params.todayKey)
+    .sort((a, b) => a.interviewDateKey.localeCompare(b.interviewDateKey))
+
+  const formatLine = (s: (typeof active)[number], idx: number) => {
+    const phone = params.getPhone?.(s.candidateName, s.threadKey)
+    const accName = params.getAccountName?.(s.accountId)
+    const link = params.getTopicLink?.(s.threadKey)
+    const parts = [
+      `${idx + 1}. ${s.candidateName}`,
+      ...(phone ? [`📞 ${phone}`] : []),
+      ...(s.company ? [`🏢 ${s.company}`] : []),
+      ...(accName ? [`(nick: ${accName})`] : []),
+      ...(s.preReminderSentAt ? ['✅ đã nhắc'] : []),
+    ]
+    return link ? `${parts.join(' · ')}\n   🔗 ${link}` : parts.join(' · ')
+  }
+
+  const formatVnDate = (key: string) => {
+    const m = key.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+    return m ? `${m[3]}/${m[2]}/${m[1]}` : key
+  }
+
+  const todayList = active.filter((s) => s.interviewDateKey === params.todayKey)
+  const tomorrowList = active.filter((s) => s.interviewDateKey === params.tomorrowKey)
+  const laterList = active.filter((s) => s.interviewDateKey > params.tomorrowKey)
+
+  if (params.onlyTomorrow) {
+    if (tomorrowList.length === 0) {
+      return `📅 Lịch phỏng vấn ngày mai (${formatVnDate(params.tomorrowKey)}): chưa có ứng viên nào chốt lịch.`
+    }
+    return [
+      `📅 DANH SÁCH HẸN PHỎNG VẤN NGÀY MAI (${formatVnDate(params.tomorrowKey)} — ${tomorrowList.length} người):`,
+      ...tomorrowList.map(formatLine),
+    ].join('\n')
+  }
+
+  if (active.length === 0) {
+    return '📅 Hiện chưa có ứng viên nào có lịch hẹn phỏng vấn sắp tới.\n(Khi AI hoặc bạn chốt ngày PV qua chat / lệnh /bao, app sẽ tự lưu lịch tại đây & tự nhắn nhắc chống bom hẹn!)'
+  }
+
+  const sections: string[] = [`📅 LỊCH HẸN PHỎNG VẤN (${active.length} ứng viên):`]
+  if (todayList.length > 0) {
+    sections.push('', `🔥 HÔM NAY (${formatVnDate(params.todayKey)} — ${todayList.length} người):`, ...todayList.map(formatLine))
+  }
+  if (tomorrowList.length > 0) {
+    sections.push('', `📌 NGÀY MAI (${formatVnDate(params.tomorrowKey)} — ${tomorrowList.length} người):`, ...tomorrowList.map(formatLine))
+  }
+  if (laterList.length > 0) {
+    sections.push(
+      '',
+      `🗓️ SẮP TỚI (${laterList.length} người):`,
+      ...laterList.map((s, i) => `[${formatVnDate(s.interviewDateKey)}] ${formatLine(s, i)}`),
+    )
+  }
+  return sections.join('\n')
+}
+
 export class TelegramBridgeService {
   private running = false
   private abortController: AbortController | null = null
@@ -84,6 +168,32 @@ export class TelegramBridgeService {
       botToken: (cfg.telegramBotToken || '').trim(),
       defaultGroupId: (cfg.telegramDefaultGroupId || '').trim(),
       autoCheck: Boolean(cfg.telegramAutoCheck),
+    }
+  }
+
+  private async sendPhotoDetailed(
+    token: string,
+    chatId: string,
+    image: { mimeType: string; base64: string },
+    caption?: string,
+    topicId?: number,
+  ): Promise<{ ok: boolean; messageId?: number; description?: string }> {
+    try {
+      const form = new FormData()
+      form.append('chat_id', chatId)
+      if (topicId && topicId > 0) form.append('message_thread_id', String(topicId))
+      if (caption?.trim()) form.append('caption', caption.trim().slice(0, 1000))
+      const buf = Buffer.from(image.base64, 'base64')
+      const ext = image.mimeType.includes('png') ? 'png' : 'jpg'
+      form.append('photo', new Blob([buf], { type: image.mimeType || 'image/jpeg' }), `candidate.${ext}`)
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+        method: 'POST',
+        body: form,
+      })
+      const json = (await res.json()) as { ok: boolean; result?: { message_id?: number }; description?: string }
+      return { ok: Boolean(json.ok), messageId: json.result?.message_id, description: json.description }
+    } catch (err: any) {
+      return { ok: false, description: err?.message || 'Lỗi gửi ảnh Telegram' }
     }
   }
 
@@ -172,6 +282,7 @@ export class TelegramBridgeService {
         { command: 'autocheck', description: '🔔 Bật/tắt tự báo tin mỗi ~30p (không tự rep)' },
         { command: 'tuhoc', description: '🧬 Xem / xóa chiến thuật AI đã tự rút kinh nghiệm' },
         { command: 'bao', description: '🗣️ Báo nhanh còn tuyển/giờ PV để AI tự hẹn khách' },
+        { command: 'lichpv', description: '📅 Xem danh sách ứng viên hẹn phỏng vấn hôm nay & ngày mai' },
         { command: 'chu', description: '👤 Đăng ký tài khoản Chủ nhận inbox riêng khi AI cần hỏi' },
         { command: 'stats', description: '📊 Báo cáo nhanh hôm nay' },
         { command: 'trangthai', description: '🏷️ Đổi trạng thái ứng viên (trong Topic)' },
@@ -215,7 +326,14 @@ export class TelegramBridgeService {
     }, 5 * 60_000)
   }
 
-  private static getVietnamNow(): { dayKey: string; hour: number; dayStartMs: number; displayDate: string } {
+  private static getVietnamNow(): {
+    dayKey: string
+    tomorrowKey: string
+    hour: number
+    minute: number
+    dayStartMs: number
+    displayDate: string
+  } {
     const now = new Date()
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone: 'Asia/Ho_Chi_Minh',
@@ -223,15 +341,61 @@ export class TelegramBridgeService {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
+      minute: '2-digit',
       hour12: false,
     }).formatToParts(now)
     const y = parts.find((p) => p.type === 'year')?.value || '2026'
     const m = parts.find((p) => p.type === 'month')?.value || '01'
     const d = parts.find((p) => p.type === 'day')?.value || '01'
     const hour = Number(parts.find((p) => p.type === 'hour')?.value || 0) % 24
+    const minute = Number(parts.find((p) => p.type === 'minute')?.value || 0)
     const dayKey = `${y}-${m}-${d}`
     const dayStartMs = new Date(`${dayKey}T00:00:00+07:00`).getTime()
-    return { dayKey, hour, dayStartMs, displayDate: `${d}/${m}/${y}` }
+    const tomorrowParts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date(dayStartMs + 36 * 60 * 60 * 1000))
+    const ty = tomorrowParts.find((p) => p.type === 'year')?.value || y
+    const tm = tomorrowParts.find((p) => p.type === 'month')?.value || m
+    const td = tomorrowParts.find((p) => p.type === 'day')?.value || d
+    return { dayKey, tomorrowKey: `${ty}-${tm}-${td}`, hour, minute, dayStartMs, displayDate: `${d}/${m}/${y}` }
+  }
+
+  private buildInterviewScheduleMessage(onlyTomorrow = false): string {
+    const vn = TelegramBridgeService.getVietnamNow()
+    const schedules = this.store.getAiInterviewSchedules()
+    const careList = this.store.getAiCareCandidates()
+    const inboxList = this.store.getAiInboxItems()
+    const bindings = this.store.getTelegramTopicBindings()
+    return formatInterviewScheduleReport({
+      schedules,
+      todayKey: vn.dayKey,
+      tomorrowKey: vn.tomorrowKey,
+      onlyTomorrow,
+      getPhone: (candidateName, threadKey) => {
+        const fromCare = careList.find(
+          (c) => c.phone && c.name.trim().toLowerCase() === candidateName.trim().toLowerCase(),
+        )?.phone
+        if (fromCare) return fromCare
+        const inbox = inboxList.find((x) => x.threadKey === threadKey)
+        const textPool = (inbox?.messages || [])
+          .filter((m) => m.sender === 'them')
+          .map((m) => m.text)
+          .join('\n')
+        const extracted = extractVietnamesePhones(textPool)
+        return extracted[extracted.length - 1]
+      },
+      getAccountName: (accountId) => {
+        const acc = this.store.findAccountById(accountId)
+        return acc?.displayName || acc?.username
+      },
+      getTopicLink: (threadKey) => {
+        const b = bindings[threadKey]
+        return b ? TelegramBridgeService.buildTopicDeepLink(b.chatId, b.topicId) : undefined
+      },
+    })
   }
 
   private async maybeSendDailyReport(): Promise<void> {
@@ -240,12 +404,15 @@ export class TelegramBridgeService {
     const cfg = this.store.getAiConfig()
     const reportHour = Math.min(23, Math.max(0, Math.floor(cfg.activeEndHour ?? 21)))
     const vn = TelegramBridgeService.getVietnamNow()
-    if (vn.hour < reportHour) return
+    const reachedEveningRecap = vn.hour > 20 || (vn.hour === 20 && vn.minute >= 30) || vn.hour >= reportHour
+    if (!reachedEveningRecap) return
     if (this.store.getTelegramLastReportDay() === vn.dayKey) return
-    const chatId = this.resolveBroadcastChatId()
+    const ownerChatId = (cfg.telegramOwnerChatId || '').trim()
+    const chatId = ownerChatId || this.resolveBroadcastChatId()
     if (!chatId) return
     this.store.setTelegramLastReportDay(vn.dayKey)
-    await this.sendMessage(botToken, chatId, this.buildStatsReport('🌙 Báo cáo cuối ngày'))
+    const recapText = `${this.buildStatsReport('🌙 Báo cáo cuối ngày')}\n\n${this.buildInterviewScheduleMessage(true)}`
+    await this.sendMessage(botToken, chatId, recapText)
   }
 
   private buildStatsReport(title: string): string {
@@ -505,8 +672,10 @@ export class TelegramBridgeService {
     accountLabel?: string
     reason: string
     lastQuestion?: string
+    incomingImages?: TelegramImagePayload[]
+    silentImageEscalation?: boolean
   }): Promise<void> {
-    const { token, binding, candidateName, accountLabel, reason, lastQuestion } = params
+    const { token, binding, candidateName, accountLabel, reason, lastQuestion, incomingImages, silentImageEscalation } = params
     const cleanReason = reason.trim() || 'Ngoài dữ liệu công việc & FAQ'
     const ownerChatId = (this.store.getAiConfig().telegramOwnerChatId || '').trim()
     const accountSuffix = accountLabel ? ` (nick: ${accountLabel})` : ''
@@ -515,10 +684,29 @@ export class TelegramBridgeService {
       : ''
     const topicLink = TelegramBridgeService.buildTopicDeepLink(binding.chatId, binding.topicId)
     const topicLine = topicLink ? `\n• Mở Topic: ${topicLink}` : ''
+    const imagesToForward = (incomingImages || []).slice(0, 2)
 
     let dmSent = false
     if (ownerChatId) {
-      const dmText = `❓ AI cần hỏi Chủ về ứng viên ${candidateName}${accountSuffix}:${questionLine}\n• AI cần xác nhận: ${cleanReason}${topicLine}\n👉 Vuốt Reply trực tiếp vào tin này để báo AI (vd: "còn tuyển, sáng mai 8h30 PV") -> AI sẽ tự trả lời & hẹn khách sang Messenger!`
+      // Nếu ứng viên gửi ảnh -> chuyển thẳng ảnh gốc vào DM riêng của Chủ trước khi gửi tin báo
+      for (let i = 0; i < imagesToForward.length; i++) {
+        const photoCaption =
+          i === 0
+            ? `📸 Ảnh ứng viên ${candidateName}${accountSuffix} vừa gửi${imagesToForward.length > 1 ? ` (1/${imagesToForward.length})` : ''}`
+            : `📸 Ảnh ${i + 1}/${imagesToForward.length} từ ${candidateName}`
+        const photoRes = await this.sendPhotoDetailed(token, ownerChatId, imagesToForward[i], photoCaption)
+        if (photoRes.ok && photoRes.messageId) {
+          this.rememberOwnerQuestionMessage(ownerChatId, photoRes.messageId, {
+            threadKey: binding.threadKey,
+            candidateName,
+            reason: cleanReason,
+          })
+        }
+      }
+
+      const dmText = silentImageEscalation
+        ? `📸 Khách ${candidateName}${accountSuffix} vừa gửi ảnh nhưng AI không xem được (AI đã IM LẶNG chưa trả lời khách):${questionLine}\n• Lý do: ${cleanReason}${topicLine}\n👉 Chủ xem ảnh phía trên rồi vào Topic nhắn trực tiếp cho khách, hoặc vuốt Reply tin này để AI trả lời thay nhé!`
+        : `❓ AI cần hỏi Chủ về ứng viên ${candidateName}${accountSuffix}:${questionLine}\n• AI cần xác nhận: ${cleanReason}${topicLine}\n👉 Vuốt Reply trực tiếp vào tin này để báo AI (vd: "còn tuyển, sáng mai 8h30 PV") -> AI sẽ tự trả lời & hẹn khách sang Messenger!`
       const dmRes = await this.sendMessageDetailed(token, ownerChatId, dmText)
       if (dmRes.ok) {
         dmSent = true
@@ -532,7 +720,9 @@ export class TelegramBridgeService {
     if (!dmSent && binding.chatId) {
       const mention = this.getOwnerMentionPrefix()
       const botHint = this.botUsername ? `@${this.botUsername}` : 'bot này'
-      const fallbackText = `❓ ${mention}AI cần hỏi Chủ về ứng viên ${candidateName}:${questionLine}\n• AI cần xác nhận: ${cleanReason}\n👉 Vuốt Reply vào tin này (hoặc gõ /bao <nội dung>) để báo AI.\n⚠️ ${ownerChatId ? 'Bot không gửi được vào chat riêng của Chủ' : 'Bạn chưa mở chat riêng với bot'} nên bot tạm báo ở đây. Hãy mở chat riêng với ${botHint} rồi bấm /start để từ sau AI chỉ inbox riêng cho Chủ, không nhắn vào nhóm!`
+      const fallbackText = silentImageEscalation
+        ? `📸 ${mention}Khách ${candidateName} vừa gửi ảnh nhưng AI không xem được (AI đã IM LẶNG chưa trả lời khách):${questionLine}\n• Lý do: ${cleanReason}\n👉 Chủ xem ảnh trong Topic này rồi nhắn trực tiếp cho khách nhé!\n⚠️ ${ownerChatId ? 'Bot không gửi được vào chat riêng của Chủ' : 'Bạn chưa mở chat riêng với bot'} — mở chat riêng với ${botHint} bấm /start để từ sau nhận riêng.`
+        : `❓ ${mention}AI cần hỏi Chủ về ứng viên ${candidateName}:${questionLine}\n• AI cần xác nhận: ${cleanReason}\n👉 Vuốt Reply vào tin này (hoặc gõ /bao <nội dung>) để báo AI.\n⚠️ ${ownerChatId ? 'Bot không gửi được vào chat riêng của Chủ' : 'Bạn chưa mở chat riêng với bot'} nên bot tạm báo ở đây. Hãy mở chat riêng với ${botHint} rồi bấm /start để từ sau AI chỉ inbox riêng cho Chủ, không nhắn vào nhóm!`
       const groupRes = await this.sendMessageDetailed(token, binding.chatId, fallbackText, binding.topicId)
       this.rememberOwnerQuestionMessage(binding.chatId, groupRes.messageId, {
         threadKey: binding.threadKey,
@@ -668,6 +858,16 @@ export class TelegramBridgeService {
         const accountLabel = acc?.displayName || acc?.username || 'HR'
         await this.sendMessage(token, binding.chatId, `🤖 ${accountLabel}:\n${crafted.reply}`, binding.topicId)
       }
+      if (crafted.interviewDate) {
+        this.store.upsertAiInterviewSchedule({
+          threadKey: binding.threadKey,
+          threadUrl: binding.threadUrl,
+          accountId: binding.accountId,
+          candidateName: binding.candidateName,
+          company: crafted.interviewCompany,
+          interviewDateKey: crafted.interviewDate,
+        })
+      }
       if (binding.chatId && binding.topicId > 0) {
         if (
           crafted.suggestedStage === 'interview' &&
@@ -678,10 +878,13 @@ export class TelegramBridgeService {
           await this.applyPipelineStatus(token, binding, 'consulting')
         }
       }
+      const scheduleNote = crafted.interviewDate
+        ? `\n📅 Đã tự lưu lịch nhắc chống bom PV ngày ${crafted.interviewDate}${crafted.interviewCompany ? ` (${crafted.interviewCompany})` : ''}.`
+        : ''
       await this.sendMessage(
         token,
         targetChatId,
-        `✅ AI đã trả lời & hẹn khách ${binding.candidateName} theo xác nhận của Chủ:\n${crafted.reply}`,
+        `✅ AI đã trả lời & hẹn khách ${binding.candidateName} theo xác nhận của Chủ:\n${crafted.reply}${scheduleNote}`,
         targetTopicId,
         replyToMsgId,
       )
@@ -837,6 +1040,8 @@ export class TelegramBridgeService {
     hardQuestionReason?: string
     isRejectedSpam?: boolean
     suggestedStage?: 'consulting' | 'interview' | 'rejected'
+    incomingImages?: TelegramImagePayload[]
+    silentImageEscalation?: boolean
   }): Promise<void> {
     const { enabled, botToken, defaultGroupId } = this.getConfig()
     if (!enabled || !botToken) return
@@ -980,6 +1185,27 @@ export class TelegramBridgeService {
       }
     }
 
+    if (params.incomingImages && params.incomingImages.length > 0) {
+      for (const img of params.incomingImages.slice(0, 2)) {
+        const imgSig = createHash('sha1')
+          .update(`${params.threadKey}|${chatId}|${binding.topicId}|img|${img.hash}`)
+          .digest('hex')
+          .slice(0, 16)
+        if (syncedSet.has(imgSig)) continue
+        const photoRes = await this.sendPhotoDetailed(
+          botToken,
+          chatId,
+          img,
+          `📸 ${params.candidateName || binding.candidateName} vừa gửi ảnh`,
+          binding.topicId,
+        )
+        if (photoRes.ok) {
+          syncedSet.add(imgSig)
+          newSigs.push(imgSig)
+        }
+      }
+    }
+
     if (params.extraNote) {
       await this.sendMessage(botToken, chatId, params.extraNote, binding.topicId)
     }
@@ -1007,6 +1233,8 @@ export class TelegramBridgeService {
           accountLabel: params.accountLabel,
           reason: params.hardQuestionReason,
           lastQuestion: lastThemMsg,
+          incomingImages: params.incomingImages,
+          silentImageEscalation: params.silentImageEscalation,
         })
       }
     }
@@ -1168,14 +1396,26 @@ export class TelegramBridgeService {
           chatId,
           [
             '📋 Hướng dẫn điều khiển AI trong chat riêng:',
+            '• /lichpv — Xem danh sách ứng viên hẹn phỏng vấn hôm nay & ngày mai',
+            '• /stats — Xem báo cáo nhanh hôm nay',
             '• /aireply — Bật / tắt AI tự động trả lời tin nhắn Messenger từ xa',
             '• /nuoinick — Bật / tắt & xem tiến độ tự nuôi toàn bộ nick Facebook',
-            '• Khi có tin ❓ AI cần hỏi Chủ (hoặc ⏰ Nhắc lại), bạn vuốt Reply trực tiếp vào tin đó để báo (vd: "còn tuyển, sáng mai 8h30 PV") -> AI tự viết tin nhắn hẹn khách sang Messenger.',
+            '• Khi có tin ❓ AI cần hỏi Chủ (hoặc 📸 ảnh khách gửi AI không xem được), bạn vuốt Reply trực tiếp vào tin đó để báo (vd: "còn tuyển, sáng mai 8h30 PV") -> AI tự viết tin nhắn hẹn khách sang Messenger.',
             '• Nếu chỉ có 1 ứng viên đang chờ hỏi, bạn có thể gõ nhanh: /bao <nội dung>.',
           ].join('\n'),
           0,
           msg.message_id,
         )
+        return
+      }
+
+      if (text === '/lichpv' || text.startsWith('/lichpv@')) {
+        await this.sendMessage(token, chatId, this.buildInterviewScheduleMessage(false), 0, msg.message_id)
+        return
+      }
+
+      if (text === '/stats' || text.startsWith('/stats@')) {
+        await this.sendMessage(token, chatId, this.buildStatsReport('📊 Báo cáo nhanh'), 0, msg.message_id)
         return
       }
 
@@ -1377,6 +1617,11 @@ export class TelegramBridgeService {
 
     if (text === '/stats' || text.startsWith('/stats@')) {
       await this.sendMessage(token, chatId, this.buildStatsReport('📊 Báo cáo nhanh'), topicId, msg.message_id)
+      return
+    }
+
+    if (text === '/lichpv' || text.startsWith('/lichpv@')) {
+      await this.sendMessage(token, chatId, this.buildInterviewScheduleMessage(false), topicId, msg.message_id)
       return
     }
 

@@ -1545,6 +1545,182 @@ export class StoreService {
     return globalList.includes(norm)
   }
 
+  /**
+   * Returns true if a Messenger thread belongs to an AI-managed recruitment conversation
+   * (either tracked by threadKey in sent ledger / inbox / Telegram topic, or whose sidebar
+   * outgoing preview prefix matches a message sent by AI outreach/reply). Prevents ever
+   * nudging personal friends or family chats on the Facebook account.
+   */
+  isKnownAiRecruitmentThread(threadKey: string, outgoingSidebarPreview?: string): boolean {
+    if (threadKey) {
+      if (this.getAiSentTexts(threadKey).length > 0) return true
+      if (this.getAiInboxItems().some((x) => x.threadKey === threadKey)) return true
+      if (this.getTelegramTopicBinding(threadKey)) return true
+    }
+    const stripped = (outgoingSidebarPreview || '')
+      .replace(/^(?:tin nhắn chưa đọc|unread messages?)\s*:\s*/i, '')
+      .replace(/^(?:•\s*)?(?:bạn|you)\s*:\s*/i, '')
+      .replace(/(?:\.\.\.|…)+$/g, '')
+      .trim()
+    const normPrefix = this.normalizeLedgerText(stripped)
+    if (normPrefix.length < 12) return false
+    const globalList = ((this.store as any).get('aiGlobalSentTexts') as string[]) ?? []
+    return globalList.some((sent) => sent.startsWith(normPrefix) || normPrefix.startsWith(sent))
+  }
+
+  // --- Seen-but-no-reply gentle follow-up tracking (persisted across restarts) ---
+  getAiThreadFollowUp(
+    threadKey: string,
+  ): { count: number; lastFollowUpAt: number; lastThemMessageCount: number } | null {
+    if (!threadKey) return null
+    const all =
+      ((this.store as any).get('aiThreadFollowUps') as Record<
+        string,
+        { count: number; lastFollowUpAt: number; lastThemMessageCount: number }
+      >) ?? {}
+    return all[threadKey] ?? null
+  }
+
+  recordAiThreadFollowUp(
+    threadKey: string,
+    themMessageCount: number,
+  ): { count: number; lastFollowUpAt: number; lastThemMessageCount: number } {
+    const all =
+      ((this.store as any).get('aiThreadFollowUps') as Record<
+        string,
+        { count: number; lastFollowUpAt: number; lastThemMessageCount: number }
+      >) ?? {}
+    const prev = all[threadKey]
+    const next = {
+      count: (prev?.count ?? 0) + 1,
+      lastFollowUpAt: Date.now(),
+      lastThemMessageCount: Math.max(0, themMessageCount),
+    }
+    all[threadKey] = next
+    const keys = Object.keys(all)
+    if (keys.length > 1000) {
+      delete all[keys[0]]
+    }
+    ;(this.store as any).set('aiThreadFollowUps', all)
+    return next
+  }
+
+  // --- Pro-recruiter interview schedule tracking (pre-interview anti-no-show + post-interview check-in) ---
+  getAiInterviewSchedules(): Array<{
+    threadKey: string
+    threadUrl: string
+    accountId: string
+    candidateName: string
+    company?: string
+    interviewDateKey: string
+    preReminderSentAt?: number
+    postCheckSentAt?: number
+    createdAt: number
+    updatedAt: number
+  }> {
+    const map =
+      ((this.store as any).get('aiInterviewSchedules') as Record<
+        string,
+        {
+          threadKey: string
+          threadUrl: string
+          accountId: string
+          candidateName: string
+          company?: string
+          interviewDateKey: string
+          preReminderSentAt?: number
+          postCheckSentAt?: number
+          createdAt: number
+          updatedAt: number
+        }
+      >) ?? {}
+    return Object.values(map).sort((a, b) => a.interviewDateKey.localeCompare(b.interviewDateKey))
+  }
+
+  upsertAiInterviewSchedule(entry: {
+    threadKey: string
+    threadUrl: string
+    accountId: string
+    candidateName: string
+    company?: string
+    interviewDateKey: string
+  }): void {
+    if (!entry.threadKey || !/^\d{4}-\d{2}-\d{2}$/.test(entry.interviewDateKey)) return
+    const map =
+      ((this.store as any).get('aiInterviewSchedules') as Record<
+        string,
+        {
+          threadKey: string
+          threadUrl: string
+          accountId: string
+          candidateName: string
+          company?: string
+          interviewDateKey: string
+          preReminderSentAt?: number
+          postCheckSentAt?: number
+          createdAt: number
+          updatedAt: number
+        }
+      >) ?? {}
+    const existing = map[entry.threadKey]
+    const dateChanged = Boolean(existing && existing.interviewDateKey !== entry.interviewDateKey)
+    const now = Date.now()
+    map[entry.threadKey] = {
+      threadKey: entry.threadKey,
+      threadUrl: entry.threadUrl || existing?.threadUrl || '',
+      accountId: entry.accountId || existing?.accountId || '',
+      candidateName: entry.candidateName || existing?.candidateName || 'Ứng viên',
+      company: entry.company?.trim() || existing?.company,
+      interviewDateKey: entry.interviewDateKey,
+      // Reset reminder timestamps only if the candidate rescheduled to a brand new date
+      preReminderSentAt: dateChanged ? undefined : existing?.preReminderSentAt,
+      postCheckSentAt: dateChanged ? undefined : existing?.postCheckSentAt,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    }
+    // Prune stale schedules older than 7 days to keep electron-store clean
+    const cutoffMs = now - 7 * 24 * 60 * 60 * 1000
+    for (const [k, v] of Object.entries(map)) {
+      const parsed = Date.parse(`${v.interviewDateKey}T00:00:00Z`)
+      if (!Number.isNaN(parsed) && parsed < cutoffMs) {
+        delete map[k]
+      }
+    }
+    ;(this.store as any).set('aiInterviewSchedules', map)
+    this.scheduleDriveBackup()
+  }
+
+  markAiInterviewReminderSent(threadKey: string, kind: 'pre_interview' | 'post_interview'): void {
+    if (!threadKey) return
+    const map =
+      ((this.store as any).get('aiInterviewSchedules') as Record<
+        string,
+        {
+          threadKey: string
+          threadUrl: string
+          accountId: string
+          candidateName: string
+          company?: string
+          interviewDateKey: string
+          preReminderSentAt?: number
+          postCheckSentAt?: number
+          createdAt: number
+          updatedAt: number
+        }
+      >) ?? {}
+    const existing = map[threadKey]
+    if (!existing) return
+    const now = Date.now()
+    if (kind === 'pre_interview') {
+      existing.preReminderSentAt = now
+    } else {
+      existing.postCheckSentAt = now
+    }
+    existing.updatedAt = now
+    ;(this.store as any).set('aiInterviewSchedules', map)
+    this.scheduleDriveBackup()
+  }
+
   recordAiSentText(threadKey: string, text: string): void {
     const norm = this.normalizeLedgerText(text)
     if (!threadKey || !norm) return
@@ -1571,6 +1747,32 @@ export class StoreService {
   isAiThreadPaused(threadKey: string): boolean {
     const all = this.getAiPausedThreads()
     return Boolean(all[threadKey])
+  }
+
+  /**
+   * Returns true only when the thread is hard-paused (awaiting owner answer on a difficult
+   * question or stopped due to spam/rejection). Threads previously touched by the owner
+   * (`owner_takeover`) are NOT blocked when the owner turns AI auto-reply back ON.
+   */
+  isAiThreadHardPaused(threadKey: string): boolean {
+    const entry = this.getAiPausedThreads()[threadKey]
+    return Boolean(entry && entry.reason === 'hard_question')
+  }
+
+  clearOwnerTakeoverPauses(): number {
+    const all = this.getAiPausedThreads()
+    let cleared = 0
+    for (const [key, entry] of Object.entries(all)) {
+      if (entry?.reason === 'owner_takeover') {
+        delete all[key]
+        cleared += 1
+      }
+    }
+    if (cleared > 0) {
+      ;(this.store as any).set('aiPausedThreads', all)
+      this.scheduleDriveBackup()
+    }
+    return cleared
   }
 
   pauseAiThread(entry: Omit<AiPausedThread, 'pausedAt'>): void {
