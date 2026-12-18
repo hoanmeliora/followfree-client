@@ -22,8 +22,12 @@ const {
   sanitizePublicCommentText,
   extractGroupRootUrlFromPostUrl,
   canAccountJoinGroupNow,
+  computeAnonymousLeadDeferPlan,
   MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY,
   MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS,
+  MAX_ANONYMOUS_LEAD_DEFER_ATTEMPTS,
+  PENDING_GROUP_APPROVAL_RETRY_MS,
+  RATE_LIMITED_GROUP_JOIN_RETRY_MS,
 } = require('../dist-electron/services/messenger/outreach.runner.js')
 const {
   DEFAULT_OUTREACH_COMMENT_TEMPLATES,
@@ -844,5 +848,40 @@ test('anonymous job-seeker posts route to public commenting with Zalo contact, s
   assert.equal(
     canAccountJoinGroupNow({ groupJoinsToday: MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY, lastGroupJoinAt: 0 }, now).allowed,
     false,
+  )
+
+  // Anonymous lead defer planner hands off to another active main account first, then retries after cooldown, then stops at cap
+  assert.deepEqual(
+    computeAnonymousLeadDeferPlan({
+      reason: 'pending_approval',
+      attemptsSoFar: 0,
+      hasOtherUntriedActiveAccount: true,
+    }),
+    { shouldDefer: true, retryAfterMs: 0, clearTriedAccounts: false },
+  )
+  assert.deepEqual(
+    computeAnonymousLeadDeferPlan({
+      reason: 'pending_approval',
+      attemptsSoFar: 1,
+      hasOtherUntriedActiveAccount: false,
+    }),
+    { shouldDefer: true, retryAfterMs: PENDING_GROUP_APPROVAL_RETRY_MS, clearTriedAccounts: true },
+  )
+  assert.deepEqual(
+    computeAnonymousLeadDeferPlan({
+      reason: 'rate_limited',
+      attemptsSoFar: 1,
+      hasOtherUntriedActiveAccount: false,
+      hitDailyJoinCap: false,
+    }),
+    { shouldDefer: true, retryAfterMs: RATE_LIMITED_GROUP_JOIN_RETRY_MS, clearTriedAccounts: true },
+  )
+  assert.deepEqual(
+    computeAnonymousLeadDeferPlan({
+      reason: 'pending_approval',
+      attemptsSoFar: MAX_ANONYMOUS_LEAD_DEFER_ATTEMPTS,
+      hasOtherUntriedActiveAccount: true,
+    }),
+    { shouldDefer: false, retryAfterMs: 0, clearTriedAccounts: false },
   )
 })

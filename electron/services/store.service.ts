@@ -642,7 +642,7 @@ export class StoreService {
    * the owner and any `paused` status set by the owner.
    */
   private ensureInitialJobsSeeded(): void {
-    const CURRENT_SEED_VERSION = '2026-12-18-qisda-wnc-v4'
+    const CURRENT_SEED_VERSION = '2026-12-18-qisda-wnc-v5'
     try {
       const appliedVersion = (this.store as any).get('initialJobsSeedVersion')
       if (appliedVersion === CURRENT_SEED_VERSION) return
@@ -667,11 +667,15 @@ export class StoreService {
       if (!alreadySeededOnce && !hasExistingJobs) {
         nextJobs = seedEntries
       } else if (existingJobs.some((j) => seedMap.has(j.id))) {
-        // Refresh only built-in seed entries that still exist in the owner's list (respecting deletions & paused state)
+        // Refresh only built-in seed entries that still exist in the owner's list (respecting deletions, custom contactInfo & paused state)
         nextJobs = existingJobs.map((existing) => {
           const fresh = seedMap.get(existing.id)
           if (!fresh) return existing
-          return { ...fresh, status: existing.status === 'paused' ? 'paused' : 'active' }
+          return {
+            ...fresh,
+            contactInfo: existing.contactInfo?.trim() ? existing.contactInfo : fresh.contactInfo,
+            status: existing.status === 'paused' ? 'paused' : 'active',
+          }
         })
       }
 

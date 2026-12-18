@@ -105,6 +105,7 @@ test('initial-jobs.json seed file is valid and prioritizes Qisda and WNC', () =>
   assert.match(jobs[4].requirements || '', /CV/i)
   for (const job of jobs) {
     assert.ok(job.id && job.title && job.status === 'active')
+    assert.equal(job.contactInfo, '0888928522')
     assert.equal(/phỏng vấn hằng ngày/i.test(job.interviewSchedule || ''), false)
   }
 })

@@ -1665,19 +1665,20 @@ export class AiMessengerService {
         }
       }
 
-      // 3. Nếu vẫn còn suất việc phụ -> ghé qua "Tin nhắn đang chờ" (Message Requests <= 3 ngày)
-      //    để không bỏ sót ứng viên lạ chủ động nhắn tin xin việc.
+      // 3. Luôn tách riêng suất ghé "Tin nhắn đang chờ" (Message Requests <= 3 ngày, tối đa 5 tin/lượt)
+      //    để dù hộp thư chính đông khách cũng không bỏ sót ứng viên lạ/ẩn danh chủ động nhắn tin xin việc.
+      const MAX_MESSAGE_REQUESTS_PER_PASS = 5
       let requestCount = 0
-      if (processedThreadsCount < secondaryTurnCap && (this.replyRunning || forceManualCheck) && !page.isClosed()) {
-        const rawRequests = await scanMessageRequestThreads(page, 5, 3)
+      if (repliedCountInSession < 25 && (this.replyRunning || forceManualCheck) && !page.isClosed()) {
+        const rawRequests = await scanMessageRequestThreads(page, 8, 3)
         const selectedRequests = selectHumanPriorityThreads({
           unreadThreads: [],
           recentInboxThreads: [],
           requestThreads: rawRequests,
           normalizeKey: normalizeThreadKey,
           isPaused: (key) => this.store.isAiThreadHardPaused(key),
-          maxTotal: Math.min(2, secondaryTurnCap - processedThreadsCount),
-          maxRequests: 2,
+          maxTotal: MAX_MESSAGE_REQUESTS_PER_PASS,
+          maxRequests: MAX_MESSAGE_REQUESTS_PER_PASS,
           maxRecentAgeDays: 3,
         })
         requestCount = selectedRequests.length

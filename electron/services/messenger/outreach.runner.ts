@@ -169,6 +169,37 @@ export function sanitizePublicCommentText(text: string): string {
 
 export const MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY = 4
 export const MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS = 15 * 60 * 1000
+export const MAX_ANONYMOUS_LEAD_DEFER_ATTEMPTS = 3
+export const PENDING_GROUP_APPROVAL_RETRY_MS = 60 * 60 * 1000
+export const RATE_LIMITED_GROUP_JOIN_RETRY_MS = 16 * 60 * 1000
+
+/**
+ * Decides whether an anonymous/fallback post that could not be commented on right now
+ * (because the group requires admin approval or the main account hit its join-safety cap)
+ * should be handed off to another active main account or retried after a cooldown,
+ * instead of discarding the job seeker immediately.
+ */
+export function computeAnonymousLeadDeferPlan(params: {
+  reason: 'pending_approval' | 'rate_limited'
+  attemptsSoFar: number
+  hasOtherUntriedActiveAccount: boolean
+  hitDailyJoinCap?: boolean
+}): { shouldDefer: boolean; retryAfterMs: number; clearTriedAccounts: boolean } {
+  if (params.attemptsSoFar >= MAX_ANONYMOUS_LEAD_DEFER_ATTEMPTS) {
+    return { shouldDefer: false, retryAfterMs: 0, clearTriedAccounts: false }
+  }
+  if (params.hasOtherUntriedActiveAccount) {
+    return { shouldDefer: true, retryAfterMs: 0, clearTriedAccounts: false }
+  }
+  if (params.reason === 'pending_approval') {
+    return { shouldDefer: true, retryAfterMs: PENDING_GROUP_APPROVAL_RETRY_MS, clearTriedAccounts: true }
+  }
+  return {
+    shouldDefer: true,
+    retryAfterMs: params.hitDailyJoinCap ? 2 * 60 * 60 * 1000 : RATE_LIMITED_GROUP_JOIN_RETRY_MS,
+    clearTriedAccounts: true,
+  }
+}
 
 /** Extracts the canonical Facebook group root URL from a group post/permalink URL. */
 export function extractGroupRootUrlFromPostUrl(postUrl?: string): string | null {
@@ -287,6 +318,9 @@ export class AiOutreachRunner {
   private readonly accountLastOutreachAt = new Map<string, number>()
   private readonly accountLastSessionEndedAt = new Map<string, number>()
   private readonly leadFailureCounts = new Map<string, number>()
+  private readonly leadDeferredUntil = new Map<string, number>()
+  private readonly leadDeferredAccounts = new Map<string, Set<string>>()
+  private readonly leadDeferAttempts = new Map<string, number>()
 
   constructor(
     private readonly store: StoreService,
@@ -301,8 +335,23 @@ export class AiOutreachRunner {
     private readonly onOutreachSent?: (accountId: string) => void,
   ) {}
 
-  hasUnclaimedNewLeads(): boolean {
-    return this.store.getLeads().some((l) => l.status === 'new' && !this.claimedLeadIds.has(l.id))
+  private isLeadEligibleForAccount(leadId: string, accountId?: string, now = Date.now()): boolean {
+    if (this.claimedLeadIds.has(leadId)) return false
+    const deferredUntil = this.leadDeferredUntil.get(leadId) ?? 0
+    if (deferredUntil > now) return false
+    if (accountId && this.leadDeferredAccounts.get(leadId)?.has(accountId)) return false
+    return true
+  }
+
+  private clearLeadDeferState(leadId: string): void {
+    this.leadDeferredUntil.delete(leadId)
+    this.leadDeferredAccounts.delete(leadId)
+    this.leadDeferAttempts.delete(leadId)
+  }
+
+  hasUnclaimedNewLeads(accountId?: string): boolean {
+    const now = Date.now()
+    return this.store.getLeads().some((l) => l.status === 'new' && this.isLeadEligibleForAccount(l.id, accountId, now))
   }
 
   hasReadyAccount(config: AiConfig): boolean {
@@ -613,10 +662,11 @@ export class AiOutreachRunner {
     }
   }
 
-  private claimNextNewLead(): ReturnType<StoreService['getLeads']>[number] | null {
+  private claimNextNewLead(accountId: string): ReturnType<StoreService['getLeads']>[number] | null {
+    const now = Date.now()
     const next = this.store
       .getLeads()
-      .filter((l) => l.status === 'new' && !this.claimedLeadIds.has(l.id))
+      .filter((l) => l.status === 'new' && this.isLeadEligibleForAccount(l.id, accountId, now))
       .sort((a, b) => a.timestamp - b.timestamp || a.id.localeCompare(b.id))[0]
     if (!next) return null
     this.claimedLeadIds.add(next.id)
@@ -641,7 +691,7 @@ export class AiOutreachRunner {
     let rejectedCount = 0
     for (let attempt = 0; attempt < maxVerifyAttempts; attempt++) {
       if (!this.isOutreachRunning()) break
-      const lead = this.claimNextNewLead()
+      const lead = this.claimNextNewLead(account.id)
       if (!lead) {
         return { status: 'empty', rejectedCount }
       }
@@ -895,7 +945,7 @@ export class AiOutreachRunner {
         const candidate = currentCandidate
         currentCandidate = null
 
-        let outcome: 'sent' | 'friend_requested' | 'rejected' | 'error' | 'stop_account' | 'checkpoint' = 'rejected'
+        let outcome: 'sent' | 'friend_requested' | 'deferred' | 'rejected' | 'error' | 'stop_account' | 'checkpoint' = 'rejected'
         const candidateIsAnonymous = isAnonymousLead(candidate.lead.authorName, candidate.lead.authorUrl)
         const candidateUserKey = candidateIsAnonymous ? null : normalizeFacebookProfileLink(candidate.lead.authorUrl)
         const candidatePostKey = candidateIsAnonymous ? normalizeFacebookPostDedupKey(candidate.lead.postUrl) : null
@@ -1477,7 +1527,7 @@ export class AiOutreachRunner {
     pronoun: string,
     verdictId: string,
     config: AiConfig,
-  ): Promise<'sent' | 'friend_requested' | 'rejected' | 'error' | 'stop_account' | 'checkpoint'> {
+  ): Promise<'sent' | 'friend_requested' | 'deferred' | 'rejected' | 'error' | 'stop_account' | 'checkpoint'> {
     const mode = config.outreachMode || 'dm_and_friend'
     const cleanAuthorName = cleanLeadAuthorName(lead.authorName) || lead.authorName
     const isAnonymous = isAnonymousLead(cleanAuthorName, lead.authorUrl)
@@ -1634,6 +1684,7 @@ export class AiOutreachRunner {
 
       const isCommentFromOtherPost = isCommentLeadFromOtherPost(lead.id)
       let commentFailureReason = ''
+      let deferReason: 'pending_approval' | 'rate_limited' | null = null
       if (!sent && !isCommentFromOtherPost && lead.postUrl && lead.postUrl.includes('facebook.com')) {
         if (this.store.isFacebookPostCommented(lead.postUrl)) {
           commentFailureReason = 'Bài viết này đã từng bình luận mời việc trước đó (tránh lặp)'
@@ -1669,8 +1720,10 @@ export class AiOutreachRunner {
               await this.checkSecurityWarningPopup(page, account)
               commentOutcome = await this.openAndSubmitPostComment(page, commentText)
             } else if (joinOutcome === 'pending_approval') {
+              deferReason = 'pending_approval'
               commentFailureReason = 'Đã gửi yêu cầu tham gia nhóm, đang chờ QTV duyệt nên chưa bình luận được ngay'
             } else if (joinOutcome === 'rate_limited') {
+              deferReason = 'rate_limited'
               commentFailureReason = 'Nick chính đã đạt giới hạn an toàn vào nhóm lúc này (tạm nghỉ để giữ nick)'
             }
           }
@@ -1692,6 +1745,7 @@ export class AiOutreachRunner {
 
       if (sent) {
         this.leadFailureCounts.delete(lead.id)
+        this.clearLeadDeferState(lead.id)
         this.store.updateLeadStatus(lead.id, 'contacted')
         if (!isAnonymous && lead.authorUrl) {
           this.store.markFacebookUserContacted(lead.authorUrl)
@@ -1702,7 +1756,52 @@ export class AiOutreachRunner {
         this.store.incrementAccountDailyOutreach(account.id)
         this.finishVerdict(verdictId, sentVia === 'comment' ? 'sent_comment' : 'sent_dm')
         return 'sent'
+      } else if (deferReason) {
+        const triedSet = this.leadDeferredAccounts.get(lead.id) ?? new Set<string>()
+        triedSet.add(account.id)
+        this.leadDeferredAccounts.set(lead.id, triedSet)
+
+        const attemptsSoFar = this.leadDeferAttempts.get(lead.id) ?? 0
+        const hasOtherUntriedActiveAccount = this.store
+          .getAiAccounts()
+          .some(
+            (a) =>
+              (a.platform || '').toUpperCase() === 'FACEBOOK' &&
+              a.status === 'ACTIVE' &&
+              !triedSet.has(a.id),
+          )
+        const dailyStats = this.store.getAccountDailyStats(account.id)
+        const plan = computeAnonymousLeadDeferPlan({
+          reason: deferReason,
+          attemptsSoFar,
+          hasOtherUntriedActiveAccount,
+          hitDailyJoinCap: (dailyStats.groupJoinsToday ?? 0) >= MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY,
+        })
+
+        if (plan.shouldDefer) {
+          this.leadDeferAttempts.set(lead.id, attemptsSoFar + 1)
+          if (plan.clearTriedAccounts) {
+            this.leadDeferredAccounts.delete(lead.id)
+          }
+          if (plan.retryAfterMs > 0) {
+            this.leadDeferredUntil.set(lead.id, Date.now() + plan.retryAfterMs)
+          }
+          const deferNote =
+            plan.retryAfterMs > 0
+              ? `${commentFailureReason} -> giữ lại để thử bình luận sau ~${Math.round(plan.retryAfterMs / 60_000)} phút (${attemptsSoFar + 1}/${MAX_ANONYMOUS_LEAD_DEFER_ATTEMPTS})`
+              : `${commentFailureReason} -> giữ lại nhường nick chính khác đã vào nhóm bình luận (${attemptsSoFar + 1}/${MAX_ANONYMOUS_LEAD_DEFER_ATTEMPTS})`
+          this.log(`⏳ [${account.username}] ${deferNote}`)
+          this.finishVerdict(verdictId, 'failed', deferNote)
+          return 'deferred'
+        }
+
+        this.clearLeadDeferState(lead.id)
+        this.store.updateLeadStatus(lead.id, 'read')
+        this.log(`⚠️ Bỏ qua "${lead.authorName}" sau ${attemptsSoFar} lần thử vào nhóm không bình luận được (${commentFailureReason}).`)
+        this.finishVerdict(verdictId, 'failed', commentFailureReason)
+        return 'rejected'
       } else {
+        this.clearLeadDeferState(lead.id)
         this.store.updateLeadStatus(lead.id, 'read')
         const reason =
           commentFailureReason || 'Không mở được khung chat/bình luận (nút Nhắn tin bị ẩn hoặc bài của HR)'
