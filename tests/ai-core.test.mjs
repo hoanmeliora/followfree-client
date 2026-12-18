@@ -120,11 +120,11 @@ test('sanitizeLearnedRule keeps tactical advice and rejects volatile money/phone
   assert.equal(sanitizeLearnedRule('Quá ngắn'), undefined)
 })
 
-test('initial-faqs.json seed file is emitted and contains 12 expert KCN recruitment scenarios', () => {
+test('initial-faqs.json seed file is emitted and contains 15 expert KCN recruitment scenarios', () => {
   const faqSeedPath = path.resolve('dist-electron/data/initial-faqs.json')
   const faqs = JSON.parse(fs.readFileSync(faqSeedPath, 'utf8'))
   assert.equal(Array.isArray(faqs), true)
-  assert.equal(faqs.length, 12)
+  assert.equal(faqs.length, 15)
   for (const item of faqs) {
     assert.ok(item.id && item.question && item.answer)
     assert.equal(/[–—]/.test(item.answer), false)

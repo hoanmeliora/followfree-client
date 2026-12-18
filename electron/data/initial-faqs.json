@@ -70,5 +70,23 @@
     "question": "Em có bằng cấp / kinh nghiệm / tiếng Trung muốn ứng tuyển vị trí Quản lý, Tổ trưởng, Ca trưởng, QC, Kho, Y tế, An ninh hoặc Trợ lý có không? Có cần CV không?",
     "answer": "Dạ có nha anh/chị ơi, bên em ở Đồng Văn ngoài công nhân còn tuyển nhiều vị trí khối quản lý với văn phòng theo từng tuần như kho, QC, y tế, an ninh, tổ trưởng, ca trưởng với trợ lý tiếng Trung nữa. Mấy chức vụ quản lý hay chuyên môn thường cần in CV mang theo khi phỏng vấn, mình có kinh nghiệm mảng nào rồi để em hỏi lịch tuần này cho mình nhé?",
     "source": "manual"
+  },
+  {
+    "id": "faq_expert_meals_environment",
+    "question": "Làm ở QISDA với WNC ăn uống thế nào, có bao ăn cơm ca không, môi trường có điều hòa phòng sạch không?",
+    "answer": "Dạ cả QISDA với WNC đều có hỗ trợ ăn ca miễn phí tại nhà ăn công ty luôn nha anh/chị, tăng ca thì có thêm suất ăn phụ nữa. Môi trường xưởng điện tử điều hòa sạch sẽ, có khu mặc đồ chống tĩnh điện gọn gàng lắm ạ.",
+    "source": "manual"
+  },
+  {
+    "id": "faq_expert_tattoo_experience",
+    "question": "Chưa có kinh nghiệm, không có bằng cấp hoặc có hình xăm nhỏ kín thì có vào làm QISDA / WNC được không?",
+    "answer": "Dạ chưa có kinh nghiệm hay không cần bằng cấp đều vào làm công nhân được hết ạ, chỉ cần biết đọc viết là vào công ty đào tạo từ đầu luôn. Hình xăm nhỏ kín che được áo dài tay thì thường vẫn nhận bình thường nha, còn nếu hình xăm lộ ở cổ, mặt hay bàn tay thì mình nhắn kỹ vị trí để em hỏi lại xưởng cho chắc trước khi đi đỡ mất công ạ.",
+    "source": "manual"
+  },
+  {
+    "id": "faq_expert_health_check_process",
+    "question": "Đi phỏng vấn QISDA / WNC có cần khám sức khỏe không, phỏng vấn có khó không?",
+    "answer": "Dạ phỏng vấn công nhân nhẹ nhàng lắm ạ, chủ yếu kiểm tra thông tin CCCD gốc gắn chip với hỏi qua sức khỏe, ca làm thôi. Khi đỗ vào làm chính thức thì bên nhân sự sẽ hướng dẫn làm thủ tục khám sức khỏe theo quy định của nhà máy luôn, mình cứ mang CCCD gốc đi phỏng vấn trước nhé.",
+    "source": "manual"
   }
 ]

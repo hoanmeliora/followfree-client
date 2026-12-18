@@ -600,7 +600,7 @@ export class StoreService {
    * the owner and any `paused` status set by the owner.
    */
   private ensureInitialJobsSeeded(): void {
-    const CURRENT_SEED_VERSION = '2026-12-18-qisda-wnc-v3'
+    const CURRENT_SEED_VERSION = '2026-12-18-qisda-wnc-v4'
     try {
       const appliedVersion = (this.store as any).get('initialJobsSeedVersion')
       if (appliedVersion === CURRENT_SEED_VERSION) return
@@ -653,27 +653,43 @@ export class StoreService {
   }
 
   /**
-   * One-time seed of baseline expert KCN recruitment FAQs when the FAQ store is empty.
-   * Owners can freely edit or delete any seeded FAQ item from the UI afterward.
+   * Seeds baseline expert KCN recruitment FAQs on first launch, and appends any
+   * newly added built-in FAQ IDs when the seed version updates without ever
+   * overwriting or deleting owner-edited FAQs.
    */
   private ensureInitialFaqsSeeded(): void {
+    const CURRENT_FAQ_SEED_VERSION = '2026-12-18-qisda-wnc-faq-v2'
     try {
-      if ((this.store as any).get('initialFaqsSeeded') === true) return
+      const appliedVersion = (this.store as any).get('initialFaqsSeedVersion')
+      if (appliedVersion === CURRENT_FAQ_SEED_VERSION) return
+      if (!Array.isArray(initialFaqsSeed) || initialFaqsSeed.length === 0) return
+
       const existing = this.getAiFaqItems()
-      if (existing.length === 0 && Array.isArray(initialFaqsSeed) && initialFaqsSeed.length > 0) {
-        const now = Date.now()
-        const seeded: AiFaqItem[] = (initialFaqsSeed as Array<Omit<AiFaqItem, 'createdAt'>>).map((item, idx) => ({
+      const alreadySeededOnce = (this.store as any).get('initialFaqsSeeded') === true
+      const now = Date.now()
+      const seedEntries: AiFaqItem[] = (initialFaqsSeed as Array<Omit<AiFaqItem, 'createdAt'>>)
+        .map((item, idx) => ({
           id: item.id || `faq_seed_${idx}_${now}`,
           question: String(item.question || '').trim(),
           answer: String(item.answer || '').trim(),
           source: (item.source === 'learned' ? 'learned' : 'manual') as 'manual' | 'learned',
           createdAt: now - idx * 1000,
-        })).filter((item) => item.question.length > 0 && item.answer.length > 0)
-        if (seeded.length > 0) {
-          ;(this.store as any).set('aiFaqItems', seeded)
+        }))
+        .filter((item) => item.question.length > 0 && item.answer.length > 0)
+
+      if (!alreadySeededOnce && existing.length === 0) {
+        if (seedEntries.length > 0) {
+          ;(this.store as any).set('aiFaqItems', seedEntries)
+        }
+      } else if (existing.length > 0) {
+        const existingIds = new Set(existing.map((f) => f.id))
+        const newlyAdded = seedEntries.filter((f) => !existingIds.has(f.id))
+        if (newlyAdded.length > 0) {
+          ;(this.store as any).set('aiFaqItems', [...existing, ...newlyAdded])
         }
       }
       ;(this.store as any).set('initialFaqsSeeded', true)
+      ;(this.store as any).set('initialFaqsSeedVersion', CURRENT_FAQ_SEED_VERSION)
     } catch (err) {
       console.warn('[Store] Failed to seed initial FAQs:', err)
     }
