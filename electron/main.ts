@@ -887,8 +887,15 @@ function setupIpcHandlers(
   })
 
   // Page Farm Auto Create
-  ipcMain.handle('pagefarm:start', async (_e, { accountId, cookieStr, userAgent }) => {
-    return pageFarmService!.createSinglePage(accountId, cookieStr, userAgent)
+  ipcMain.handle('pagefarm:start', async (_e, payload: { accountId?: string; cookieStr?: string; userAgent?: string } | undefined) => {
+    if (!pageFarmService) {
+      return { success: false, msg: 'Dịch vụ tạo Page chưa khởi tạo xong, vui lòng thử lại.' }
+    }
+    const accountId = typeof payload?.accountId === 'string' ? payload.accountId.trim() : ''
+    if (!accountId) {
+      return { success: false, msg: 'Thiếu mã tài khoản để tạo Page.' }
+    }
+    return pageFarmService.createSinglePage(accountId, payload?.cookieStr, payload?.userAgent)
   })
 
   // Scanner (Săn khách)
@@ -1544,10 +1551,6 @@ app.whenReady().then(async () => {
     mainWindow?.webContents.send('autoreg:log', msg)
   }, storeService)
 
-  pageFarmService = new PageFarmService((msg) => {
-    mainWindow?.webContents.send('pagefarm:log', msg)
-  }, storeService)
-  
   workerService = new WorkerService(storeService, (event, data) => {
     // Push realtime updates to React UI
     mainWindow?.webContents.send(event, data)
@@ -1557,6 +1560,15 @@ app.whenReady().then(async () => {
       else mainWindow?.webContents.send('ai:log', { time: new Date().toLocaleTimeString('vi-VN'), message: `⚠️ Không thể khởi động AI cho lead mới: ${startResult.error}` })
     }
   })
+
+  pageFarmService = new PageFarmService(
+    (msg) => {
+      mainWindow?.webContents.send('pagefarm:log', msg)
+    },
+    storeService,
+    (accountId) => workerService!.createManagedSession(accountId),
+    (accountId) => workerService!.isProfileBusy(accountId),
+  )
 
   emailService.on('new_code', (codeInfo) => {
     mainWindow?.webContents.send('email:new_code', codeInfo)
