@@ -1,5 +1,14 @@
 import { createHash } from 'crypto'
-import type { StoreService, CandidatePipelineStatus, TelegramTopicBinding, SystemAlert } from './store.service'
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
+import {
+  normalizeJobMediaKey,
+  type StoreService,
+  type CandidatePipelineStatus,
+  type TelegramTopicBinding,
+  type SystemAlert,
+} from './store.service'
 import type { AiMessengerService } from './ai-messenger.service'
 import { extractVietnamesePhones, type AiService } from './ai.service'
 
@@ -23,13 +32,36 @@ function pipelineStatusFromCode(code: string): CandidatePipelineStatus | null {
   return found ?? null
 }
 
+interface TelegramPhotoSize {
+  file_id: string
+  width?: number
+  height?: number
+  file_size?: number
+}
+
+interface TelegramDocument {
+  file_id: string
+  file_name?: string
+  mime_type?: string
+  file_size?: number
+}
+
 interface TelegramMessage {
   message_id: number
   message_thread_id?: number
   from?: { id: number; is_bot?: boolean; first_name?: string; username?: string }
   chat: { id: number; type: string; title?: string; is_forum?: boolean }
   text?: string
-  reply_to_message?: { message_id: number; text?: string }
+  caption?: string
+  photo?: TelegramPhotoSize[]
+  document?: TelegramDocument
+  reply_to_message?: {
+    message_id: number
+    text?: string
+    caption?: string
+    photo?: TelegramPhotoSize[]
+    document?: TelegramDocument
+  }
 }
 
 interface TelegramCallbackQuery {
@@ -283,6 +315,7 @@ export class TelegramBridgeService {
         { command: 'tuhoc', description: '🧬 Xem / xóa chiến thuật AI đã tự rút kinh nghiệm' },
         { command: 'bao', description: '🗣️ Báo nhanh còn tuyển/giờ PV để AI tự hẹn khách' },
         { command: 'lichpv', description: '📅 Xem danh sách ứng viên hẹn phỏng vấn hôm nay & ngày mai' },
+        { command: 'anh', description: '🖼️ Quản lý ảnh bảng thưởng cty để AI gửi UV (Qisda/WNC...)' },
         { command: 'chu', description: '👤 Đăng ký tài khoản Chủ nhận inbox riêng khi AI cần hỏi' },
         { command: 'stats', description: '📊 Báo cáo nhanh hôm nay' },
         { command: 'trangthai', description: '🏷️ Đổi trạng thái ứng viên (trong Topic)' },
@@ -1347,7 +1380,7 @@ export class TelegramBridgeService {
 
   private async handleIncomingTelegramMessage(token: string, msg: TelegramMessage): Promise<void> {
     if (msg.from?.is_bot) return
-    const text = (msg.text || '').trim()
+    const text = (msg.text || msg.caption || '').trim()
     if (!text) return
     const chatId = String(msg.chat.id)
     const topicId = msg.message_thread_id || 0
@@ -1397,6 +1430,7 @@ export class TelegramBridgeService {
           [
             '📋 Hướng dẫn điều khiển AI trong chat riêng:',
             '• /lichpv — Xem danh sách ứng viên hẹn phỏng vấn hôm nay & ngày mai',
+            '• /anh — Quản lý ảnh bảng thưởng cty để AI tự gửi kèm khi tư vấn (gửi ảnh kèm caption "/anh qisda" hoặc "/anh wnc", xóa bằng "/anh xoa qisda")',
             '• /stats — Xem báo cáo nhanh hôm nay',
             '• /aireply — Bật / tắt AI tự động trả lời tin nhắn Messenger từ xa',
             '• /nuoinick — Bật / tắt & xem tiến độ tự nuôi toàn bộ nick Facebook',
@@ -1411,6 +1445,11 @@ export class TelegramBridgeService {
 
       if (text === '/lichpv' || text.startsWith('/lichpv@')) {
         await this.sendMessage(token, chatId, this.buildInterviewScheduleMessage(false), 0, msg.message_id)
+        return
+      }
+
+      if (/^\/anh(?:@\S+)?(?:\s+|$)/i.test(text)) {
+        await this.handleJobMediaCommand(token, chatId, 0, msg, text)
         return
       }
 
@@ -1625,6 +1664,11 @@ export class TelegramBridgeService {
       return
     }
 
+    if (/^\/anh(?:@\S+)?(?:\s+|$)/i.test(text)) {
+      await this.handleJobMediaCommand(token, chatId, topicId, msg, text)
+      return
+    }
+
     if (/^\/(?:aireply|autoreply)(?:@\S+)?(?:\s+|$)/i.test(text)) {
       await this.handleAiReplyCommand(token, chatId, topicId, msg.message_id, text)
       return
@@ -1714,6 +1758,7 @@ export class TelegramBridgeService {
           '• /nuoinick — Bật/tắt & xem tiến độ tự nuôi toàn bộ nick Facebook (Chính & Clone)',
           '• /autocheck — Bật/tắt tự kiểm tra tin mới mỗi ~30p (chỉ báo Telegram, không tự rep)',
           '• /tuhoc — Xem các chiến thuật AI tự rút kinh nghiệm (/tuhoc xoa <số> để xóa)',
+          '• /anh — Quản lý ảnh bảng thưởng cty (gửi ảnh kèm caption "/anh qisda" hoặc "/anh wnc", xóa bằng "/anh xoa qisda")',
           '• /bao <nội dung> — (vuốt Reply tin ❓ trong chat riêng, hoặc trong Topic) Báo nhanh còn tuyển/giờ PV để AI tự hẹn khách',
           '• /chu — Đăng ký tài khoản Telegram để bot inbox riêng cho Chủ khi AI cần hỏi (không nhắn vào nhóm)',
           '• /stats — Báo cáo nhanh hôm nay (tự gửi thêm 1 lần vào cuối ngày làm việc)',
@@ -2162,5 +2207,185 @@ export class TelegramBridgeService {
     }
     const panel = this.buildNurturePanel(banner)
     await this.sendMessage(token, chatId, panel.text, topicId, replyToMessageId, panel.replyMarkup)
+  }
+
+  private getJobMediaStorageDir(): string {
+    let baseDir = os.tmpdir()
+    try {
+      const { app } = require('electron')
+      if (app?.getPath) baseDir = app.getPath('userData')
+    } catch {
+      // fallback for unit tests outside Electron
+    }
+    const dir = path.join(baseDir, 'ai-job-media')
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true })
+    }
+    return dir
+  }
+
+  private extractPhotoFileRef(
+    msg: TelegramMessage,
+  ): { fileId: string; extHint: string; fileSize?: number } | null {
+    const pickFrom = (source?: { photo?: TelegramPhotoSize[]; document?: TelegramDocument }) => {
+      if (!source) return null
+      if (Array.isArray(source.photo) && source.photo.length > 0) {
+        const largest = source.photo[source.photo.length - 1]
+        if (largest?.file_id) {
+          return { fileId: largest.file_id, extHint: 'jpg', fileSize: largest.file_size }
+        }
+      }
+      if (source.document?.file_id) {
+        const mime = (source.document.mime_type || '').toLowerCase()
+        const nameExt = path.extname(source.document.file_name || '').replace(/^\./, '').toLowerCase()
+        if (mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp'].includes(nameExt)) {
+          const ext = mime.includes('png') || nameExt === 'png' ? 'png' : mime.includes('webp') || nameExt === 'webp' ? 'webp' : 'jpg'
+          return { fileId: source.document.file_id, extHint: ext, fileSize: source.document.file_size }
+        }
+      }
+      return null
+    }
+    return pickFrom(msg) || pickFrom(msg.reply_to_message)
+  }
+
+  private async downloadTelegramImageToLocal(
+    token: string,
+    fileId: string,
+    mediaKey: string,
+    extHint: string,
+  ): Promise<{ ok: boolean; filePath?: string; error?: string }> {
+    const metaRes = await this.callApi<{ file_path?: string; file_size?: number }>(token, 'getFile', {
+      file_id: fileId,
+    })
+    if (!metaRes.ok || !metaRes.result?.file_path) {
+      return { ok: false, error: metaRes.description || 'Không lấy được đường dẫn ảnh từ Telegram' }
+    }
+    if (metaRes.result.file_size && metaRes.result.file_size > 10 * 1024 * 1024) {
+      return { ok: false, error: 'Ảnh vượt quá giới hạn 10MB' }
+    }
+    const remotePath = metaRes.result.file_path
+    const remoteExt = path.extname(remotePath).replace(/^\./, '').toLowerCase()
+    const safeExt = ['jpg', 'jpeg', 'png', 'webp'].includes(remoteExt)
+      ? remoteExt === 'jpeg'
+        ? 'jpg'
+        : remoteExt
+      : extHint
+
+    const downloadUrl = `https://api.telegram.org/file/bot${token}/${remotePath}`
+    const resp = await fetch(downloadUrl)
+    if (!resp.ok) {
+      return { ok: false, error: `Tải ảnh từ Telegram thất bại (HTTP ${resp.status})` }
+    }
+    const buf = Buffer.from(await resp.arrayBuffer())
+    if (buf.length < 1024 || buf.length > 10 * 1024 * 1024) {
+      return { ok: false, error: 'Kích thước file ảnh không hợp lệ' }
+    }
+    const destPath = path.join(this.getJobMediaStorageDir(), `${mediaKey}.${safeExt}`)
+    fs.writeFileSync(destPath, buf)
+    return { ok: true, filePath: destPath }
+  }
+
+  private async handleJobMediaCommand(
+    token: string,
+    chatId: string,
+    topicId: number,
+    msg: TelegramMessage,
+    rawText: string,
+  ): Promise<void> {
+    const rest = rawText.replace(/^\/anh(?:@\S+)?\s*/i, '').trim()
+
+    // 1. Delete command: `/anh xoa <key>`
+    const delMatch = rest.match(/^(?:xoa|xóa|del|delete|rm)\s+(.+)$/i)
+    if (delMatch) {
+      const targetRaw = delMatch[1].trim()
+      const removed = this.store.removeAiJobMedia(targetRaw)
+      await this.sendMessage(
+        token,
+        chatId,
+        removed
+          ? `🗑️ Đã xóa ảnh bảng thưởng "${removed.label}" (mã: ${removed.key}).`
+          : `⚠️ Không tìm thấy ảnh công ty "${targetRaw}". Gõ /anh để xem danh sách đang lưu.`,
+        topicId,
+        msg.message_id,
+      )
+      return
+    }
+
+    // 2. Upload photo (either attached to this message or replied-to photo): `/anh <company>`
+    const photoRef = this.extractPhotoFileRef(msg)
+    if (photoRef) {
+      if (!rest) {
+        await this.sendMessage(
+          token,
+          chatId,
+          '💡 Hãy ghi kèm tên công ty sau lệnh /anh nhé!\nVí dụ: gửi ảnh kèm caption "/anh qisda", "/anh wnc", "/anh qisda_thoivu" hoặc "/anh risuntek".',
+          topicId,
+          msg.message_id,
+        )
+        return
+      }
+      const key = normalizeJobMediaKey(rest)
+      if (!key) {
+        await this.sendMessage(token, chatId, '⚠️ Tên công ty không hợp lệ. Ví dụ: /anh qisda hoặc /anh wnc', topicId, msg.message_id)
+        return
+      }
+      const downloaded = await this.downloadTelegramImageToLocal(token, photoRef.fileId, key, photoRef.extHint)
+      if (!downloaded.ok || !downloaded.filePath) {
+        await this.sendMessage(token, chatId, `❌ Không lưu được ảnh: ${downloaded.error}`, topicId, msg.message_id)
+        return
+      }
+      const saved = this.store.upsertAiJobMedia({
+        key,
+        label: rest.trim(),
+        filePath: downloaded.filePath,
+      })
+      await this.sendMessage(
+        token,
+        chatId,
+        [
+          `✅ Đã lưu ảnh bảng thưởng "${saved.label}" (mã: ${saved.key})!`,
+          '🤖 Khi tư vấn Messenger đúng công ty này (sau khi ứng viên đã rep), AI sẽ tự gửi kèm ảnh này tối đa 1 lần/khách và tự đổi mã hash chống spam.',
+          '⚠️ Lưu ý: Nhớ dùng ảnh đã cắt/che SĐT của HR khác để tránh mất khách nhé Chủ!',
+        ].join('\n'),
+        topicId,
+        msg.message_id,
+      )
+      return
+    }
+
+    // 3. List stored company images (`/anh` or `/anh <name>` without photo)
+    const list = this.store.getAiJobMediaList()
+    if (list.length === 0) {
+      await this.sendMessage(
+        token,
+        chatId,
+        [
+          '🖼️ Kho ảnh bảng thưởng AI đang trống.',
+          '',
+          '👉 Cách nạp ảnh siêu nhanh:',
+          '• Gửi ảnh tờ rơi (đã che SĐT người khác) kèm caption: /anh qisda hoặc /anh wnc',
+          '• Hoặc vuốt Reply vào 1 ảnh đã gửi rồi gõ: /anh qisda',
+          '• Xóa ảnh cũ: /anh xoa qisda',
+        ].join('\n'),
+        topicId,
+        msg.message_id,
+      )
+      return
+    }
+
+    const lines = list.map((item, idx) => `${idx + 1}. 🖼️ ${item.label} (mã: ${item.key})`)
+    await this.sendMessage(
+      token,
+      chatId,
+      [
+        `🖼️ Ảnh bảng thưởng AI đang lưu (${list.length}):`,
+        ...lines,
+        '',
+        '• Đổi/thêm ảnh: gửi ảnh kèm caption /anh <tên cty> (vd: /anh qisda, /anh wnc, /anh qisda_thoivu)',
+        '• Xóa ảnh: /anh xoa <mã>',
+      ].join('\n'),
+      topicId,
+      msg.message_id,
+    )
   }
 }

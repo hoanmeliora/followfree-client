@@ -7,6 +7,7 @@ import {
   humanClick,
   humanIdleMicroAction,
   humanSendMessage,
+  humanSendMessengerImage,
   humanSwitchThreadPause,
   isWithinConfiguredHours,
   normalizeThreadKey,
@@ -1190,6 +1191,11 @@ export class AiMessengerService {
         }
 
         const learnedInsights = this.store.getAiLearnedInsights()
+        const availableJobMedia = this.store.getAiJobMediaList().map((item) => ({
+          key: item.key,
+          label: item.label,
+          alreadySent: this.store.hasThreadSentJobMedia(threadKey, item.key),
+        }))
         const aiReply = await this.aiService.generateMessengerReply(
           convo.candidateName,
           textMessages,
@@ -1197,6 +1203,7 @@ export class AiMessengerService {
           faqItems,
           learnedInsights,
           incomingImages.map(({ mimeType, base64 }) => ({ mimeType, base64 })),
+          availableJobMedia,
         )
         if (aiReply.detectedPhone) {
           const existingCare = this.store
@@ -1308,6 +1315,22 @@ export class AiMessengerService {
           this.store.recordAiSentText(threadKey, aiReply.reply)
           this.store.addAiRepliedSignature(sig)
           repliedSigs.add(sig)
+
+          let sentMediaLabel = ''
+          if (aiReply.attachMediaKey && !this.store.hasThreadSentJobMedia(threadKey, aiReply.attachMediaKey)) {
+            const mediaItem = this.store.getAiJobMediaByKey(aiReply.attachMediaKey)
+            if (mediaItem) {
+              await sleep(randomInt(1100, 2100))
+              if (await humanSendMessengerImage(page, mediaItem.filePath)) {
+                this.store.markThreadSentJobMedia(threadKey, mediaItem.key)
+                sentMediaLabel = mediaItem.label
+                this.log(
+                  `🖼️ [${accountLabel}] Đã gửi kèm ảnh "${mediaItem.label}" cho "${convo.candidateName}" (đổi hash chống spam, tối đa 1 lần/cty).`,
+                )
+              }
+            }
+          }
+
           if (aiReply.suggestedStage === 'rejected') {
             this.store.pauseAiThread({
               threadKey,
@@ -1341,13 +1364,20 @@ export class AiMessengerService {
             messages: [...textMessages.slice(-24), { sender: 'me', text: aiReply.reply }],
           })
           this.pushEvent('ai:data_updated', {})
+          const syncedOutgoingMessages = sentMediaLabel
+            ? [
+                ...textMessages.slice(-10),
+                { sender: 'me' as const, text: aiReply.reply },
+                { sender: 'me' as const, text: `[🖼️ Đã gửi ảnh bảng thưởng: ${sentMediaLabel}]` },
+              ]
+            : [...textMessages.slice(-10), { sender: 'me' as const, text: aiReply.reply }]
           await this.telegramBridge?.syncThreadMessages({
             threadKey,
             threadUrl: thread.href,
             accountId: account.id,
             accountLabel,
             candidateName: convo.candidateName,
-            messages: [...textMessages.slice(-10), { sender: 'me', text: aiReply.reply }],
+            messages: syncedOutgoingMessages,
             suggestedStage: aiReply.suggestedStage,
           })
           const sourceTag =

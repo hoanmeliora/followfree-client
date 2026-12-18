@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
@@ -12,13 +14,20 @@ const {
   sanitizeLearnedRule,
   extractVietnamesePhones,
   getTodayVietnamDateLabel,
+  resolveAttachMediaKey,
 } = require('../dist-electron/services/ai.service.js')
-const { normalizeThreadKey } = require('../dist-electron/services/messenger/human-browser.utils.js')
+const {
+  normalizeThreadKey,
+  createHashRandomizedImageCopy,
+} = require('../dist-electron/services/messenger/human-browser.utils.js')
 const {
   parseSidebarThreadPreview,
   isOutgoingPreviewText,
 } = require('../dist-electron/services/messenger/messenger-dom.helpers.js')
-const { normalizeFacebookProfileLink } = require('../dist-electron/services/store.service.js')
+const {
+  normalizeFacebookProfileLink,
+  normalizeJobMediaKey,
+} = require('../dist-electron/services/store.service.js')
 
 test('detectRegionScope classifies Ha Nam, remote provinces, and unknown regions accurately', () => {
   assert.equal(detectRegionScope('Việc làm Hà Nam 24h', 'Em cần tìm việc hành chính ạ'), 'local_hanam')
@@ -177,4 +186,55 @@ test('parseSidebarThreadPreview strips unread accessibility labels and detects o
     '5 phút',
   ])
   assert.equal(reactionNotice.isOutgoing, true)
+})
+
+test('job media key normalization, anti-spam attach guards, and per-send image hash randomization', () => {
+  // Alias normalization & path-traversal safety
+  assert.equal(normalizeJobMediaKey('QISDA'), 'qisda')
+  assert.equal(normalizeJobMediaKey('Qisda chính thức'), 'qisda')
+  assert.equal(normalizeJobMediaKey('Qisda thời vụ'), 'qisda_thoivu')
+  assert.equal(normalizeJobMediaKey('Wistron'), 'wnc')
+  assert.equal(normalizeJobMediaKey('WNC DL-OF'), 'wnc_dlof')
+  assert.equal(normalizeJobMediaKey('../Risuntek/ĐV4!'), 'risuntek_dv4')
+
+  // Never attach images before candidate replies, never re-send alreadySent keys, reject unknown keys
+  const media = [
+    { key: 'qisda', label: 'QISDA', alreadySent: false },
+    { key: 'wnc', label: 'WNC', alreadySent: true },
+  ]
+  assert.equal(resolveAttachMediaKey('qisda', media, false), undefined)
+  assert.equal(resolveAttachMediaKey('wnc', media, true), undefined)
+  assert.equal(resolveAttachMediaKey('unknown_cty', media, true), undefined)
+  assert.equal(resolveAttachMediaKey('QISDA', media, true), 'qisda')
+
+  // Hash randomization preserves original image prefix while yielding distinct SHA-256 digests
+  const sampleImg = path.join(os.tmpdir(), `ff_unit_sample_${Date.now()}.jpg`)
+  const originalPayload = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+    Buffer.alloc(256, 0x41),
+    Buffer.from([0xff, 0xd9]),
+  ])
+  fs.writeFileSync(sampleImg, originalPayload)
+  let copy1 = null
+  let copy2 = null
+  try {
+    copy1 = createHashRandomizedImageCopy(sampleImg)
+    copy2 = createHashRandomizedImageCopy(sampleImg)
+    assert.ok(copy1 && fs.existsSync(copy1))
+    assert.ok(copy2 && fs.existsSync(copy2))
+    const buf1 = fs.readFileSync(copy1)
+    const buf2 = fs.readFileSync(copy2)
+    assert.equal(buf1.subarray(0, originalPayload.length).equals(originalPayload), true)
+    assert.equal(buf2.subarray(0, originalPayload.length).equals(originalPayload), true)
+    const hash1 = crypto.createHash('sha256').update(buf1).digest('hex')
+    const hash2 = crypto.createHash('sha256').update(buf2).digest('hex')
+    const origHash = crypto.createHash('sha256').update(originalPayload).digest('hex')
+    assert.notEqual(hash1, origHash)
+    assert.notEqual(hash2, origHash)
+    assert.notEqual(hash1, hash2)
+  } finally {
+    for (const f of [sampleImg, copy1, copy2]) {
+      if (f && fs.existsSync(f)) fs.unlinkSync(f)
+    }
+  }
 })

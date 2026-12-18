@@ -1,3 +1,7 @@
+import * as crypto from 'crypto'
+import * as fs from 'fs'
+import * as os from 'os'
+import * as path from 'path'
 import type { Page } from 'playwright'
 import type { AiConfig } from '../store.service'
 
@@ -160,6 +164,111 @@ export async function humanSendMessage(
   await page.keyboard.press('Enter')
   await sleep(randomInt(1500, 2800))
   return true
+}
+
+/**
+ * Creates a temporary copy of an image with random trailing padding bytes so every upload
+ * gets a unique SHA-256/MD5 file hash (anti-spam protection on Facebook Messenger)
+ * without altering a single pixel of the visible JPEG/PNG/WebP image.
+ */
+export function createHashRandomizedImageCopy(sourcePath: string): string | null {
+  try {
+    if (!sourcePath || !fs.existsSync(sourcePath)) return null
+    const raw = fs.readFileSync(sourcePath)
+    if (raw.length < 128) return null
+    const ext = path.extname(sourcePath).toLowerCase() || '.jpg'
+    const safeExt = ['.jpg', '.jpeg', '.png', '.webp'].includes(ext) ? ext : '.jpg'
+    const nonce = crypto.randomBytes(randomInt(8, 16))
+    const destPath = path.join(os.tmpdir(), `ff_msg_${Date.now()}_${randomInt(1000, 9999)}${safeExt}`)
+    fs.writeFileSync(destPath, Buffer.concat([raw, nonce]))
+    return destPath
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Attaches and sends a single image in the currently open Messenger chat thread naturally,
+ * randomizing its file hash beforehand and cleaning up the temp copy afterwards.
+ */
+export async function humanSendMessengerImage(page: Page, sourceImagePath: string): Promise<boolean> {
+  if (page.isClosed()) return false
+  const tempPath = createHashRandomizedImageCopy(sourceImagePath)
+  if (!tempPath) return false
+
+  try {
+    let uploaded = false
+    const mainFileInputs = page.locator('div[role="main"] input[type="file"]')
+    const mainInputCount = await mainFileInputs.count().catch(() => 0)
+
+    if (mainInputCount > 0) {
+      await mainFileInputs.last().setInputFiles(tempPath)
+      uploaded = true
+    } else {
+      const attachBtn = page
+        .locator(
+          'div[role="main"] div[role="button"][aria-label*="Đính kèm" i], div[role="main"] div[role="button"][aria-label*="Attach" i], div[role="main"] div[role="button"][aria-label*="Thêm ảnh" i], div[role="main"] div[role="button"][aria-label*="Add photo" i]',
+        )
+        .first()
+      if (await attachBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+        const chooserPromise = page.waitForEvent('filechooser', { timeout: 5000 }).catch(() => null)
+        await humanClick(attachBtn)
+        const chooser = await chooserPromise
+        if (chooser) {
+          await chooser.setFiles(tempPath)
+          uploaded = true
+        }
+      }
+    }
+
+    if (!uploaded) {
+      const anyImageInput = page.locator('input[type="file"][accept*="image"]').last()
+      if ((await anyImageInput.count().catch(() => 0)) > 0) {
+        await anyImageInput.setInputFiles(tempPath)
+        uploaded = true
+      }
+    }
+
+    if (!uploaded) return false
+
+    // Wait for Messenger to finish rendering the image preview thumbnail before pressing send
+    await sleep(randomInt(1600, 2600))
+
+    // Prefer clicking the genuine Send button (excluding "Send a like / Gửi lượt thích")
+    const sendBtns = page.locator(
+      'div[role="main"] div[role="button"][aria-label*="Nhấn Enter để gửi" i], div[role="main"] div[role="button"][aria-label*="Press enter to send" i], div[role="main"] div[role="button"][aria-label="Gửi"], div[role="main"] div[role="button"][aria-label="Send"]',
+    )
+    const sendCount = await sendBtns.count().catch(() => 0)
+    let clickedSend = false
+    for (let i = sendCount - 1; i >= 0; i--) {
+      const btn = sendBtns.nth(i)
+      if (!(await btn.isVisible({ timeout: 500 }).catch(() => false))) continue
+      const aria = ((await btn.getAttribute('aria-label').catch(() => '')) || '').toLowerCase()
+      if (aria.includes('thích') || aria.includes('like') || aria.includes('biểu tượng')) continue
+      if (await humanClick(btn)) {
+        clickedSend = true
+        break
+      }
+    }
+
+    if (!clickedSend) {
+      const chatInput = page.locator('div[role="main"] div[role="textbox"][contenteditable="true"]').last()
+      if (await chatInput.isVisible({ timeout: 1200 }).catch(() => false)) {
+        await humanClick(chatInput)
+        await sleep(randomInt(250, 520))
+      }
+      await page.keyboard.press('Enter')
+    }
+
+    await sleep(randomInt(2200, 3400))
+    return true
+  } catch {
+    return false
+  } finally {
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath)
+    } catch {}
+  }
 }
 
 /**

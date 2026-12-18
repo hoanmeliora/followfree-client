@@ -17,6 +17,34 @@ export interface AiConfig {
 
 export type RegionScope = 'local_hanam' | 'remote_province' | 'unknown'
 
+export interface AvailableJobMediaOption {
+  key: string
+  label: string
+  alreadySent?: boolean
+}
+
+/**
+ * Validates the `attachMediaKey` chosen by the LLM against the owner's configured media catalog:
+ * - Never attaches an image before the candidate has actually replied (anti-spam).
+ * - Never re-sends a media key that was already sent in this thread.
+ * - Only accepts keys explicitly present in `availableMedia`.
+ */
+export function resolveAttachMediaKey(
+  rawKey: unknown,
+  availableMedia: readonly AvailableJobMediaOption[],
+  hasCandidateReplied: boolean,
+): string | undefined {
+  if (!hasCandidateReplied || typeof rawKey !== 'string' || availableMedia.length === 0) {
+    return undefined
+  }
+  const normalized = rawKey.trim().toLowerCase()
+  if (!normalized) return undefined
+  const matched = availableMedia.find(
+    (item) => !item.alreadySent && item.key.trim().toLowerCase() === normalized,
+  )
+  return matched?.key
+}
+
 export interface LearnedInsightItem {
   kind: 'win' | 'avoid' | 'style'
   rule: string
@@ -882,7 +910,8 @@ ${jobDatabaseText}
     config: AiConfig,
     faqItems: Array<{ question: string; answer: string }> = [],
     learnedInsights: LearnedInsightItem[] = [],
-    incomingImages: InlineImageAttachment[] = []
+    incomingImages: InlineImageAttachment[] = [],
+    availableJobMedia: AvailableJobMediaOption[] = [],
   ): Promise<{
     success: boolean
     canAnswer: boolean
@@ -892,6 +921,7 @@ ${jobDatabaseText}
     suggestedStage?: 'consulting' | 'interview' | 'rejected'
     interviewDate?: string
     interviewCompany?: string
+    attachMediaKey?: string
     silentOwnerEscalation?: boolean
     error?: string
   }> {
@@ -926,6 +956,18 @@ ${jobDatabaseText}
 
     const todayLabel = getTodayVietnamDateLabel()
     const learnedText = this.formatLearnedInsightsText(learnedInsights)
+    const hasCandidateReplied = recentMessages.some((m) => m.sender === 'them' && m.text.trim().length > 0)
+    const eligibleJobMedia = hasCandidateReplied
+      ? availableJobMedia.filter((m) => !m.alreadySent && m.key.trim().length > 0)
+      : []
+    const mediaCatalogText =
+      eligibleJobMedia.length > 0
+        ? eligibleJobMedia.map((m) => `- key="${m.key}" (${m.label})`).join('\n')
+        : ''
+    const alreadySentMediaLabels = availableJobMedia
+      .filter((m) => m.alreadySent)
+      .map((m) => `${m.label} (${m.key})`)
+      .join(', ')
 
     const faqText = faqItems.length > 0
       ? faqItems.slice(0, 60).map((f, i) => `${i + 1}. Hỏi: ${f.question}\n   Đáp: ${f.answer}`).join('\n')
@@ -948,12 +990,15 @@ NGUYÊN TẮC BẮT BUỘC:
    - Bước 1 (Sàng lọc theo đúng 2 tệp ứng viên — mỗi tin chỉ hỏi 1 ý, không hỏi dồn):
      * Tệp 1 – Công nhân sản xuất trực tiếp (DL): khai thác dần tuổi/giới tính, đang ở Hà Nam hay tỉnh xa để tư vấn KTX & xe đưa đón, đang muốn làm công việc gì (điện tử, bao bì, cơ khí hay cứ thưởng cao là được), có làm đứng được không hay phải làm ngồi, muốn làm chính thức thưởng cao hay thời vụ, có đi được ca đêm không.
      * Tệp 2 – Khối Quản lý / Chuyên môn / Văn phòng (DL-OF / Staff) — khi ứng viên nhắc tới bằng cấp (Trung cấp/Cao đẳng/Đại học), ngoại ngữ (tiếng Trung/Anh), kinh nghiệm hoặc vị trí Ca trưởng, Tổ trưởng (SMT/DIP/Lắp ráp/Kho), Trợ lý tiếng Trung, QC, Kho, An ninh, Y tế, Kỹ thuật, Văn phòng: TUYỆT ĐỐI không hỏi chuyện làm đứng/ngồi kiểu công nhân; hãy hỏi gọn vị trí muốn ứng tuyển, kinh nghiệm làm mảng đó với bằng cấp/ngoại ngữ (nếu có), và nhắc nhẹ chức vụ quản lý/chuyên môn cần chuẩn bị CV (gửi trước qua Zalo hoặc in CV mang theo khi phỏng vấn) + xin SĐT/Zalo để kiểm tra lịch tuần này.
-   - Bước 2 (LUẬT BẮT BUỘC: TẬP TRUNG CHỐT QISDA & WNC LÀ CHÍNH — CHỈ TƯ VẤN ĐÚNG 1 CÔNG TY MỖI LẦN):
+   - Bước 2 (LUẬT BẮT BUỘC: TẬP TRUNG CHỐT QISDA & WNC LÀ CHÍNH — CHỈ TƯ VẤN ĐÚNG 1 CÔNG TY MỖI LẦN & XOAY TRỤC CHUYỂN CTY KHI KHÁCH KHÔNG THÍCH):
      * TUYỆT ĐỐI KHÔNG liệt kê 2–3 công ty cùng lúc gây rối cho ứng viên!
      * MỤC TIÊU SỐ 1 LÀ ĐẨY MẠNH 2 ĐƠN CHỦ LỰC THƯỞNG CAO: QISDA (Chính thức thưởng lên tới 16,55 triệu, miễn phí KTX điều hòa + xe đưa đón; nếu khách chỉ thích làm thời vụ nhận lương tuần thì cũng có ngay đơn QISDA Thời vụ 35k/h) và WNC / WISTRON (Chính thức DL thưởng lao động mới 9 triệu + thưởng chuyên cần tới 3,5 triệu, hỗ trợ chỗ ở + xe đưa đón).
-     * Với tệp công nhân phổ thông: MẶC ĐỊNH luôn ưu tiên tư vấn trước QISDA hoặc WNC (1 công ty phù hợp nhất trong 2 cty này), nhấn mạnh rõ điểm ăn tiền (thưởng cao, KTX miễn phí, xe đưa đón) để kéo ứng viên chốt lịch PV! Nếu ứng viên chưa ưng công ty chủ lực thứ nhất thì chuyển sang công ty chủ lực thứ hai trước.
-     * CHỈ chuyển sang gợi ý đúng 1 công ty dự phòng/vệ tinh khớp nhất trong danh sách khi ứng viên nói rõ yêu cầu mà CẢ QISDA và WNC đều không đáp ứng được (vd: bắt buộc làm ngồi hành chính tuyệt đối không đi ca đêm, nam 49–50 tuổi làm cơ khí, hoặc ứng viên hỏi đích danh công ty khác).
-     * Với tệp Quản lý / Chuyên môn (DL-OF): ưu tiên khối DL-OF của WNC (Kho điện tử, QC, An ninh, Ca trưởng/Tổ trưởng SMT/DIP/Lắp ráp, Trợ lý tiếng Trung, KTV EE) hoặc Risuntek (Quản hàng kho không yêu cầu KN/tiếng Trung, Tổ trưởng SX, KTV, PMC, PQE, Trưởng phòng SX); sau khi nắm hồ sơ (hoặc khách hỏi tuần này còn tuyển/lịch PV ngày nào), PHẢI đặt "canAnswer": false kèm "reason" tóm tắt ngắn hồ sơ để hỏi Chủ xác nhận lịch tuần này và yêu cầu nộp CV.
+     * Với tệp công nhân phổ thông: MẶC ĐỊNH luôn ưu tiên tư vấn trước QISDA hoặc WNC (1 công ty phù hợp nhất trong 2 cty này), nhấn mạnh rõ điểm ăn tiền (thưởng cao, KTX miễn phí, xe đưa đón) để kéo ứng viên chốt lịch PV!
+     * LUẬT XOAY TRỤC CHUYỂN CÔNG TY (CỰC QUAN TRỌNG): Nếu ứng viên nói KHÔNG THÍCH, ngại, hoặc chê công ty vừa tư vấn (vd: ngại đứng nhiều ở Qisda, ngại xoay ca đêm 1 tháng ở WNC, xa nhà, muốn làm ngồi, muốn thời vụ lương tuần hoặc muốn đổi cty khác...) -> ĐỒNG CẢM CỰC NGẮN (vd "Dạ vâng ạ"), TUYỆT ĐỐI KHÔNG cố ép lại hay lặp lại công ty họ vừa chê, mà CHUYỂN NGAY sang ĐÚNG 1 công ty khác giải quyết trúng điều họ ngại:
+       - Chê Qisda -> ưu tiên chuyển ngay sang WNC (ĐV3, có dây chuyền ngồi/đứng, thưởng 9tr + chuyên cần tới 3,5tr) trước.
+       - Chê WNC -> ưu tiên chuyển ngay sang Qisda (Chính thức 16,55tr hoặc Thời vụ 35k/h lương tuần) trước.
+       - Chê CẢ Qisda & WNC (hoặc yêu cầu bắt buộc như làm ngồi hành chính 100% không ca đêm, Ca 1-Ca 2, nam 49-50t cơ khí...) -> chuyển ngay sang ĐÚNG 1 công ty dự phòng khớp nhất trong danh sách (vd Nữ làm ngồi HC -> Harim / Watanabe / Freeport / JT; Nam cơ khí/HC 35k/h -> Autonics / Ruijin / SRE / Cơ khí VV; Ca 1-Ca 2 không ca đêm -> Gentherm / Dynacast). Chỉ đặt "suggestedStage": "rejected" khi họ tự nói rõ đã có việc hoặc không muốn làm KCN nữa!
+     * Với tệp Quản lý / Chuyên môn (DL-OF): ưu tiên khối DL-OF của WNC (Kho điện tử, QC, An ninh, Ca trưởng/Tổ trưởng SMT/DIP/Lắp ráp, Trợ lý tiếng Trung, KTV EE) hoặc Risuntek (Quản hàng kho không yêu cầu KN/tiếng Trung, Tổ trưởng SX, KTV, PMC, PQE, Trưởng phòng SX); sau khi nắm hồ sơ (hoặc khách hỏi tuần này còn tuyển/lịch PV ngày nào), PHẢI đặt "canAnswer": false kèm "reason" tóm tắt ngắn hồ sơ để hỏi Chủ xác nhận lịch tuần này và yêu cầu nộp CV.${mediaCatalogText ? `\n   - GỬI KÈM ẢNH BẢNG THƯỞNG (TĂNG TỶ LỆ CHỐT): Bạn có thể điền "attachMediaKey" bằng ĐÚNG 1 key có trong KHO ẢNH BẢNG THƯỞNG CHƯA GỬI khi trong tin trả lời này bạn đang giới thiệu trực tiếp công ty đó hoặc ứng viên hỏi xem bảng lương/thưởng/thông tin chi tiết của công ty đó. Khi gửi kèm ảnh, viết tin nhắn chữ thật gọn (1-2 câu, vd "Em gửi anh ảnh bảng thưởng Qisda bên em nhé, thưởng tới 16,55tr có KTX miễn phí luôn. Anh làm 2 ca được không ạ?"). Nếu tin trả lời không giới thiệu cty nào có ảnh phù hợp thì BẮT BUỘC để "attachMediaKey": "".${alreadySentMediaLabels ? ` (Đã gửi trước đó, KHÔNG gửi lại: ${alreadySentMediaLabels})` : ''}` : ''}
    - Bước 3 (Tâm lý công nhân, Xử lý từ chối & Xử lý trêu đùa/thả thính):
      * Luôn ĐỒNG CẢM TRƯỚC – GIẢI PHÁP SAU – KẾT BẰNG 1 CÂU HỎI MỞ nhẹ nhàng (tuyệt đối không tranh cãi hay ép buộc ứng viên).
      * Nếu sợ mất phí / lừa đảo -> khẳng định không mất đồng phí nào, đến thẳng cổng nhà máy ở Đồng Văn phỏng vấn ký hợp đồng trực tiếp.
@@ -982,10 +1027,10 @@ NGUYÊN TẮC BẮT BUỘC:
    - TUYỆT ĐỐI CẤM "dấu vân tay AI": KHÔNG dùng dấu gạch ngang dài (–, —), KHÔNG viết hoa cả cụm (MIỄN PHÍ, KTX), KHÔNG viết chữ "Zalo" (luôn viết "zl" hoặc ghi số điện thoại), KHÔNG dùng ngoặc đơn giải thích dài, KHÔNG dùng markdown/gạch đầu dòng, KHÔNG dùng từ ngữ tổng đài cứng nhắc ("tuyệt đối miễn phí 100%", "đáp ứng điều kiện", "mức thu nhập thực nhận", "kính chào quý ứng viên", "hỗ trợ ổn định chỗ ở").${config.systemPrompt?.trim() ? `\n   - Phong cách riêng của Chủ: ${config.systemPrompt.trim().slice(0, 250)}` : ''}
 
 5. CHỈ TRẢ VỀ JSON HỢP LỆ THEO ĐÚNG CẤU TRÚC (không thêm markdown \`\`\`json):
-{"canAnswer": true/false, "reply": "nội dung tin nhắn nếu canAnswer=true, rỗng nếu false", "reason": "lý do ngắn nếu canAnswer=false", "suggestedStage": "consulting" | "interview" | "rejected", "interviewDate": "YYYY-MM-DD nếu khách đã chốt ngày phỏng vấn cụ thể, ngược lại để rỗng", "interviewCompany": "tên công ty & giờ hẹn ngắn gọn nếu có", "imageUnreadable": true/false, "detectedPhone": "SĐT nếu đọc được từ ảnh/chat, ngược lại để rỗng"}`
+{"canAnswer": true/false, "reply": "nội dung tin nhắn nếu canAnswer=true, rỗng nếu false", "reason": "lý do ngắn nếu canAnswer=false", "suggestedStage": "consulting" | "interview" | "rejected", "interviewDate": "YYYY-MM-DD nếu khách đã chốt ngày phỏng vấn cụ thể, ngược lại để rỗng", "interviewCompany": "tên công ty & giờ hẹn ngắn gọn nếu có", "attachMediaKey": "key ảnh trong KHO ẢNH nếu muốn gửi kèm ảnh bảng thưởng cty đó, ngược lại để rỗng", "imageUnreadable": true/false, "detectedPhone": "SĐT nếu đọc được từ ảnh/chat, ngược lại để rỗng"}`
 
     const userPrompt = `NGÀY HÔM NAY (giờ Việt Nam): ${todayLabel}
-${detectedPhone ? `SĐT ỨNG VIÊN ĐÃ PHÁT HIỆN TRONG CHAT: ${detectedPhone}\n` : ''}${incomingImages.length > 0 ? `LƯU Ý: Có ${incomingImages.length} hình ảnh đính kèm do ứng viên vừa gửi — hãy đọc kỹ hình ảnh trước khi trả lời!\n` : ''}
+${detectedPhone ? `SĐT ỨNG VIÊN ĐÃ PHÁT HIỆN TRONG CHAT: ${detectedPhone}\n` : ''}${incomingImages.length > 0 ? `LƯU Ý: Có ${incomingImages.length} hình ảnh đính kèm do ứng viên vừa gửi — hãy đọc kỹ hình ảnh trước khi trả lời!\n` : ''}${mediaCatalogText ? `KHO ẢNH BẢNG THƯỞNG CHƯA GỬI TRONG CUỘC CHAT NÀY (chỉ chọn đúng 1 key khi giới thiệu đúng cty đó):\n${mediaCatalogText}\n` : ''}
 DANH SÁCH CÔNG VIỆC ĐANG TUYỂN:
 ${jobDatabaseText || '(Trống)'}
 
@@ -1041,6 +1086,7 @@ Hãy phân tích theo phễu 4 bước và trả về JSON:`
           typeof parsed.detectedPhone === 'string' ? extractVietnamesePhones(parsed.detectedPhone) : []
         const resolvedPhone = detectedPhone || imagePhones[imagePhones.length - 1]
         const imageUnreadable = Boolean(parsed.imageUnreadable)
+        const attachMediaKey = resolveAttachMediaKey(parsed.attachMediaKey, availableJobMedia, hasCandidateReplied)
         const silentOwnerEscalation =
           (!canAnswer || !reply) &&
           suggestedStage !== 'rejected' &&
@@ -1054,6 +1100,7 @@ Hãy phân tích theo phễu 4 bước và trả về JSON:`
           suggestedStage,
           interviewDate,
           interviewCompany,
+          attachMediaKey: canAnswer && Boolean(reply) ? attachMediaKey : undefined,
           silentOwnerEscalation,
         }
       }

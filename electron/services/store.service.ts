@@ -269,6 +269,42 @@ export interface AiFaqItem {
   source: 'manual' | 'learned'
 }
 
+export interface AiJobMediaItem {
+  key: string
+  label: string
+  filePath: string
+  caption?: string
+  updatedAt: number
+}
+
+/**
+ * Normalizes a company/media key entered by the owner via Telegram `/anh <company>`
+ * into a safe filesystem-friendly identifier, mapping common recruitment aliases cleanly.
+ */
+export function normalizeJobMediaKey(raw?: string): string {
+  const cleaned = (raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return ''
+
+  if (/^(?:qisda|qisda\s+(?:chinh\s*thuc|ct))$/.test(cleaned)) return 'qisda'
+  if (/^qisda\s+(?:thoi\s*vu|tv|35k)$/.test(cleaned)) return 'qisda_thoivu'
+  if (/^(?:wnc|wistron|(?:wnc|wistron)\s+(?:chinh\s*thuc|ct|dl))$/.test(cleaned)) return 'wnc'
+  if (/^(?:wnc|wistron)\s+(?:thoi\s*vu|tv)$/.test(cleaned)) return 'wnc_thoivu'
+  if (/^(?:wnc|wistron)\s+(?:dl\s*of|dlof|of|quan\s*ly|van\s*phong)$/.test(cleaned)) return 'wnc_dlof'
+
+  return cleaned
+    .replace(/[\s-]+/g, '_')
+    .replace(/[^a-z0-9_]/g, '')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32)
+}
+
 export interface AiLearnedInsight {
   id: string
   kind: 'win' | 'avoid' | 'style'
@@ -2489,5 +2525,85 @@ export class StoreService {
     map[accountId] = next
     ;(this.store as any).set('accountNurtureStats', map)
     return next
+  }
+
+  // --- Company Recruitment Flyer / Bonus Sheet Images (configured via Telegram `/anh`) ---
+  getAiJobMediaMap(): Record<string, AiJobMediaItem> {
+    return ((this.store as any).get('aiJobMedia') as Record<string, AiJobMediaItem>) ?? {}
+  }
+
+  getAiJobMediaList(): AiJobMediaItem[] {
+    return Object.values(this.getAiJobMediaMap())
+      .filter((item) => item && item.key && item.filePath && fs.existsSync(item.filePath))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  getAiJobMediaByKey(rawKey: string): AiJobMediaItem | null {
+    const key = normalizeJobMediaKey(rawKey)
+    if (!key) return null
+    const found = this.getAiJobMediaMap()[key]
+    if (!found || !found.filePath || !fs.existsSync(found.filePath)) return null
+    return found
+  }
+
+  upsertAiJobMedia(item: Omit<AiJobMediaItem, 'updatedAt'>): AiJobMediaItem {
+    const key = normalizeJobMediaKey(item.key)
+    const map = this.getAiJobMediaMap()
+    const prev = map[key]
+    if (prev && prev.filePath && prev.filePath !== item.filePath && fs.existsSync(prev.filePath)) {
+      try { fs.unlinkSync(prev.filePath) } catch {}
+    }
+    const saved: AiJobMediaItem = {
+      key,
+      label: (item.label || key).trim().slice(0, 60),
+      filePath: item.filePath,
+      caption: item.caption?.trim() || undefined,
+      updatedAt: Date.now(),
+    }
+    map[key] = saved
+    ;(this.store as any).set('aiJobMedia', map)
+    return saved
+  }
+
+  removeAiJobMedia(rawKey: string): AiJobMediaItem | null {
+    const key = normalizeJobMediaKey(rawKey)
+    if (!key) return null
+    const map = this.getAiJobMediaMap()
+    const existing = map[key]
+    if (!existing) return null
+    delete map[key]
+    ;(this.store as any).set('aiJobMedia', map)
+    if (existing.filePath && fs.existsSync(existing.filePath)) {
+      try { fs.unlinkSync(existing.filePath) } catch {}
+    }
+    return existing
+  }
+
+  getThreadSentJobMediaKeys(threadKey: string): string[] {
+    if (!threadKey) return []
+    const map = ((this.store as any).get('aiSentThreadMedia') as Record<string, string[]>) ?? {}
+    return Array.isArray(map[threadKey]) ? map[threadKey] : []
+  }
+
+  hasThreadSentJobMedia(threadKey: string, rawKey: string): boolean {
+    const key = normalizeJobMediaKey(rawKey)
+    if (!threadKey || !key) return false
+    return this.getThreadSentJobMediaKeys(threadKey).includes(key)
+  }
+
+  markThreadSentJobMedia(threadKey: string, rawKey: string): void {
+    const key = normalizeJobMediaKey(rawKey)
+    if (!threadKey || !key) return
+    const map = ((this.store as any).get('aiSentThreadMedia') as Record<string, string[]>) ?? {}
+    const list = Array.isArray(map[threadKey]) ? [...map[threadKey]] : []
+    if (!list.includes(key)) {
+      list.push(key)
+      map[threadKey] = list.slice(-20)
+      const keys = Object.keys(map)
+      if (keys.length > 1000) {
+        delete map[keys[0]]
+      }
+      ;(this.store as any).set('aiSentThreadMedia', map)
+    }
   }
 }
