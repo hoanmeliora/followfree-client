@@ -25,7 +25,9 @@ const {
   sanitizePublicCommentText,
   extractGroupRootUrlFromPostUrl,
   canAccountJoinGroupNow,
+  getDailyGroupJoinCapForAccount,
   computeAnonymousLeadDeferPlan,
+  MIN_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY,
   MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY,
   MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS,
   MAX_ANONYMOUS_LEAD_DEFER_ATTEMPTS,
@@ -847,6 +849,18 @@ test('anonymous job-seeker posts route to public commenting with Zalo contact, s
   )
   assert.equal(
     canAccountJoinGroupNow({ groupJoinsToday: 1, lastGroupJoinAt: now - 5 * 60_000 }, now).allowed,
+    false,
+  )
+  assert.equal(MIN_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY, 8)
+  assert.equal(MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY, 12)
+  const capAcc1 = getDailyGroupJoinCapForAccount('acc_main_1', '2026-12-18')
+  assert.ok(capAcc1 >= 8 && capAcc1 <= 12, `Daily cap must be in 8..12, got ${capAcc1}`)
+  assert.equal(
+    canAccountJoinGroupNow({ groupJoinsToday: capAcc1 - 1, lastGroupJoinAt: 0, dayKey: '2026-12-18' }, now, 'acc_main_1').allowed,
+    true,
+  )
+  assert.equal(
+    canAccountJoinGroupNow({ groupJoinsToday: capAcc1, lastGroupJoinAt: 0, dayKey: '2026-12-18' }, now, 'acc_main_1').allowed,
     false,
   )
   assert.equal(

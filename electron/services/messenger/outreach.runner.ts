@@ -269,11 +269,28 @@ export function sanitizePublicCommentText(text: string): string {
     .trim()
 }
 
-export const MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY = 4
+export const MIN_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY = 8
+export const MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY = 12
 export const MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS = 15 * 60 * 1000
 export const MAX_ANONYMOUS_LEAD_DEFER_ATTEMPTS = 3
 export const PENDING_GROUP_APPROVAL_RETRY_MS = 60 * 60 * 1000
 export const RATE_LIMITED_GROUP_JOIN_RETRY_MS = 16 * 60 * 1000
+
+/**
+ * Computes a deterministic daily group-join cap in [8, 12] per account & Vietnam day
+ * so every main account varies naturally day-to-day without rigid bot patterns.
+ */
+export function getDailyGroupJoinCapForAccount(accountId?: string, dayKey?: string): number {
+  const span = MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY - MIN_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY + 1
+  if (!accountId) return MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY
+  const seed = `${accountId}|${dayKey || 'default'}`
+  let hash = 2166136261
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i)
+    hash = Math.imul(hash, 16777619)
+  }
+  return MIN_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY + (Math.abs(hash) % span)
+}
 
 /**
  * Decides whether an anonymous/fallback post that could not be commented on right now
@@ -319,14 +336,17 @@ export function extractGroupRootUrlFromPostUrl(postUrl?: string): string | null 
  * to comment on an anonymous job seeker never triggers Facebook join-spam restrictions.
  */
 export function canAccountJoinGroupNow(
-  stats: { groupJoinsToday?: number; lastGroupJoinAt?: number },
+  stats: { groupJoinsToday?: number; lastGroupJoinAt?: number; dayKey?: string },
   now = Date.now(),
-): { allowed: boolean; reason?: string } {
+  accountId?: string,
+): { allowed: boolean; reason?: string; dailyCap: number } {
+  const dailyCap = getDailyGroupJoinCapForAccount(accountId, stats.dayKey)
   const joinsToday = stats.groupJoinsToday ?? 0
-  if (joinsToday >= MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY) {
+  if (joinsToday >= dailyCap) {
     return {
       allowed: false,
-      reason: `Nick chính đã tham gia đủ ${joinsToday}/${MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY} nhóm hôm nay (giới hạn an toàn)`,
+      dailyCap,
+      reason: `Nick chính đã tham gia đủ ${joinsToday}/${dailyCap} nhóm hôm nay (giới hạn an toàn 8-12 nhóm/ngày)`,
     }
   }
   const lastJoinAt = stats.lastGroupJoinAt ?? 0
@@ -334,10 +354,11 @@ export function canAccountJoinGroupNow(
     const remainMins = Math.max(1, Math.ceil((MIN_MAIN_ACCOUNT_GROUP_JOIN_INTERVAL_MS - (now - lastJoinAt)) / 60_000))
     return {
       allowed: false,
+      dailyCap,
       reason: `Nick chính vừa tham gia nhóm khác, chờ giãn cách thêm ~${remainMins} phút cho an toàn`,
     }
   }
-  return { allowed: true }
+  return { allowed: true, dailyCap }
 }
 
 /**
@@ -1498,7 +1519,7 @@ export class AiOutreachRunner {
     }
 
     const dailyStats = this.store.getAccountDailyStats(account.id)
-    const joinGate = canAccountJoinGroupNow(dailyStats)
+    const joinGate = canAccountJoinGroupNow(dailyStats, Date.now(), account.id)
     if (!joinGate.allowed) {
       this.log(`🛡️ [${account.username}] Chưa bấm tham gia nhóm mới để bình luận: ${joinGate.reason}`)
       return 'rate_limited'
@@ -1886,11 +1907,12 @@ export class AiOutreachRunner {
               !triedSet.has(a.id),
           )
         const dailyStats = this.store.getAccountDailyStats(account.id)
+        const dailyCap = getDailyGroupJoinCapForAccount(account.id, dailyStats.dayKey)
         const plan = computeAnonymousLeadDeferPlan({
           reason: deferReason,
           attemptsSoFar,
           hasOtherUntriedActiveAccount,
-          hitDailyJoinCap: (dailyStats.groupJoinsToday ?? 0) >= MAX_MAIN_ACCOUNT_GROUP_JOINS_PER_DAY,
+          hitDailyJoinCap: (dailyStats.groupJoinsToday ?? 0) >= dailyCap,
         })
 
         if (plan.shouldDefer) {
