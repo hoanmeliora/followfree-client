@@ -9,6 +9,7 @@ const {
   shouldRescanHrPostComments,
   selectNextScannerAccount,
   computeNextGroupCursor,
+  resolveCompetitorPageSearchTargets,
   parsePostAgeDays,
   evaluateGroupFeedAgeStep,
   MAX_CONSECUTIVE_OLD_POSTS_STOP,
@@ -114,6 +115,23 @@ test('computeNextGroupCursor advances across 3-6 group batches and wraps cleanly
 
   // Empty list completes immediately
   assert.deepEqual(computeNextGroupCursor(0, 0, 0), { nextCursor: 0, roundCompleted: true, remainingGroups: 0 })
+
+  // Competitor page search MUST NEVER fall back to post-filter keywords or run when toggle is off
+  assert.deepEqual(
+    resolveCompetitorPageSearchTargets({ scanCompetitorPages: true, competitorPageKeywords: [] }),
+    [],
+  )
+  assert.deepEqual(
+    resolveCompetitorPageSearchTargets({ scanCompetitorPages: false, competitorPageKeywords: ['tuyển dụng đồng văn'] }),
+    [],
+  )
+  assert.deepEqual(
+    resolveCompetitorPageSearchTargets({
+      scanCompetitorPages: true,
+      competitorPageKeywords: ['  tuyển dụng qisda  ', 'ab', 'https://www.facebook.com/page1'],
+    }),
+    ['tuyển dụng qisda', 'https://www.facebook.com/page1'],
+  )
 })
 
 test('shouldRescanHrPostComments only allows fresh (<24h) HR posts and never rescans 24h+ or spam posts', () => {

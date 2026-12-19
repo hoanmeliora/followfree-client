@@ -1732,6 +1732,21 @@ export function shouldInspectHrPostComments(params: {
   })
 }
 
+/**
+ * Returns explicit competitor page search targets ONLY when competitor page scanning is enabled
+ * AND explicit `competitorPageKeywords` are configured.
+ * NEVER falls back to post-filter `config.keywords` (such as "tìm việc", "xin việc").
+ */
+export function resolveCompetitorPageSearchTargets(
+  config: Pick<ScannerConfig, 'scanCompetitorPages' | 'competitorPageKeywords'>,
+): string[] {
+  if (!config.scanCompetitorPages) return []
+  return (config.competitorPageKeywords || [])
+    .map((k) => k.trim())
+    .filter((k) => k.length >= 3)
+    .slice(0, 5)
+}
+
 export function computeNextGroupCursor(
   totalGroups: number,
   startCursor: number,
@@ -2142,12 +2157,10 @@ export class ScannerService {
       // 1. KIỂM TRA VÀ CHUYỂN NGAY VỀ TÀI KHOẢN CÁ NHÂN NẾU ĐANG KẸT Ở FANPAGE
       await this.ensurePersonalProfile(page)
 
-      // 2. Ưu tiên Quét Fanpage & Bài viết đối thủ ở đầu mỗi vòng (hoặc khi chỉ quét Page đối thủ) để tránh lặp trên từng nick đổi phiên
-      const pageKeywordPool = (config.competitorPageKeywords && config.competitorPageKeywords.length > 0)
-        ? config.competitorPageKeywords
-        : config.keywords
-      if ((isStartOfRound || config.groups.length === 0) && (config.scanCompetitorPages || (config.competitorPageKeywords && config.competitorPageKeywords.length > 0)) && this.isRunning() && !browserClosedExternally && pageKeywordPool.length > 0) {
-        const searchKeywords = pageKeywordPool.filter((k) => k.trim().length >= 3).slice(0, 5)
+      // 2. Chỉ quét Fanpage & Bài viết đối thủ khi ĐÃ BẬT "Quét Page đối thủ" VÀ có nhập riêng từ khóa/link Page đối thủ.
+      // TUYỆT ĐỐI KHÔNG lấy từ khóa lọc bài viết (`config.keywords`) đem đi tìm kiếm trên Facebook Search!
+      const searchKeywords = resolveCompetitorPageSearchTargets(config)
+      if ((isStartOfRound || config.groups.length === 0) && this.isRunning() && !browserClosedExternally && searchKeywords.length > 0) {
         if (searchKeywords.length > 0) {
           this.log(`🎯 Đang tìm Fanpage & Bài viết đối thủ (${searchKeywords.join(', ')})...`)
           const competitorPosts = await this.discoverCompetitorPostUrls(page, searchKeywords)
