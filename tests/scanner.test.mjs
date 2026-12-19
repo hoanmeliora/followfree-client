@@ -19,6 +19,7 @@ const {
   parseCommentCountLabel,
   isViewCommentsButtonLabel,
   isInlineExpandCommentsLabel,
+  computeGroupFeedScrollDelta,
   shouldInspectHrPostComments,
   MAX_HR_COMMENT_INSPECT_AGE_DAYS,
   buildOwnAccountIdentities,
@@ -342,6 +343,8 @@ test('parseCommentCountLabel & isViewCommentsButtonLabel identify comment trigge
   assert.equal(parseCommentCountLabel('2.4K comments'), 2400)
   assert.equal(parseCommentCountLabel('View all 9 comments'), 9)
   assert.equal(parseCommentCountLabel('View 3 more comments'), 3)
+  assert.equal(parseCommentCountLabel('5 bình luận · 2 lượt chia sẻ'), 5)
+  assert.equal(parseCommentCountLabel('Xem thêm 6 bình luận khác'), 6)
 
   // Bare composer buttons, share counts, replies, and "Xem thêm / See more" MUST return 0 / false
   for (const nonTrigger of [
@@ -365,11 +368,18 @@ test('parseCommentCountLabel & isViewCommentsButtonLabel identify comment trigge
     '5 bình luận',
     'Xem bình luận',
     'Xem thêm bình luận',
+    'Xem thêm bình luận 2 / 15',
+    'Xem thêm bình luận (12)',
+    'Xem các bình luận trước',
+    'Xem bình luận khác',
+    'Xem thêm 5 bình luận khác',
     'Xem tất cả 12 bình luận',
     'Xem 3 bình luận trước',
+    '5 bình luận · 2 lượt chia sẻ',
     '12 comments',
     'View comments',
     'View more comments',
+    'View more comments 2 of 15',
     'View all 12 comments',
     'View previous comments',
   ]) {
@@ -377,8 +387,16 @@ test('parseCommentCountLabel & isViewCommentsButtonLabel identify comment trigge
   }
 
   assert.equal(isInlineExpandCommentsLabel('Xem thêm bình luận'), true)
+  assert.equal(isInlineExpandCommentsLabel('Xem thêm bình luận 2 / 15'), true)
+  assert.equal(isInlineExpandCommentsLabel('Xem các bình luận trước'), true)
   assert.equal(isInlineExpandCommentsLabel('View all 12 comments'), true)
   assert.equal(isInlineExpandCommentsLabel('5 bình luận'), false)
+
+  // Single-post gentle scroll delta: ~48%-64% of viewport, capped in [320, 580] so scanner never skips 2 posts at once
+  assert.equal(computeGroupFeedScrollDelta(768, 0), 369)
+  assert.equal(computeGroupFeedScrollDelta(768, 1), 492)
+  assert.equal(computeGroupFeedScrollDelta(1080, 1), 580)
+  assert.equal(computeGroupFeedScrollDelta(600, 0), 320)
 })
 
 test('shouldInspectHrPostComments opens comments only on fresh HR posts that have comments and skips candidates/spam/old/zero-comment posts', () => {
