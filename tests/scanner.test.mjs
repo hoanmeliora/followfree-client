@@ -22,6 +22,7 @@ const {
   isInlineExpandCommentsLabel,
   computeGroupFeedScrollDelta,
   pickStatsBarCommentCandidateIndex,
+  pickInlineActionRowCommentBadgeIndex,
   shouldInspectHrPostComments,
   MAX_HR_COMMENT_INSPECT_AGE_DAYS,
   buildOwnAccountIdentities,
@@ -235,13 +236,18 @@ test('evaluateCandidateComment and isRecruiterCommentText block rival HR comment
     assert.equal(evaluateCandidateComment(cmt, 'Nguyễn Lan').matched, false, `Should reject HR comment: ${cmt}`)
   }
 
-  // Genuine job seekers MUST still pass
+  // Genuine job seekers MUST still pass (including real KCN worker age/condition/company questions)
   const candidateComments = [
     'Cho em xin 1 slot ạ',
     'Còn tuyển nam không chị',
     'Ib em ạ',
     'Quan tâm ạ',
     'Em nam 25t tìm việc ở Đồng Văn sđt 0987654321',
+    'Lấy tuổi bao nhiêu vậy bạn',
+    'Sinh năm 85 có nhận không ạ',
+    'Có hình xăm có nhận không chị',
+    'Công ty nào vậy bạn',
+    'Làm đứng hay ngồi vậy ạ',
   ]
   for (const cmt of candidateComments) {
     assert.equal(isRecruiterCommentText(cmt, 'Trần Minh'), false, `Must NOT flag candidate as HR: ${cmt}`)
@@ -443,6 +449,22 @@ test('parseCommentCountLabel & isViewCommentsButtonLabel identify comment trigge
     ],
   })
   assert.equal(shareOnlyPick, null)
+
+  // Tier-4 Facebook 2026 compact left-aligned icon row: [👍 2] [💬 3] [↗️] (no text labels)
+  const row2026WithComments = pickInlineActionRowCommentBadgeIndex([
+    { text: '2', aria: '', left: 24, top: 610, height: 32, hasIcon: true },
+    { text: '3', aria: '', left: 96, top: 610, height: 32, hasIcon: true },
+    { text: '', aria: '', left: 168, top: 610, height: 32, hasIcon: true },
+  ])
+  assert.deepEqual(row2026WithComments, { index: 1, count: 3 })
+
+  // Same 2026 layout with 0 comments ([👍 2] [💬] [↗️]) -> MUST return null (never click)
+  const row2026ZeroComments = pickInlineActionRowCommentBadgeIndex([
+    { text: '2', aria: '', left: 24, top: 610, height: 32, hasIcon: true },
+    { text: '', aria: '', left: 96, top: 610, height: 32, hasIcon: true },
+    { text: '', aria: '', left: 168, top: 610, height: 32, hasIcon: true },
+  ])
+  assert.equal(row2026ZeroComments, null)
 })
 
 test('shouldInspectHrPostComments opens comments only on fresh HR posts that have comments and skips candidates/spam/old/zero-comment posts', () => {

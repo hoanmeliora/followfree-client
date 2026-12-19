@@ -1160,8 +1160,11 @@ export const CANDIDATE_COMMENT_PATTERNS = [
   /\b(?:xin\s*slot|cho\s*e(?:m)?\s*(?:xin\s*)?(?:\d+\s*)?slot|e(?:m)?\s*(?:xin\s*)?(?:\d+\s*)?slot|xin\s*1\s*slot|xin\s*chan|xin\s*ve|cho\s*e(?:m)?\s*(?:xin\s*)?(?:\d+\s*)?(?:ve|chan))\b/i,
   /\b(?:con\s*(?:tuyen|nhan|ca|slot|cho)|còn\s*(?:tuyển|nhận|ca|slot|chỗ))\b/i,
   /\b(?:inbox\s*e(?:m)?|ib\s*e(?:m)?|check\s*ib\s*e(?:m)?|rep\s*e(?:m)?|ib\s*minh|inbox\s*minh|check\s*tin\s*nhan|\bib\s*(?:a|ạ|vs|voi|\.)?|\binbox\s*(?:a|ạ|vs|voi|\.)?)\b/i,
-  /\b(?:xin\s*info|xin\s*thong\s*tin|xin\s*tt|cho\s*e(?:m)?\s*(?:xin\s*)?tt|xin\s*jd|chi\s*tiet\s*cong\s*viec|cong\s*viec\s*the\s*nao|lam\s*o\s*dau|dia\s*chi\s*o\s*dau|cv\s*gi\s*vay|lam\s*gi\s*vay)\b/i,
+  /\b(?:xin\s*info|xin\s*thong\s*tin|xin\s*tt|cho\s*e(?:m)?\s*(?:xin\s*)?tt|xin\s*jd|chi\s*tiet\s*cong\s*viec|cong\s*viec\s*the\s*nao|lam\s*o\s*dau|dia\s*chi\s*o\s*dau|o\s*dau\s*(?:vay|the|a|ạ)|cv\s*gi\s*vay|lam\s*gi\s*vay)\b/i,
   /\b(?:chua\s*du\s*18|chưa\s*đủ\s*18|\b1[567]\s*(?:tuoi|t\b)|nam\s*(?:duoc|nhan)\s*(?:ko|k|khong|ạ)|nu\s*(?:duoc|nhan)\s*(?:ko|k|khong|ạ)|2k[56789]\s*(?:nhan|duoc)|cap\s*doi|ca\s*doi\s*(?:nhan|duoc))\b/i,
+  // Câu hỏi thực tế của công nhân KCN về độ tuổi, điều kiện, công ty, ca làm, lương, KTX, xe đưa đón
+  /\b(?:lay\s*tuoi\s*(?:bao\s*nhieu|bn|may|tu|den)|tuoi\s*(?:bao\s*nhieu|bn|tu\s*may)|(?:tu|den)\s*(?:bao\s*nhieu|bn|may)\s*tuoi|bao\s*nhieu\s*tuoi\s*(?:nhan|tuyen|lay|duoc|vay|the|a)?|\b[345]\d\s*(?:tuoi|t\b).*(?:nhan|duoc|lay|ko|k|khong)|sinh\s*nam\s*(?:19|20)?\d{2}.*(?:nhan|duoc|lay|ko|k|khong)|(?:co\s*)?(?:hinh\s*xam|xam\s*hinh|can\s*thi|mu\s*mau)\s*(?:co\s*)?(?:nhan|duoc|lam\s*duoc|ko|k|khong))\b/i,
+  /\b(?:cty\s*nao|cong\s*ty\s*nao|khu\s*nao\s*(?:vay|the|a)|dong\s*van\s*may|dv\s*may|lam\s*(?:dung\s*hay\s*ngoi|ngoi\s*hay\s*dung)|co\s*lam\s*ngoi|co\s*xe\s*dua\s*don|co\s*ktx|co\s*cho\s*o|luong\s*(?:sao|the\s*nao|bao\s*nhieu)|tu\s*van\s*(?:em|e|minh)|gui\s*(?:em|e|minh)\s*(?:tt|thong\s*tin))\b/i,
   /\b(?:xin\s*viec|xin\s*việc|tim\s*viec|tìm\s*việc|can\s*viec|cần\s*việc|xin\s*di\s*lam|xin\s*đi\s*làm|di\s*lam\s*ngay|đi\s*làm\s*ngay|nop\s*cv|nộp\s*cv|apply|muon\s*di\s*lam)\b/i,
   /\b(?:thoi\s*vu|thời\s*vụ|ca\s*ngay|ca\s*dem|ca\s*đêm|co\s*coc\s*ko|có\s*cọc\s*không|ho\s*tro\s*an\s*o|hỗ\s*trợ\s*ăn\s*ở|bao\s*an\s*o)\b/i,
   /\b(?:quan\s*tam|qtam|\bqt\b|q\s*tam|cho\s*e(?:m)?\s*dang\s*ky|cho\s*em\s*đăng\s*ký)\b/i,
@@ -1445,6 +1448,59 @@ export function pickStatsBarCommentCandidateIndex(params: {
     return a.left - b.left
   })
   return { index: candidates[0].index, count: candidates[0].count }
+}
+
+/**
+ * Identifies Facebook 2026's unified compact icon action row (left-aligned:
+ * `[👍 2]  [💬 3]  [↗️]`, with no literal "Thích / Bình luận / Chia sẻ" text).
+ * Returns the middle `[💬 N]` button ONLY when it shows a positive comment count (N > 0).
+ */
+export function pickInlineActionRowCommentBadgeIndex(
+  controls: readonly {
+    text: string
+    aria: string
+    left: number
+    top: number
+    height: number
+    hasIcon: boolean
+  }[],
+): { index: number; count: number } | null {
+  const iconButtons = controls
+    .map((c, index) => ({ ...c, index }))
+    .filter((c) => c.hasIcon && c.height >= 18 && c.height <= 56)
+
+  // Group icon buttons that sit on the same horizontal row (|topA - topB| <= 14px)
+  const rows: Array<typeof iconButtons> = []
+  for (const btn of iconButtons) {
+    const existingRow = rows.find((row) => Math.abs(row[0].top - btn.top) <= 14)
+    if (existingRow) {
+      existingRow.push(btn)
+    } else {
+      rows.push([btn])
+    }
+  }
+
+  for (const row of rows) {
+    if (row.length < 3 || row.length > 4) continue
+    const sorted = [...row].sort((a, b) => a.left - b.left)
+    const gap01 = sorted[1].left - sorted[0].left
+    const gap12 = sorted[2].left - sorted[1].left
+    if (gap01 <= 0 || gap12 <= 0 || gap01 > 220 || gap12 > 220) continue
+
+    const middle = sorted[1]
+    const cleanText = (middle.text || '').replace(/\s+/g, ' ').trim()
+    const cleanAria = (middle.aria || '').replace(/\s+/g, ' ').trim()
+    if (NON_COMMENT_STATS_ARIA.test(cleanText) || NON_COMMENT_STATS_ARIA.test(cleanAria)) continue
+
+    const numMatch = cleanText.match(COMPACT_COUNT_PATTERN)
+    if (!numMatch) continue
+    const count = parseScaledCount(numMatch[1], numMatch[2])
+    if (count <= 0) continue
+
+    return { index: middle.index, count }
+  }
+
+  return null
 }
 
 function parseScaledCount(rawNum: string, suffix?: string): number {
@@ -3852,7 +3908,7 @@ export class ScannerService {
         ) as HTMLAnchorElement[]
         const pts: Array<{ x: number; y: number }> = []
         for (const a of anchors) {
-          if (pts.length >= 5) break
+          if (pts.length >= 8) break
           const href = a.getAttribute('href') || ''
           if (/\/(?:posts|permalink)\/[a-zA-Z0-9]+/i.test(href)) continue
           const text = ((a.textContent || '') + ' ' + (a.getAttribute('aria-label') || '')).trim()
@@ -3860,7 +3916,7 @@ export class ScannerService {
           if (!isTimestamp) continue
           const r = a.getBoundingClientRect()
           if (r.width < 4 || r.height < 4) continue
-          if (r.top < 65 || r.bottom > window.innerHeight - 35) continue
+          if (r.top < 15 || r.bottom > window.innerHeight - 15) continue
           pts.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 })
         }
         return pts
@@ -4309,16 +4365,66 @@ export class ScannerService {
           }
         }
 
+        // Tầng 4: Giao diện Facebook 2026 gộp thành 1 hàng 3 nút icon bên trái: [👍 2] [💬 3] [↗️]
         if (commentCount === 0) {
-          // Fallback: một số layout đặt chữ "5 bình luận" trong <span> thống kê
-          const statSpans = Array.from(postCard.querySelectorAll('span')) as HTMLElement[]
+          const iconRowItems: Array<{ text: string; aria: string; left: number; top: number; height: number }> = []
+          for (const ctrl of interactiveControls) {
+            if (cometMsg && cometMsg.contains(ctrl)) continue
+            const nestedArticle = ctrl.closest('div[role="article"]')
+            if (nestedArticle && nestedArticle !== postCard) continue
+            const r = ctrl.getBoundingClientRect()
+            if (r.width < 12 || r.height < 18 || r.height > 56) continue
+            if (!ctrl.querySelector('i, svg, img')) continue
+            iconRowItems.push({
+              text: (ctrl.innerText || ctrl.textContent || '').replace(/\s+/g, ' ').trim(),
+              aria: collectNestedAria(ctrl),
+              left: r.left,
+              top: r.top,
+              height: r.height,
+            })
+          }
+          const rows: Array<typeof iconRowItems> = []
+          for (const item of iconRowItems) {
+            const foundRow = rows.find((row) => Math.abs(row[0].top - item.top) <= 14)
+            if (foundRow) foundRow.push(item)
+            else rows.push([item])
+          }
+          for (const row of rows) {
+            if (row.length < 3 || row.length > 4) continue
+            const sorted = [...row].sort((a, b) => a.left - b.left)
+            const gap01 = sorted[1].left - sorted[0].left
+            const gap12 = sorted[2].left - sorted[1].left
+            if (gap01 <= 0 || gap12 <= 0 || gap01 > 220 || gap12 > 220) continue
+            const mid = sorted[1]
+            if (nonCommentStatsAriaRe.test(mid.text) || nonCommentStatsAriaRe.test(mid.aria)) continue
+            const cm = mid.text.match(compactCountRe)
+            if (!cm) continue
+            const countVal = parseScaledDomNum(cm[1], cm[2])
+            if (countVal > 0) {
+              commentCount = countVal
+              hasCommentTrigger = true
+              break
+            }
+          }
+        }
+
+        if (commentCount === 0 || !hasCommentTrigger) {
+          // Fallback: một số layout đặt "Xem thêm bình luận" hoặc "5 bình luận" trong <span>/<div> không có role="button"
+          const statSpans = Array.from(postCard.querySelectorAll('span, div[tabindex="0"]')) as HTMLElement[]
           for (const sp of statSpans) {
             if (cometMsg && cometMsg.contains(sp)) continue
             if (isInsideCommentArea(sp)) continue
             const txt = (sp.innerText || sp.textContent || '').replace(/\s+/g, ' ').trim()
+            if (!txt || txt.length > 80) continue
             const detected = parseDomCommentCount(txt)
             if (detected > commentCount) {
               commentCount = detected
+            }
+            if (!hasCommentTrigger && (detected > 0 || inlineExpandRe.test(txt))) {
+              const r = sp.getBoundingClientRect()
+              if (r.width >= 20 && r.height >= 10 && r.height <= 48) {
+                hasCommentTrigger = true
+              }
             }
           }
         }
@@ -4515,19 +4621,63 @@ export class ScannerService {
             }
           }
 
+          // Tầng 4: Giao diện Facebook 2026 gộp 1 hàng 3 nút icon [👍 2] [💬 3] [↗️] bên trái
+          if (!inlineBtn && !statsBtn) {
+            const iconRowItems: Array<{ el: HTMLElement; text: string; aria: string; left: number; top: number }> = []
+            for (const el of controls) {
+              if (cometMsg && cometMsg.contains(el)) continue
+              const nestedArticle = el.closest('div[role="article"]')
+              if (nestedArticle && nestedArticle !== card) continue
+              const r = el.getBoundingClientRect()
+              if (r.width < 12 || r.height < 18 || r.height > 56) continue
+              if (!el.querySelector('i, svg, img')) continue
+              iconRowItems.push({
+                el,
+                text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(),
+                aria: collectNestedAria(el),
+                left: r.left,
+                top: r.top,
+              })
+            }
+            const rows: Array<typeof iconRowItems> = []
+            for (const item of iconRowItems) {
+              const foundRow = rows.find((row) => Math.abs(row[0].top - item.top) <= 14)
+              if (foundRow) foundRow.push(item)
+              else rows.push([item])
+            }
+            for (const row of rows) {
+              if (row.length < 3 || row.length > 4) continue
+              const sorted = [...row].sort((a, b) => a.left - b.left)
+              const gap01 = sorted[1].left - sorted[0].left
+              const gap12 = sorted[2].left - sorted[1].left
+              if (gap01 <= 0 || gap12 <= 0 || gap01 > 220 || gap12 > 220) continue
+              const mid = sorted[1]
+              if (nonCommentStatsAriaRe.test(mid.text) || nonCommentStatsAriaRe.test(mid.aria)) continue
+              if (!actionCommentBtn) actionCommentBtn = mid.el
+              if (!allowActionFallback && compactCountRe.test(mid.text)) {
+                statsBtn = mid.el
+                break
+              }
+            }
+          }
+
           if (!allowActionFallback && !inlineBtn && !statsBtn) {
-            const statSpans = Array.from(card.querySelectorAll('span')) as HTMLElement[]
+            const statSpans = Array.from(card.querySelectorAll('span, div[tabindex="0"]')) as HTMLElement[]
             for (const sp of statSpans) {
               if (cometMsg && cometMsg.contains(sp)) continue
               if (sp.closest('ul, ol, form')) continue
               const nestedArticle = sp.closest('div[role="article"]')
               if (nestedArticle && nestedArticle !== card) continue
               const txt = (sp.innerText || sp.textContent || '').replace(/\s+/g, ' ').trim()
-              if (!statsCountRe.test(txt)) continue
+              if (!txt || txt.length > 80) continue
               const r = sp.getBoundingClientRect()
-              if (r.width >= 8 && r.height >= 8 && r.height <= 48) {
-                statsBtn = sp
+              if (r.width < 8 || r.height < 8 || r.height > 48) continue
+              if (inlineExpandRe.test(txt) || viewCountRe.test(txt)) {
+                inlineBtn = sp
                 break
+              }
+              if (statsCountRe.test(txt) && !statsBtn) {
+                statsBtn = sp
               }
             }
           }
