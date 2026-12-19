@@ -1112,7 +1112,7 @@ export function extractFacebookPostId(url?: string): string | null {
   const storyMatch = trimmed.match(/story_fbid=([a-zA-Z0-9]+)/i)
   if (storyMatch) return storyMatch[1]
 
-  const gmMatch = trimmed.match(/[?&]set=gm\.([a-zA-Z0-9]+)/i)
+  const gmMatch = trimmed.match(/[?&]set=(?:gm|pcb)\.([a-zA-Z0-9]+)/i)
   if (gmMatch) return gmMatch[1]
 
   const fbidMatch = trimmed.match(/[?&]fbid=([a-zA-Z0-9]+)/i)
@@ -1121,6 +1121,94 @@ export function extractFacebookPostId(url?: string): string | null {
   const videoMatch = trimmed.match(/\/(?:videos|reel)\/([a-zA-Z0-9]+)/i) || trimmed.match(/[?&]v=([a-zA-Z0-9]+)/i)
   if (videoMatch) return videoMatch[1]
 
+  return null
+}
+
+const VALID_POST_ID_PATTERN = /^(?:\d{10,22}|pfbid[a-zA-Z0-9]{10,})$/i
+
+/**
+ * Extracts a canonical Facebook group post URL from a shallow structured payload
+ * (e.g. Facebook Comet React Fiber story/feedback props) using STRICT post-only keys
+ * (`wwwURL`, `permalink_url`, `url`, `post_id`, `top_level_post_id`, `mf_story_key`).
+ * Never reads generic `id` / `group_id` / `actor_id` / `comment_id` keys.
+ */
+export function extractPostUrlFromCandidatePayload(
+  root: unknown,
+  currentGroupSlug: string = '',
+  maxNodes: number = 140,
+): string | null {
+  if (!root || typeof root !== 'object') return null
+  const groupSlugLower = currentGroupSlug.trim().toLowerCase()
+  const visited = new Set<unknown>()
+  const queue: Array<{ value: unknown; depth: number }> = [{ value: root, depth: 0 }]
+  let fallbackPostId: string | null = null
+  let inspected = 0
+
+  while (queue.length > 0 && inspected < maxNodes) {
+    const current = queue.shift()!
+    const val = current.value
+    if (!val || typeof val !== 'object') continue
+    if (visited.has(val)) continue
+    visited.add(val)
+    inspected++
+
+    if (Array.isArray(val)) {
+      if (current.depth < 6) {
+        for (let i = 0; i < Math.min(val.length, 10); i++) {
+          if (val[i] && typeof val[i] === 'object') {
+            queue.push({ value: val[i], depth: current.depth + 1 })
+          }
+        }
+      }
+      continue
+    }
+
+    const record = val as Record<string, unknown>
+    // Skip comment objects so we never mistake a comment URL/ID for the root post
+    const typeName = typeof record.__typename === 'string' ? record.__typename.toLowerCase() : ''
+    if (typeName === 'comment') continue
+
+    for (const urlKey of ['wwwURL', 'permalink_url', 'url', 'permalink']) {
+      const rawUrl = record[urlKey]
+      if (typeof rawUrl !== 'string' || rawUrl.length < 15) continue
+      const groupPostMatch = rawUrl.match(/(https?:\/\/[^/?#]+\/groups\/[^/?#]+\/(?:posts|permalink)\/[a-zA-Z0-9]+)/i)
+      if (groupPostMatch) {
+        return groupPostMatch[1].replace(/^http:\/\//i, 'https://')
+      }
+      const multiMatch = rawUrl.match(/multi_permalinks=([a-zA-Z0-9]+)/i)
+      if (multiMatch && currentGroupSlug) {
+        return `https://www.facebook.com/groups/${currentGroupSlug}/posts/${multiMatch[1]}`
+      }
+    }
+
+    if (!fallbackPostId) {
+      for (const idKey of ['post_id', 'top_level_post_id', 'mf_story_key']) {
+        const rawId = record[idKey]
+        if (typeof rawId !== 'string' && typeof rawId !== 'number') continue
+        const candidate = String(rawId).trim()
+        if (!VALID_POST_ID_PATTERN.test(candidate)) continue
+        if (groupSlugLower && candidate.toLowerCase() === groupSlugLower) continue
+        fallbackPostId = candidate
+        break
+      }
+    }
+
+    if (current.depth < 6) {
+      const keys = Object.keys(record)
+      for (let i = 0; i < Math.min(keys.length, 28); i++) {
+        const k = keys[i]
+        if (k === 'children' || k === 'owner' || k === 'comments' || k === 'comment' || k === 'parent_feedback') continue
+        const child = record[k]
+        if (child && typeof child === 'object') {
+          queue.push({ value: child, depth: current.depth + 1 })
+        }
+      }
+    }
+  }
+
+  if (fallbackPostId && currentGroupSlug) {
+    return `https://www.facebook.com/groups/${currentGroupSlug}/posts/${fallbackPostId}`
+  }
   return null
 }
 
@@ -1135,15 +1223,15 @@ export function isExactPostUrl(url?: string): boolean {
 
   // Loại trừ tuyệt đối nếu là link nhóm thuần túy (không có post/permalink/story ID)
   if (/^https?:\/\/(?:www\.|m\.|web\.)?facebook\.com\/groups\/[^/?#]+\/?(?:[?#].*)?$/i.test(trimmed)) {
-    // Nếu có query param multi_permalinks, story_fbid, set=gm thì vẫn coi là có ID bài viết
-    if (!/(?:multi_permalinks|story_fbid|fbid|set=gm\.)/i.test(trimmed)) {
+    // Nếu có query param multi_permalinks, story_fbid, set=gm/pcb thì vẫn coi là có ID bài viết
+    if (!/(?:multi_permalinks|story_fbid|fbid|set=(?:gm|pcb)\.)/i.test(trimmed)) {
       return false
     }
   }
 
-  // Bắt buộc phải có định dạng bài viết: /posts/<id>, /permalink/<id>, multi_permalinks, story_fbid, set=gm
+  // Bắt buộc phải có định dạng bài viết: /posts/<id>, /permalink/<id>, multi_permalinks, story_fbid, set=gm/pcb
   return /\/(?:posts|permalink)\/[a-zA-Z0-9]+/i.test(trimmed) ||
-    /(?:story_fbid|multi_permalinks|fbid|set=gm\.)/i.test(trimmed)
+    /(?:story_fbid|multi_permalinks|fbid|set=(?:gm|pcb)\.)/i.test(trimmed)
 }
 
 /** Các mẫu bình luận của HR/đối thủ (trả lời ứng viên hoặc cmt tuyển ké dạo) */
@@ -3073,12 +3161,36 @@ export class ScannerService {
       const posts = await this.extractPosts(page)
       this.log(`[Debug] Lượt này bóc được ${posts.length} bài trên màn hình, tổng đã gom: ${collected.size + posts.length}`)
       if (posts.length === 0 && !loggedMissingUrlHint) {
-        const domCardCount = await page
-          .evaluate(() => document.querySelectorAll('div[role="article"], div[aria-posinset]').length)
-          .catch(() => 0)
-        if (domCardCount > 0) {
-          loggedMissingUrlHint = true
-          this.log(`⚠️ [Debug DOM] Thấy ${domCardCount} thẻ bài trên màn hình nhưng chưa lộ link bài viết (postUrl) -> tiếp tục cuộn/hover...`)
+        loggedMissingUrlHint = true
+        const domDiag = await page
+          .evaluate(() => {
+            const feed = document.querySelector('div[role="feed"]')
+            const articles = document.querySelectorAll('div[role="article"]').length
+            const posinsets = document.querySelectorAll('div[aria-posinset]').length
+            const storyMsgs = document.querySelectorAll(
+              'div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="story_message"], div[data-ad-rendering-role="profile_name"]',
+            ).length
+            const feedChildren = feed ? feed.children.length : 0
+            const mainScope = feed || document.querySelector('div[role="main"]') || document.body
+            const sampleHrefs = Array.from(mainScope.querySelectorAll('a[href]'))
+              .map((a) => (a as HTMLAnchorElement).getAttribute('href') || '')
+              .filter((h) => h && h !== '#' && !/\/(?:notifications|messages|watch|marketplace|bookmarks|friends)/i.test(h))
+              .slice(0, 4)
+              .map((h) => h.slice(0, 60))
+            return {
+              url: location.href.slice(0, 80),
+              articles,
+              posinsets,
+              feedChildren,
+              storyMsgs,
+              sampleHrefs,
+            }
+          })
+          .catch(() => null)
+        if (domDiag) {
+          this.log(
+            `⚠️ [Debug DOM 0 bài] url=${domDiag.url} | feed=${domDiag.feedChildren} art=${domDiag.articles} pos=${domDiag.posinsets} msg=${domDiag.storyMsgs} | links=${domDiag.sampleHrefs.join(' ; ') || 'none'}`,
+          )
         }
       }
 
@@ -4003,22 +4115,54 @@ export class ScannerService {
           if (el.closest('ul, ol, form')) return true
           return false
         }
-        const postPermalinkRe = /\/(?:posts|permalink)\/[a-zA-Z0-9]+|multi_permalinks=|story_fbid=|[?&]set=gm\./i
+        const postPermalinkRe = /\/(?:posts|permalink)\/[a-zA-Z0-9]+|multi_permalinks=|story_fbid=|[?&]set=(?:gm|pcb)\./i
         const timestampRe =
           /(?:vừa xong|just now|hôm qua|yesterday|\b\d+\s*(?:phút|giờ|ngày|tuần|tháng|thg\.?|năm|mins?|hrs?|days?|weeks?|months?|years?|m|h|d|w|y)\b|\d{1,2}\s+(?:tháng|thg\.?)\s+\d{1,2}|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}|\d{1,2}\/\d{1,2})/i
 
-        const cards = Array.from(document.querySelectorAll('div[role="article"], div[aria-posinset]')) as HTMLElement[]
+        const collectCards = (): HTMLElement[] => {
+          const picked: HTMLElement[] = []
+          const feed = document.querySelector('div[role="feed"]') as HTMLElement | null
+          if (feed) {
+            const unwrap = (container: HTMLElement, depth: number): void => {
+              const kids = Array.from(container.children) as HTMLElement[]
+              for (const child of kids) {
+                const r = child.getBoundingClientRect()
+                if (r.height < 90) continue
+                const profileCount = child.querySelectorAll('[data-ad-rendering-role="profile_name"]').length
+                if (profileCount >= 2 && depth < 2) {
+                  unwrap(child, depth + 1)
+                  continue
+                }
+                const hasPostMarker = Boolean(
+                  child.querySelector(
+                    '[data-ad-rendering-role="story_message"], [data-ad-rendering-role="profile_name"], [data-ad-preview="message"], [data-ad-comet-preview="message"], a[href*="/posts/"], a[href*="/permalink/"], a[href*="/user/"], a[href*="profile.php"], [aria-label*="Bình luận" i], [aria-label*="Comment" i], [aria-label*="Thích" i], [aria-label*="Like" i], [aria-label*="Chia sẻ" i], [aria-label*="Share" i]',
+                  ),
+                )
+                if (hasPostMarker) picked.push(child)
+              }
+            }
+            unwrap(feed, 0)
+          }
+          const rawLegacy = Array.from(document.querySelectorAll('div[role="article"], div[aria-posinset]')) as HTMLElement[]
+          for (const card of rawLegacy) {
+            if (isCommentArticleEl(card)) continue
+            if (card.parentElement?.closest('div[role="article"]')) continue
+            if (card.getAttribute('role') !== 'article') {
+              const innerArticles = Array.from(card.querySelectorAll('div[role="article"]'))
+              if (innerArticles.some((a) => !isCommentArticleEl(a))) continue
+            }
+            if (!picked.some((existing) => existing === card || existing.contains(card) || card.contains(existing))) {
+              picked.push(card)
+            }
+          }
+          return picked
+        }
+
+        const cards = collectCards()
         const pts: Array<{ x: number; y: number }> = []
 
         for (const card of cards) {
           if (pts.length >= 8) break
-          if (isCommentArticleEl(card)) continue
-          if (card.parentElement?.closest('div[role="article"]')) continue
-          if (card.getAttribute('role') !== 'article') {
-            const innerArticles = Array.from(card.querySelectorAll('div[role="article"]'))
-            if (innerArticles.some((a) => !isCommentArticleEl(a))) continue
-          }
-
           const cardRect = card.getBoundingClientRect()
           if (cardRect.bottom < 15 || cardRect.top > window.innerHeight - 15) continue
 
@@ -4033,7 +4177,7 @@ export class ScannerService {
           for (const a of anchors) {
             if (a.closest('ul, ol, form')) continue
             const nestedArticle = a.closest('div[role="article"]')
-            if (nestedArticle && nestedArticle !== card) continue
+            if (nestedArticle && nestedArticle !== card && isCommentArticleEl(nestedArticle)) continue
             const r = a.getBoundingClientRect()
             if (r.width < 8 || r.height < 8 || r.height > 44) continue
             if (r.top < 15 || r.bottom > window.innerHeight - 15) continue
@@ -4081,6 +4225,7 @@ export class ScannerService {
       const currentUrl = window.location.href
       const gMatch = currentUrl.match(/groups\/([^/?#]+)/i)
       const currentGroupSlug = gMatch ? gMatch[1] : ''
+      const groupSlugLower = currentGroupSlug.toLowerCase()
 
       const isCommentArticleEl = (el: Element): boolean => {
         const aria = (el.getAttribute('aria-label') || '').toLowerCase()
@@ -4089,20 +4234,185 @@ export class ScannerService {
         return false
       }
 
-      const rawCards = Array.from(document.querySelectorAll('div[role="article"], div[aria-posinset]')) as HTMLElement[]
-      const postCards = rawCards.filter((card) => {
-        // Tuyệt đối không chọn bình luận làm bài viết
-        if (isCommentArticleEl(card)) return false
-        // Bỏ qua các thẻ nằm lồng bên trong thẻ article bài viết cha (bài được chia sẻ)
-        if (card.parentElement?.closest('div[role="article"]')) return false
-        // Chỉ bỏ thẻ bọc div[aria-posinset] khi bên trong nó có div[role="article"] LÀ BÀI VIẾT CHÍNH
-        // (TUYỆT ĐỐI giữ lại div[aria-posinset] nếu div[role="article"] bên trong chỉ là bình luận!)
+      const isInsideCommentNode = (el: Element, card: Element): boolean => {
+        if (el.closest('form')) return true
+        const art = el.closest('div[role="article"]')
+        if (art && art !== card) {
+          if (isCommentArticleEl(art)) return true
+          if (card.getAttribute('role') === 'article') return true
+        }
+        return false
+      }
+
+      const extractPostUrlFromFiber = (card: HTMLElement, seedNodes: Array<Element | null>): string => {
+        const validPostIdRe = /^(?:\d{10,22}|pfbid[a-zA-Z0-9]{10,})$/i
+        const scanPayload = (root: unknown): string | null => {
+          if (!root || typeof root !== 'object') return null
+          const visited = new Set<unknown>()
+          const queue: Array<{ value: unknown; depth: number }> = [{ value: root, depth: 0 }]
+          let fallbackId: string | null = null
+          let count = 0
+          while (queue.length > 0 && count < 140) {
+            const cur = queue.shift()!
+            const v = cur.value
+            if (!v || typeof v !== 'object' || visited.has(v)) continue
+            visited.add(v)
+            count++
+            if (Array.isArray(v)) {
+              if (cur.depth < 6) {
+                for (let i = 0; i < Math.min(v.length, 10); i++) {
+                  if (v[i] && typeof v[i] === 'object') queue.push({ value: v[i], depth: cur.depth + 1 })
+                }
+              }
+              continue
+            }
+            const rec = v as Record<string, unknown>
+            const tn = typeof rec.__typename === 'string' ? rec.__typename.toLowerCase() : ''
+            if (tn === 'comment') continue
+            for (const urlKey of ['wwwURL', 'permalink_url', 'url', 'permalink']) {
+              const rawUrl = rec[urlKey]
+              if (typeof rawUrl !== 'string' || rawUrl.length < 15) continue
+              const gm = rawUrl.match(/(https?:\/\/[^/?#]+\/groups\/[^/?#]+\/(?:posts|permalink)\/[a-zA-Z0-9]+)/i)
+              if (gm) return gm[1].replace(/^http:\/\//i, 'https://')
+              const mm = rawUrl.match(/multi_permalinks=([a-zA-Z0-9]+)/i)
+              if (mm && currentGroupSlug) return `https://www.facebook.com/groups/${currentGroupSlug}/posts/${mm[1]}`
+            }
+            if (!fallbackId) {
+              for (const idKey of ['post_id', 'top_level_post_id', 'mf_story_key']) {
+                const rawId = rec[idKey]
+                if (typeof rawId !== 'string' && typeof rawId !== 'number') continue
+                const cid = String(rawId).trim()
+                if (!validPostIdRe.test(cid)) continue
+                if (groupSlugLower && cid.toLowerCase() === groupSlugLower) continue
+                fallbackId = cid
+                break
+              }
+            }
+            if (cur.depth < 6) {
+              const keys = Object.keys(rec)
+              for (let i = 0; i < Math.min(keys.length, 28); i++) {
+                const k = keys[i]
+                if (k === 'children' || k === 'owner' || k === 'comments' || k === 'comment' || k === 'parent_feedback') continue
+                const ch = rec[k]
+                if (ch && typeof ch === 'object') queue.push({ value: ch, depth: cur.depth + 1 })
+              }
+            }
+          }
+          if (fallbackId && currentGroupSlug) {
+            return `https://www.facebook.com/groups/${currentGroupSlug}/posts/${fallbackId}`
+          }
+          return null
+        }
+
+        const nodes = [card, ...seedNodes].filter((n): n is Element => Boolean(n))
+        for (const node of nodes) {
+          try {
+            const ownKeys = Object.keys(node as unknown as Record<string, unknown>)
+            const propsKey = ownKeys.find((k) => k.startsWith('__reactProps$'))
+            if (propsKey) {
+              const found = scanPayload((node as unknown as Record<string, unknown>)[propsKey])
+              if (found) return found
+            }
+            const fiberKey = ownKeys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'))
+            if (fiberKey) {
+              let fiber = (node as unknown as Record<string, any>)[fiberKey]
+              for (let step = 0; step < 16 && fiber; step++) {
+                const found = scanPayload(fiber.memoizedProps)
+                if (found) return found
+                fiber = fiber.return
+              }
+            }
+          } catch { }
+        }
+        return ''
+      }
+
+      // Bộ tìm postCard 3 tầng: hỗ trợ đồng thời Facebook Desktop 2026 (div[role="feed"] > div không có role="article"),
+      // Facebook Comet 2024-2025 (div[aria-posinset] / div[role="article"]), và fallback theo story_message/profile_name
+      const postCards: HTMLElement[] = []
+      const isComposerCard = (el: HTMLElement): boolean => {
+        const txt = (el.innerText || '').slice(0, 140).toLowerCase()
+        return /(?:bạn viết gì đi|write something|tạo bài viết công khai|create a public post)/i.test(txt) &&
+          !el.querySelector('[data-ad-rendering-role="story_message"], [data-ad-preview="message"], [data-ad-comet-preview="message"]')
+      }
+
+      const feed = document.querySelector('div[role="feed"]') as HTMLElement | null
+      if (feed) {
+        const unwrapFeedContainer = (container: HTMLElement, depth: number): void => {
+          const kids = Array.from(container.children) as HTMLElement[]
+          for (const child of kids) {
+            const r = child.getBoundingClientRect()
+            if (r.height < 90) continue
+            if (isComposerCard(child)) continue
+            const profileNodes = Array.from(child.querySelectorAll('[data-ad-rendering-role="profile_name"]')).filter(
+              (n) => !isCommentArticleEl(n),
+            )
+            if (profileNodes.length >= 2 && depth < 2) {
+              unwrapFeedContainer(child, depth + 1)
+              continue
+            }
+            const hasPostMarker = Boolean(
+              child.querySelector(
+                '[data-ad-rendering-role="story_message"], [data-ad-rendering-role="profile_name"], [data-ad-preview="message"], [data-ad-comet-preview="message"], a[href*="/posts/"], a[href*="/permalink/"], a[href*="/user/"], a[href*="profile.php"], [aria-label*="Bình luận" i], [aria-label*="Comment" i], [aria-label*="Thích" i], [aria-label*="Like" i], [aria-label*="Chia sẻ" i], [aria-label*="Share" i]',
+              ),
+            )
+            if (hasPostMarker) {
+              postCards.push(child)
+            }
+          }
+        }
+        unwrapFeedContainer(feed, 0)
+      }
+
+      const rawLegacyCards = Array.from(document.querySelectorAll('div[role="article"], div[aria-posinset]')) as HTMLElement[]
+      for (const card of rawLegacyCards) {
+        if (isCommentArticleEl(card)) continue
+        if (card.parentElement?.closest('div[role="article"]')) continue
         if (card.getAttribute('role') !== 'article') {
           const innerArticles = Array.from(card.querySelectorAll('div[role="article"]'))
-          if (innerArticles.some((a) => !isCommentArticleEl(a))) return false
+          if (innerArticles.some((a) => !isCommentArticleEl(a))) continue
         }
-        return true
-      })
+        if (postCards.some((existing) => existing === card || existing.contains(card) || card.contains(existing))) {
+          continue
+        }
+        postCards.push(card)
+      }
+
+      if (postCards.length === 0) {
+        const markers = Array.from(
+          document.querySelectorAll(
+            'div[data-ad-rendering-role="story_message"], div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="profile_name"]',
+          ),
+        ) as HTMLElement[]
+        const mainRoot = feed || (document.querySelector('div[role="main"]') as HTMLElement | null) || document.body
+        for (const marker of markers) {
+          if (isCommentArticleEl(marker)) continue
+          let cur: HTMLElement | null = marker
+          let best: HTMLElement | null = null
+          while (cur && cur !== mainRoot && cur !== document.body) {
+            const parent: HTMLElement | null = cur.parentElement
+            if (!parent || parent === mainRoot) {
+              best = cur
+              break
+            }
+            const pr = parent.getBoundingClientRect()
+            if (pr.height > 3600) {
+              best = cur
+              break
+            }
+            const parentProfileCount = parent.querySelectorAll('[data-ad-rendering-role="profile_name"]').length
+            if (parentProfileCount >= 2) {
+              best = cur
+              break
+            }
+            best = cur
+            cur = parent
+          }
+          if (best && !postCards.some((existing) => existing === best || existing.contains(best!) || best!.contains(existing))) {
+            postCards.push(best)
+          }
+        }
+      }
 
       postCards.forEach((postCard) => {
 
@@ -4181,10 +4491,10 @@ export class ScannerService {
           }
         }
 
-        // 4. Link ảnh đính kèm bài viết nhóm (có dạng set=gm.<post_id>)
+        // 4. Link ảnh đính kèm bài viết nhóm (có dạng set=gm.<post_id> hoặc set=pcb.<post_id>)
         if (!postUrl && currentGroupSlug) {
           for (const a of allLinks) {
-            const m = a.href.match(/[?&]set=gm\.([a-zA-Z0-9]+)/i)
+            const m = a.href.match(/[?&]set=(?:gm|pcb)\.([a-zA-Z0-9]+)/i)
             if (m) {
               postUrl = `https://www.facebook.com/groups/${currentGroupSlug}/posts/${m[1]}`
               break
@@ -4246,6 +4556,15 @@ export class ScannerService {
           }
         }
 
+        // 9. Nguồn React Fiber/Props (Facebook Desktop 2026 không gắn href /posts/ trực tiếp trên DOM khi chưa bấm)
+        if (!postUrl) {
+          postUrl = extractPostUrlFromFiber(postCard, [
+            cometMsg,
+            postCard.querySelector('[data-ad-rendering-role="profile_name"]'),
+            ...allLinks.slice(0, 6),
+          ])
+        }
+
         // NẾU VẪN KHÔNG TÌM THẤY ID BÀI VIẾT:
         // TUYỆT ĐỐI KHÔNG FALLBACK VỀ LINK NHÓM! BỎ QUA HOÀN TOÀN!
         if (!postUrl) {
@@ -4256,8 +4575,7 @@ export class ScannerService {
         // để bài đăng ẩn danh không bao giờ bị gán nhầm tên & link của HR/người bình luận đầu tiên!)
         const isInsideCommentArea = (el: Element): boolean => {
           if (el.closest('ul, ol, form')) return true
-          const nestedArticle = el.closest('div[role="article"]')
-          if (nestedArticle && nestedArticle !== postCard) return true
+          if (isInsideCommentNode(el, postCard)) return true
           const commentBox = el.closest('[aria-label*="bình luận" i], [aria-label*="comment" i]')
           if (commentBox && commentBox !== postCard) return true
           return false
@@ -4485,8 +4803,7 @@ export class ScannerService {
         ) as HTMLElement[]
         for (const ctrl of interactiveControls) {
           if (cometMsg && cometMsg.contains(ctrl)) continue
-          const nestedArticle = ctrl.closest('div[role="article"]')
-          if (nestedArticle && nestedArticle !== postCard) continue
+          if (isInsideCommentNode(ctrl, postCard)) continue
           const txt = (ctrl.innerText || ctrl.textContent || '').replace(/\s+/g, ' ').trim()
           const aria = collectNestedAria(ctrl)
           const r = ctrl.getBoundingClientRect()
@@ -4528,8 +4845,7 @@ export class ScannerService {
           const rightBoundary = cardRect.left + cardRect.width * 0.42
           for (const ctrl of interactiveControls) {
             if (cometMsg && cometMsg.contains(ctrl)) continue
-            const nestedArticle = ctrl.closest('div[role="article"]')
-            if (nestedArticle && nestedArticle !== postCard) continue
+            if (isInsideCommentNode(ctrl, postCard)) continue
             const r = ctrl.getBoundingClientRect()
             if (r.width < 8 || r.height < 8 || r.height > 48) continue
             if (r.bottom > actionBarTop + 12 || r.top < actionBarTop - 72) continue
@@ -4559,9 +4875,7 @@ export class ScannerService {
           const iconRowItems: Array<{ el: HTMLElement; text: string; aria: string; left: number; top: number; height: number; siblingCount: number }> = []
           for (const ctrl of interactiveControls) {
             if (cometMsg && cometMsg.contains(ctrl)) continue
-            if (ctrl.closest('form')) continue
-            const nestedArticle = ctrl.closest('div[role="article"]')
-            if (nestedArticle && nestedArticle !== postCard) continue
+            if (isInsideCommentNode(ctrl, postCard)) continue
             const r = ctrl.getBoundingClientRect()
             if (r.width < 12 || r.height < 16 || r.height > 56) continue
             if (!hasIconVisual(ctrl)) continue
@@ -4619,9 +4933,7 @@ export class ScannerService {
           const statSpans = Array.from(postCard.querySelectorAll('span, div[tabindex="0"]')) as HTMLElement[]
           for (const sp of statSpans) {
             if (cometMsg && cometMsg.contains(sp)) continue
-            if (sp.closest('form')) continue
-            const nestedArticle = sp.closest('div[role="article"]')
-            if (nestedArticle && nestedArticle !== postCard) continue
+            if (isInsideCommentNode(sp, postCard)) continue
             const txt = (sp.innerText || sp.textContent || '').replace(/\s+/g, ' ').trim()
             if (!txt || txt.length > 80) continue
             const detected = parseDomCommentCount(txt)
@@ -4798,6 +5110,19 @@ export class ScannerService {
             return parts.join(' ').replace(/\s+/g, ' ').trim()
           }
 
+          const isInsideCommentNode = (el: Element): boolean => {
+            if (el.closest('form')) return true
+            const art = el.closest('div[role="article"]')
+            if (art && art !== card) {
+              const aria = (art.getAttribute('aria-label') || '').toLowerCase()
+              if (/bình\s*luận|binh\s*luan|comment|phản\s*hồi|phan\s*hoi|reply/i.test(aria) || Boolean(art.closest('ul, ol'))) {
+                return true
+              }
+              if (card.getAttribute('role') === 'article') return true
+            }
+            return false
+          }
+
           let inlineBtn: HTMLElement | null = null
           let statsBtn: HTMLElement | null = null
           let actionCommentBtn: HTMLElement | null = null
@@ -4810,9 +5135,7 @@ export class ScannerService {
 
           for (const el of controls) {
             if (cometMsg && cometMsg.contains(el)) continue
-            if (el.closest('form')) continue
-            const nestedArticle = el.closest('div[role="article"]')
-            if (nestedArticle && nestedArticle !== card) continue
+            if (isInsideCommentNode(el)) continue
             const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
             const aria = collectNestedAria(el)
             if (txt.length > 80 && aria.length > 80) continue
@@ -4849,9 +5172,7 @@ export class ScannerService {
             const rightCandidates: Array<{ el: HTMLElement; left: number }> = []
             for (const el of controls) {
               if (cometMsg && cometMsg.contains(el)) continue
-              if (el.closest('form')) continue
-              const nestedArticle = el.closest('div[role="article"]')
-              if (nestedArticle && nestedArticle !== card) continue
+              if (isInsideCommentNode(el)) continue
               const r = el.getBoundingClientRect()
               if (r.width < 8 || r.height < 8 || r.height > 48) continue
               if (r.bottom > actionBarTop + 12 || r.top < actionBarTop - 72) continue
@@ -4874,9 +5195,7 @@ export class ScannerService {
             const iconRowItems: Array<{ el: HTMLElement; text: string; aria: string; left: number; top: number; hasCount: boolean }> = []
             for (const el of controls) {
               if (cometMsg && cometMsg.contains(el)) continue
-              if (el.closest('form')) continue
-              const nestedArticle = el.closest('div[role="article"]')
-              if (nestedArticle && nestedArticle !== card) continue
+              if (isInsideCommentNode(el)) continue
               const r = el.getBoundingClientRect()
               if (r.width < 12 || r.height < 16 || r.height > 56) continue
               if (!hasIconVisual(el)) continue
@@ -4928,9 +5247,7 @@ export class ScannerService {
             const statSpans = Array.from(card.querySelectorAll('span, div[tabindex="0"]')) as HTMLElement[]
             for (const sp of statSpans) {
               if (cometMsg && cometMsg.contains(sp)) continue
-              if (sp.closest('form')) continue
-              const nestedArticle = sp.closest('div[role="article"]')
-              if (nestedArticle && nestedArticle !== card) continue
+              if (isInsideCommentNode(sp)) continue
               const txt = (sp.innerText || sp.textContent || '').replace(/\s+/g, ' ').trim()
               if (!txt || txt.length > 80) continue
               const r = sp.getBoundingClientRect()

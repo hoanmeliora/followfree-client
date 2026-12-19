@@ -30,6 +30,9 @@ const {
   isOwnAccountAuthor,
   isOwnRecruitmentPost,
   buildCommentLeadContent,
+  extractFacebookPostId,
+  isExactPostUrl,
+  extractPostUrlFromCandidatePayload,
 } = require('../dist-electron/services/scanner/scanner.service.js')
 const { isSameLead } = require('../dist-electron/services/store.service.js')
 
@@ -917,4 +920,66 @@ test('evaluateCandidateComment matches short KCN shift-availability teencode que
   // Rival recruiter comments remain strictly rejected
   assert.equal(evaluateCandidateComment('Ib mình nhé 0867623893', 'Ngọc Lan', [], 'RECRUITMENT').matched, false)
   assert.equal(evaluateCandidateComment('Còn phòng khép kín ko ạ', 'Minh Anh', [], 'RECRUITMENT').matched, false)
+})
+
+test('extractPostUrlFromCandidatePayload and set=pcb links recover exact post URLs without mistaking group/comment IDs', () => {
+  // Multi-photo group post URL (set=pcb.<postId>)
+  const pcbUrl = 'https://www.facebook.com/photo/?fbid=111222333&set=pcb.987654321012345'
+  assert.equal(extractFacebookPostId(pcbUrl), '987654321012345')
+  assert.equal(isExactPostUrl(pcbUrl), true)
+
+  // React Fiber props with wwwURL
+  assert.equal(
+    extractPostUrlFromCandidatePayload(
+      {
+        story: {
+          __typename: 'Story',
+          wwwURL: 'https://www.facebook.com/groups/vieclamdongvan/posts/2567890123456789/?__cft__[0]=abc',
+        },
+      },
+      'vieclamdongvan',
+    ),
+    'https://www.facebook.com/groups/vieclamdongvan/posts/2567890123456789',
+  )
+
+  // React Fiber props with post_id only (no wwwURL)
+  assert.equal(
+    extractPostUrlFromCandidatePayload(
+      {
+        feedUnit: {
+          story: {
+            post_id: '2567890123456789',
+            group_id: '1000999888777666',
+          },
+        },
+      },
+      '1000999888777666',
+    ),
+    'https://www.facebook.com/groups/1000999888777666/posts/2567890123456789',
+  )
+
+  // MUST ignore comment objects and generic id/group_id/actor_id fields
+  assert.equal(
+    extractPostUrlFromCandidatePayload(
+      {
+        __typename: 'Comment',
+        post_id: '9999999999999999',
+        wwwURL: 'https://www.facebook.com/groups/dv/posts/9999999999999999',
+      },
+      'dv',
+    ),
+    null,
+  )
+  assert.equal(
+    extractPostUrlFromCandidatePayload(
+      {
+        id: '1000123456789012',
+        group_id: '1000999888777666',
+        actor_id: '1000555444333222',
+        post_id: '1000999888777666', // equals currentGroupSlug -> must reject!
+      },
+      '1000999888777666',
+    ),
+    null,
+  )
 })
