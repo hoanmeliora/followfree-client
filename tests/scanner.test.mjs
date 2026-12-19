@@ -20,6 +20,7 @@ const {
   isViewCommentsButtonLabel,
   isInlineExpandCommentsLabel,
   computeGroupFeedScrollDelta,
+  pickStatsBarCommentCandidateIndex,
   shouldInspectHrPostComments,
   MAX_HR_COMMENT_INSPECT_AGE_DAYS,
   buildOwnAccountIdentities,
@@ -397,6 +398,33 @@ test('parseCommentCountLabel & isViewCommentsButtonLabel identify comment trigge
   assert.equal(computeGroupFeedScrollDelta(768, 1), 492)
   assert.equal(computeGroupFeedScrollDelta(1080, 1), 580)
   assert.equal(computeGroupFeedScrollDelta(600, 0), 320)
+
+  // Tier-3 Comet icon-only stats bar detection: picks "5 💬" on the right above action bar,
+  // ignores left-side reactions ("12") and right-side share counts ("2 ↗")
+  const iconOnlyPick = pickStatsBarCommentCandidateIndex({
+    cardLeft: 300,
+    cardWidth: 680,
+    actionBarTop: 620,
+    controls: [
+      { text: '12', aria: '12 cảm xúc', left: 320, top: 584, bottom: 604, hasIcon: true }, // left reactions -> ignore
+      { text: '5', aria: '', left: 820, top: 584, bottom: 604, hasIcon: true }, // right-side comment icon (leftmost on right)
+      { text: '2', aria: '', left: 880, top: 584, bottom: 604, hasIcon: true }, // share icon (further right)
+      { text: 'Bình luận', aria: '', left: 600, top: 620, bottom: 652, hasIcon: true }, // action bar -> below actionBarTop
+    ],
+  })
+  assert.deepEqual(iconOnlyPick, { index: 1, count: 5 })
+
+  // Ignores explicit share button when there are 0 comments and only shares
+  const shareOnlyPick = pickStatsBarCommentCandidateIndex({
+    cardLeft: 300,
+    cardWidth: 680,
+    actionBarTop: 620,
+    controls: [
+      { text: '12', aria: '', left: 320, top: 584, bottom: 604, hasIcon: true },
+      { text: '3', aria: '3 lượt chia sẻ', left: 880, top: 584, bottom: 604, hasIcon: true },
+    ],
+  })
+  assert.equal(shareOnlyPick, null)
 })
 
 test('shouldInspectHrPostComments opens comments only on fresh HR posts that have comments and skips candidates/spam/old/zero-comment posts', () => {

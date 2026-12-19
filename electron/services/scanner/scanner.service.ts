@@ -1109,7 +1109,7 @@ export function isExactPostUrl(url?: string): boolean {
 
   // Bắt buộc phải có định dạng bài viết: /posts/<id>, /permalink/<id>, multi_permalinks, story_fbid, set=gm
   return /\/(?:posts|permalink)\/[a-zA-Z0-9]+/i.test(trimmed) ||
-         /(?:story_fbid|multi_permalinks|fbid|set=gm\.)/i.test(trimmed)
+    /(?:story_fbid|multi_permalinks|fbid|set=gm\.)/i.test(trimmed)
 }
 
 /** Các mẫu bình luận của HR/đối thủ (trả lời ứng viên hoặc cmt tuyển ké dạo) */
@@ -1390,6 +1390,61 @@ export function computeGroupFeedScrollDelta(
   const clamped = Math.max(0, Math.min(1, randomRatio))
   const ratio = 0.48 + clamped * 0.16
   return Math.max(320, Math.min(580, Math.round(safeHeight * ratio)))
+}
+
+export interface StatsBarControlSnapshot {
+  text: string
+  aria: string
+  left: number
+  top: number
+  bottom: number
+  hasIcon: boolean
+}
+
+const COMPACT_COUNT_PATTERN = /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?$/i
+const NON_COMMENT_STATS_ARIA = /(?:chia\s*sẻ|chia\s*se|shares?|lượt\s*xem|luot\s*xem|views?|thích|thich|likes?|cảm\s*xúc|cam\s*xuc|reactions?)/i
+
+/**
+ * Identifies Facebook Comet's icon-only comment count button (e.g. "5 💬" next to "2 ↗"
+ * on the right side of the stats row directly above the Like/Comment/Share action bar)
+ * when Facebook renders a CSS sprite icon without the literal word "bình luận".
+ */
+export function pickStatsBarCommentCandidateIndex(params: {
+  controls: readonly StatsBarControlSnapshot[]
+  cardLeft: number
+  cardWidth: number
+  actionBarTop: number
+}): { index: number; count: number } | null {
+  if (params.cardWidth <= 0 || params.controls.length === 0) return null
+  const rightBoundary = params.cardLeft + params.cardWidth * 0.42
+  const candidates: Array<{ index: number; left: number; count: number; explicitComment: boolean }> = []
+
+  for (let i = 0; i < params.controls.length; i++) {
+    const c = params.controls[i]
+    if (c.bottom > params.actionBarTop + 12 || c.top < params.actionBarTop - 72) continue
+    if (c.left < rightBoundary) continue
+
+    const cleanText = (c.text || '').replace(/\s+/g, ' ').trim()
+    const cleanAria = (c.aria || '').replace(/\s+/g, ' ').trim()
+    if (NON_COMMENT_STATS_ARIA.test(cleanText) || NON_COMMENT_STATS_ARIA.test(cleanAria)) continue
+
+    const numMatch = cleanText.match(COMPACT_COUNT_PATTERN)
+    if (!numMatch) continue
+    const count = parseScaledCount(numMatch[1], numMatch[2])
+    if (count <= 0) continue
+
+    const explicitComment = /(?:bình\s*luận|binh\s*luan|comments?)/i.test(cleanAria)
+    if (!c.hasIcon && !explicitComment) continue
+
+    candidates.push({ index: i, left: c.left, count, explicitComment })
+  }
+
+  if (candidates.length === 0) return null
+  candidates.sort((a, b) => {
+    if (a.explicitComment !== b.explicitComment) return a.explicitComment ? -1 : 1
+    return a.left - b.left
+  })
+  return { index: candidates[0].index, count: candidates[0].count }
 }
 
 function parseScaledCount(rawNum: string, suffix?: string): number {
@@ -2064,7 +2119,7 @@ export class ScannerService {
         if (!newPage.isClosed() && newPage !== page) {
           const url = newPage.url()
           if (url === 'about:blank' || !url.includes('facebook.com')) {
-            await newPage.close().catch(() => {})
+            await newPage.close().catch(() => { })
           }
         }
       } catch { }
@@ -2232,7 +2287,7 @@ export class ScannerService {
           if (allPages.length > 1) {
             for (const p of allPages) {
               if (p !== page && !p.isClosed()) {
-                await p.close().catch(() => {})
+                await p.close().catch(() => { })
               }
             }
           }
@@ -2244,8 +2299,8 @@ export class ScannerService {
           try {
             const client = await page.context().newCDPSession(page).catch(() => null)
             if (client) {
-              await client.send('HeapProfiler.collectGarbage').catch(() => {})
-              await client.detach().catch(() => {})
+              await client.send('HeapProfiler.collectGarbage').catch(() => { })
+              await client.detach().catch(() => { })
             }
           } catch (e) {
             console.warn('[Scanner] Failed to collect garbage:', (e as Error).message)
@@ -2510,7 +2565,7 @@ export class ScannerService {
 
             // Nếu tường chính không thấy bài/video -> kiểm tra thêm tab /videos của Fanpage
             if (pageCheck.urls.length === 0 && !page.isClosed()) {
-              await page.goto(`${pageUrl}/videos`, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {})
+              await page.goto(`${pageUrl}/videos`, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => { })
               await sleep(2000)
               pageCheck = await collectPageMediaAndAges()
             }
@@ -2534,7 +2589,7 @@ export class ScannerService {
             this.log(`✅ Lưu Page "${pageTitle}" (${pageCheck.urls.length} bài/video${minAgeDays !== null ? `, mới nhất ${minAgeDays} ngày trước` : ''})`)
             for (const p of pageCheck.urls) foundForKw.add(p)
             this.saveDiscoveredPage(pageUrl, pageTitle, kw, pageCheck.urls[0], 0)
-          } catch {}
+          } catch { }
         }
       } catch (err) {
         this.log(`⚠️ Lỗi tìm Page/Bài viết cho từ khoá "${kw}": ${(err as Error).message}`)
@@ -2572,7 +2627,7 @@ export class ScannerService {
           await this.safeHumanClick(openCmtBtn)
           await sleep(randomBetween(1100, 1800))
         }
-      } catch {}
+      } catch { }
     }
 
     // Chuyển bộ lọc bình luận từ "Phù hợp nhất" sang "Tất cả bình luận" (ưu tiên số 1 để mở khóa comment ngắn như ".", "ib")
@@ -2585,7 +2640,7 @@ export class ScannerService {
         await this.safeHumanClick(viewMoreBtn)
         await sleep(randomBetween(1500, 2400))
       }
-    } catch {}
+    } catch { }
 
     const extracted = await page.evaluate(() => {
       const invalidNames = new Set(['video', 'trang chủ', 'trang chu', 'home', 'watch', 'facebook', 'fanpage', 'thông báo', 'notifications'])
@@ -2762,11 +2817,11 @@ export class ScannerService {
           await this.safeHumanClick(newestItem)
           await sleep(randomBetween(950, 1550))
         } else {
-          await page.keyboard.press('Escape').catch(() => {})
+          await page.keyboard.press('Escape').catch(() => { })
           break
         }
       }
-    } catch {}
+    } catch { }
   }
 
   private async scanGroup(
@@ -2863,6 +2918,9 @@ export class ScannerService {
       ...defaultCandidateCommentKws,
     ]))
     const scanCommentsEnabled = Boolean(config.scanComments || (config.commentKeywords && config.commentKeywords.length > 0))
+    if (!scanCommentsEnabled) {
+      this.log(`⚠️ [Cấu hình] Tùy chọn "Quét bình luận" đang TẮT -> bỏ qua mở bình luận bài HR.`)
+    }
 
     const collect = async (): Promise<boolean> => {
       // Chỉ đóng popup chắn màn hình — TUYỆT ĐỐI KHÔNG bấm "Xem thêm / See more" vào bài dài của HR
@@ -3260,12 +3318,13 @@ export class ScannerService {
                 }
               }
             } else if (isOwnPost) {
-              this.log(`🏠 [Bài nhà mình] "${post.authorName}": chưa có bình luận ứng viên mới.`)
+              this.log(`🏠 [Bài nhà mình] "${post.authorName}" (${post.commentCount ?? 0} cmt${post.postTimeText ? ` · ${post.postTimeText}` : ''}): chưa có bình luận ứng viên mới.`)
             } else if (isSellerOrSpamRejectReason(evalResult.rejectReason)) {
               skippedOldOrSpamPostIds.add(id)
               this.log(`🛡️ [Né bài bán hàng/quảng cáo] "${post.authorName}": ${evalResult.rejectReason}`)
             } else if (evalResult.rejectReason) {
-              this.log(`🛡️ [Né bài] "${post.authorName}": ${evalResult.rejectReason}`)
+              const cmtDiag = `${post.commentCount ?? 0} cmt${post.hasCommentTrigger ? '/có nút' : ''}${post.postTimeText ? ` · ${post.postTimeText}` : ''}`
+              this.log(`🛡️ [Né bài] "${post.authorName}" (${cmtDiag}): ${evalResult.rejectReason}`)
             }
           }
         }
@@ -3348,9 +3407,9 @@ export class ScannerService {
     const groups = config.groupSourceMode === 'joined'
       ? config.groups.filter(g => g.includes('facebook.com/groups/'))
       : Array.from(new Set([
-          ...config.groups.filter(g => g.includes('facebook.com/groups/')),
-          ...config.groups.flatMap((input) => this.keywordGroupCache.get(input.trim().toLowerCase())?.urls ?? []),
-        ]))
+        ...config.groups.filter(g => g.includes('facebook.com/groups/')),
+        ...config.groups.flatMap((input) => this.keywordGroupCache.get(input.trim().toLowerCase())?.urls ?? []),
+      ]))
     if (groups.length === 0) return 0
 
     // Giữ chỉ số trước mọi await để 3 nick quét cùng lúc không lấy trùng nhóm
@@ -3389,7 +3448,7 @@ export class ScannerService {
     if (page.isClosed()) return
     await page.evaluate(() => {
       (window as any).__agy_bot_acting = Date.now()
-    }).catch(() => {})
+    }).catch(() => { })
   }
 
   /**
@@ -3528,13 +3587,13 @@ export class ScannerService {
           }, 1000)
         }
 
-        ;['mousedown', 'keydown', 'wheel', 'touchstart'].forEach((evt) => {
-          window.addEventListener(evt, onUserAction, { capture: true, passive: true })
-        })
+          ;['mousedown', 'keydown', 'wheel', 'touchstart'].forEach((evt) => {
+            window.addEventListener(evt, onUserAction, { capture: true, passive: true })
+          })
       }
 
-      await page.addInitScript(scriptContent).catch(() => {})
-      await page.evaluate(scriptContent).catch(() => {})
+      await page.addInitScript(scriptContent).catch(() => { })
+      await page.evaluate(scriptContent).catch(() => { })
     } catch (err) {
       console.warn('[Scanner] Failed to setup user interaction detector:', (err as Error).message)
     }
@@ -3645,7 +3704,7 @@ export class ScannerService {
       w.__agy_bot_clicking = true
       w.__agy_bot_click_until = Date.now() + 1800
       w.__agy_bot_acting = Date.now()
-    }).catch(() => {})
+    }).catch(() => { })
     try {
       await humanClickPoint(page, x, y)
     } finally {
@@ -3654,7 +3713,7 @@ export class ScannerService {
         w.__agy_bot_clicking = false
         w.__agy_bot_click_until = Date.now() + 350
         w.__agy_bot_acting = Date.now()
-      }).catch(() => {})
+      }).catch(() => { })
     }
   }
 
@@ -3666,7 +3725,7 @@ export class ScannerService {
       w.__agy_bot_clicking = true
       w.__agy_bot_click_until = Date.now() + 2500
       w.__agy_bot_acting = Date.now()
-    }).catch(() => {})
+    }).catch(() => { })
     try {
       return await humanClick(locator)
     } finally {
@@ -3675,7 +3734,7 @@ export class ScannerService {
         w.__agy_bot_clicking = false
         w.__agy_bot_click_until = Date.now() + 350
         w.__agy_bot_acting = Date.now()
-      }).catch(() => {})
+      }).catch(() => { })
     }
   }
 
@@ -3694,7 +3753,7 @@ export class ScannerService {
       w.__agy_bot_scrolling = true
       w.__agy_bot_scroll_until = Date.now() + 4000
       w.__agy_bot_acting = Date.now()
-    }).catch(() => {})
+    }).catch(() => { })
 
     try {
       await humanMoveTo(page, targetX, targetY)
@@ -3708,7 +3767,7 @@ export class ScannerService {
           ? remaining
           : Math.max(70, Math.min(remaining, Math.round(ideal * (0.72 + Math.random() * 0.56))))
         remaining -= step
-        await page.mouse.wheel(0, step).catch(() => {})
+        await page.mouse.wheel(0, step).catch(() => { })
         await sleep(randomBetween(55, 135))
       }
     } finally {
@@ -3717,7 +3776,7 @@ export class ScannerService {
         w.__agy_bot_scrolling = false
         w.__agy_bot_scroll_until = Date.now() + 2500
         w.__agy_bot_acting = Date.now()
-      }).catch(() => {})
+      }).catch(() => { })
     }
   }
 
@@ -3760,7 +3819,7 @@ export class ScannerService {
           })
         }).catch(() => false)
         if (hasBlockingModal) {
-          await page.keyboard.press('Escape').catch(() => {})
+          await page.keyboard.press('Escape').catch(() => { })
           await sleep(randomBetween(180, 350))
         }
       }
@@ -3811,13 +3870,25 @@ export class ScannerService {
       const gMatch = currentUrl.match(/groups\/([^/?#]+)/i)
       const currentGroupSlug = gMatch ? gMatch[1] : ''
 
+      const isCommentArticleEl = (el: Element): boolean => {
+        const aria = (el.getAttribute('aria-label') || '').toLowerCase()
+        if (/bình\s*luận|binh\s*luan|comment|phản\s*hồi|phan\s*hoi|reply/i.test(aria)) return true
+        if (el.closest('ul, ol, form')) return true
+        return false
+      }
+
       const rawCards = Array.from(document.querySelectorAll('div[role="article"], div[aria-posinset]')) as HTMLElement[]
       const postCards = rawCards.filter((card) => {
-        // Bỏ qua các thẻ nằm lồng bên trong thẻ article khác (bình luận hoặc bài viết được chia sẻ)
+        // Tuyệt đối không chọn bình luận làm bài viết
+        if (isCommentArticleEl(card)) return false
+        // Bỏ qua các thẻ nằm lồng bên trong thẻ article bài viết cha (bài được chia sẻ)
         if (card.parentElement?.closest('div[role="article"]')) return false
-        // QUAN TRỌNG: Trên Facebook Comet, div[aria-posinset] thường bọc ngoài div[role="article"] chính của bài viết.
-        // Nếu giữ div[aria-posinset] thì mọi nút/header bên trong div[role="article"] con sẽ bị tưởng nhầm là nested comment!
-        if (card.getAttribute('role') !== 'article' && card.querySelector('div[role="article"]')) return false
+        // Chỉ bỏ thẻ bọc div[aria-posinset] khi bên trong nó có div[role="article"] LÀ BÀI VIẾT CHÍNH
+        // (TUYỆT ĐỐI giữ lại div[aria-posinset] nếu div[role="article"] bên trong chỉ là bình luận!)
+        if (card.getAttribute('role') !== 'article') {
+          const innerArticles = Array.from(card.querySelectorAll('div[role="article"]'))
+          if (innerArticles.some((a) => !isCommentArticleEl(a))) return false
+        }
         return true
       })
 
@@ -4148,29 +4219,36 @@ export class ScannerService {
           return parts.join(' ').replace(/\s+/g, ' ').trim()
         }
 
-        const primaryArticle =
-          postCard.getAttribute('role') === 'article'
-            ? postCard
-            : (postCard.querySelector('div[role="article"]') as HTMLElement | null) || postCard
+        const nonCommentStatsAriaRe =
+          /(?:chia\s*sẻ|chia\s*se|shares?|lượt\s*xem|luot\s*xem|views?|thích|thich|likes?|cảm\s*xúc|cam\s*xuc|reactions?)/i
+        const actionCommentBtnRe = /^(?:bình\s*luận|binh\s*luan|comment)$/i
 
         let commentCount = 0
         let hasCommentTrigger = false
         let hasCommentSortFilter = false
+        let actionBarTop: number | null = null
+        const rightStatsCandidates: Array<{ left: number; count: number; explicitComment: boolean }> = []
+        const cardRect = postCard.getBoundingClientRect()
+
         const interactiveControls = Array.from(
           postCard.querySelectorAll('div[role="button"], span[role="button"], a[role="link"], button'),
         ) as HTMLElement[]
         for (const ctrl of interactiveControls) {
           if (cometMsg && cometMsg.contains(ctrl)) continue
           const nestedArticle = ctrl.closest('div[role="article"]')
-          if (nestedArticle && nestedArticle !== primaryArticle) continue
+          if (nestedArticle && nestedArticle !== postCard) continue
           const txt = (ctrl.innerText || ctrl.textContent || '').replace(/\s+/g, ' ').trim()
           const aria = collectNestedAria(ctrl)
+          const r = ctrl.getBoundingClientRect()
+          if (actionBarTop === null && actionCommentBtnRe.test(txt) && r.height >= 20 && r.height <= 60) {
+            actionBarTop = r.top
+          }
           if (/^(?:phù hợp nhất|most relevant)$/i.test(txt)) {
             hasCommentSortFilter = true
           }
           let detectedCount = Math.max(parseDomCommentCount(txt), parseDomCommentCount(aria))
           // Hỗ trợ layout Facebook Comet mới: số trần + icon bình luận có aria-label chứa "bình luận"/"comment"
-          if (detectedCount === 0 && compactCountRe.test(txt) && /(?:bình\s*luận|binh\s*luan|comments?)/i.test(aria) && !/(?:chia\s*sẻ|shares?|thích|likes?|cảm\s*xúc|reactions?)/i.test(aria)) {
+          if (detectedCount === 0 && compactCountRe.test(txt) && /(?:bình\s*luận|binh\s*luan|comments?)/i.test(aria) && !nonCommentStatsAriaRe.test(aria)) {
             const cm = txt.match(compactCountRe)
             if (cm) detectedCount = parseScaledDomNum(cm[1], cm[2])
           }
@@ -4178,12 +4256,46 @@ export class ScannerService {
             commentCount = detectedCount
           }
           if (detectedCount > 0 || inlineExpandRe.test(txt) || inlineExpandRe.test(aria)) {
-            const r = ctrl.getBoundingClientRect()
             if (r.width >= 8 && r.height >= 8 && r.height <= 72) {
               hasCommentTrigger = true
             }
           }
         }
+
+        // Tầng 3: Hỗ trợ giao diện Facebook Desktop 2025-2026 hiển thị số trần + icon bóng chat ("5 💬")
+        // ngay trên thanh thống kê phía trên thanh Thích / Bình luận / Chia sẻ mà không có chữ "bình luận"
+        if (commentCount === 0 && !hasCommentTrigger && actionBarTop !== null && cardRect.width > 0) {
+          const rightBoundary = cardRect.left + cardRect.width * 0.42
+          for (const ctrl of interactiveControls) {
+            if (cometMsg && cometMsg.contains(ctrl)) continue
+            const nestedArticle = ctrl.closest('div[role="article"]')
+            if (nestedArticle && nestedArticle !== postCard) continue
+            const r = ctrl.getBoundingClientRect()
+            if (r.width < 8 || r.height < 8 || r.height > 48) continue
+            if (r.bottom > actionBarTop + 12 || r.top < actionBarTop - 72) continue
+            if (r.left < rightBoundary) continue
+            const txt = (ctrl.innerText || ctrl.textContent || '').replace(/\s+/g, ' ').trim()
+            const aria = collectNestedAria(ctrl)
+            if (nonCommentStatsAriaRe.test(txt) || nonCommentStatsAriaRe.test(aria)) continue
+            const cm = txt.match(compactCountRe)
+            if (!cm) continue
+            const countVal = parseScaledDomNum(cm[1], cm[2])
+            if (countVal <= 0) continue
+            const hasIcon = Boolean(ctrl.querySelector('i, svg, img'))
+            const explicitComment = /(?:bình\s*luận|binh\s*luan|comments?)/i.test(aria)
+            if (!hasIcon && !explicitComment) continue
+            rightStatsCandidates.push({ left: r.left, count: countVal, explicitComment })
+          }
+          if (rightStatsCandidates.length > 0) {
+            rightStatsCandidates.sort((a, b) => {
+              if (a.explicitComment !== b.explicitComment) return a.explicitComment ? -1 : 1
+              return a.left - b.left
+            })
+            commentCount = rightStatsCandidates[0].count
+            hasCommentTrigger = true
+          }
+        }
+
         if (commentCount === 0) {
           // Fallback: một số layout đặt chữ "5 bình luận" trong <span> thống kê
           const statSpans = Array.from(postCard.querySelectorAll('span')) as HTMLElement[]
@@ -4287,132 +4399,176 @@ export class ScannerService {
     const urlBefore = page.url()
     let openedModal = false
 
-    const findBestCommentTriggerInCard = async (): Promise<{ x: number; y: number; isInline: boolean } | null> => {
-      const prep = await page.evaluate((selector: string): { needsScroll: boolean; x?: number; y?: number; isInline: boolean } | null => {
-        const card = document.querySelector(selector) as HTMLElement | null
-        if (!card) return null
-        const cometMsg = card.querySelector(
-          'div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="story_message"]',
-        ) as HTMLElement | null
+    const findBestCommentTriggerInCard = async (
+      preferActionBarFallback = false,
+    ): Promise<{ x: number; y: number; isInline: boolean } | null> => {
+      const prep = await page.evaluate(
+        ({ selector, allowActionFallback }): { needsScroll: boolean; x?: number; y?: number; isInline: boolean } | null => {
+          const card = document.querySelector(selector) as HTMLElement | null
+          if (!card) return null
+          const cometMsg = card.querySelector(
+            'div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="story_message"]',
+          ) as HTMLElement | null
 
-        const statsCountRe =
-          /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:bình\s*luận|binh\s*luan|comments?)(?:\s*[·•,]?\s*\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|triệu)?\s*(?:lượt\s*)?(?:chia\s*sẻ|shares?))?$/i
-        const viewCountRe =
-          /^(?:xem(?:\s+(?:thêm|them|tất\s*cả|tat\s*ca|các|cac))?|view(?:\s+(?:all|more))?)\s+(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:(?:more|previous|other|thêm|them|trước|truoc|khác|khac)\s+)?(?:bình\s*luận|binh\s*luan|comments?)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?(?:\s*(?:[·•(]?\s*\d+\s*(?:\/|trong\s*số|of)\s*\d+\)?|\(\d+\)))?$/i
-        const inlineExpandRe =
-          /^(?:xem\s+(?:(?:thêm|them|tất\s*cả|tat\s*ca|các|cac)\s+)?(?:\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|nghin|triệu|trieu|tr)?\s*)?(?:(?:thêm|them|trước|truoc|khác|khac)\s+)?(?:bình\s*luận|binh\s*luan)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?|view\s+(?:(?:all|more|previous|other)\s+)?(?:\d+(?:[.,]\d+)?\s*[km]?\s+)?(?:(?:more|previous|other)\s+)?comments?)(?:\s*(?:[·•(]?\s*\d+\s*(?:\/|trong\s*số|of)\s*\d+\)?|\(\d+\)))?$/i
-        const compactCountRe = /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?$/i
-        const primaryArticle =
-          card.getAttribute('role') === 'article'
-            ? card
-            : (card.querySelector('div[role="article"]') as HTMLElement | null) || card
+          const statsCountRe =
+            /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:bình\s*luận|binh\s*luan|comments?)(?:\s*[·•,]?\s*\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|triệu)?\s*(?:lượt\s*)?(?:chia\s*sẻ|shares?))?$/i
+          const viewCountRe =
+            /^(?:xem(?:\s+(?:thêm|them|tất\s*cả|tat\s*ca|các|cac))?|view(?:\s+(?:all|more))?)\s+(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:(?:more|previous|other|thêm|them|trước|truoc|khác|khac)\s+)?(?:bình\s*luận|binh\s*luan|comments?)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?(?:\s*(?:[·•(]?\s*\d+\s*(?:\/|trong\s*số|of)\s*\d+\)?|\(\d+\)))?$/i
+          const inlineExpandRe =
+            /^(?:xem\s+(?:(?:thêm|them|tất\s*cả|tat\s*ca|các|cac)\s+)?(?:\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|nghin|triệu|trieu|tr)?\s*)?(?:(?:thêm|them|trước|truoc|khác|khac)\s+)?(?:bình\s*luận|binh\s*luan)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?|view\s+(?:(?:all|more|previous|other)\s+)?(?:\d+(?:[.,]\d+)?\s*[km]?\s+)?(?:(?:more|previous|other)\s+)?comments?)(?:\s*(?:[·•(]?\s*\d+\s*(?:\/|trong\s*số|of)\s*\d+\)?|\(\d+\)))?$/i
+          const compactCountRe = /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?$/i
+          const nonCommentStatsAriaRe =
+            /(?:chia\s*sẻ|chia\s*se|shares?|lượt\s*xem|luot\s*xem|views?|thích|thich|likes?|cảm\s*xúc|cam\s*xuc|reactions?)/i
+          const actionCommentBtnRe = /^(?:bình\s*luận|binh\s*luan|comment)$/i
 
-        const collectNestedAria = (el: HTMLElement): string => {
-          const parts: string[] = []
-          for (const attr of ['aria-label', 'title']) {
-            const ownVal = (el.getAttribute(attr) || '').trim()
-            if (ownVal && !parts.includes(ownVal)) parts.push(ownVal)
-            const parentVal = (el.parentElement?.getAttribute(attr) || '').trim()
-            if (parentVal && parentVal.length <= 80 && !parts.includes(parentVal)) parts.push(parentVal)
-          }
-          const desc = Array.from(el.querySelectorAll('[aria-label], [title]')).slice(0, 6)
-          for (const d of desc) {
+          const collectNestedAria = (el: HTMLElement): string => {
+            const parts: string[] = []
             for (const attr of ['aria-label', 'title']) {
-              const a = (d.getAttribute(attr) || '').trim()
-              if (a && !parts.includes(a)) parts.push(a)
+              const ownVal = (el.getAttribute(attr) || '').trim()
+              if (ownVal && !parts.includes(ownVal)) parts.push(ownVal)
+              const parentVal = (el.parentElement?.getAttribute(attr) || '').trim()
+              if (parentVal && parentVal.length <= 80 && !parts.includes(parentVal)) parts.push(parentVal)
+            }
+            const desc = Array.from(el.querySelectorAll('[aria-label], [title]')).slice(0, 6)
+            for (const d of desc) {
+              for (const attr of ['aria-label', 'title']) {
+                const a = (d.getAttribute(attr) || '').trim()
+                if (a && !parts.includes(a)) parts.push(a)
+              }
+            }
+            return parts.join(' ').replace(/\s+/g, ' ').trim()
+          }
+
+          let inlineBtn: HTMLElement | null = null
+          let statsBtn: HTMLElement | null = null
+          let actionCommentBtn: HTMLElement | null = null
+          let actionBarTop: number | null = null
+          const cardRect = card.getBoundingClientRect()
+
+          const controls = Array.from(
+            card.querySelectorAll('div[role="button"], span[role="button"], a[role="link"], button'),
+          ) as HTMLElement[]
+
+          for (const el of controls) {
+            if (cometMsg && cometMsg.contains(el)) continue
+            const nestedArticle = el.closest('div[role="article"]')
+            if (nestedArticle && nestedArticle !== card) continue
+            const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+            const aria = collectNestedAria(el)
+            if (txt.length > 80 && aria.length > 80) continue
+
+            const r = el.getBoundingClientRect()
+            if (r.width < 8 || r.height < 8 || r.height > 72) continue
+
+            if (!actionCommentBtn && actionCommentBtnRe.test(txt) && r.height >= 20 && r.height <= 60) {
+              actionCommentBtn = el
+              actionBarTop = r.top
+            }
+
+            const isCompactIconComment =
+              compactCountRe.test(txt) &&
+              /(?:bình\s*luận|binh\s*luan|comments?)/i.test(aria) &&
+              !nonCommentStatsAriaRe.test(aria)
+
+            if (inlineExpandRe.test(txt) || inlineExpandRe.test(aria) || viewCountRe.test(txt) || viewCountRe.test(aria)) {
+              if (!inlineBtn) inlineBtn = el
+            } else if (statsCountRe.test(txt) || statsCountRe.test(aria) || isCompactIconComment) {
+              if (!statsBtn) statsBtn = el
             }
           }
-          return parts.join(' ').replace(/\s+/g, ' ').trim()
-        }
 
-        let inlineBtn: HTMLElement | null = null
-        let statsBtn: HTMLElement | null = null
-
-        const controls = Array.from(
-          card.querySelectorAll('div[role="button"], span[role="button"], a[role="link"], button'),
-        ) as HTMLElement[]
-
-        for (const el of controls) {
-          if (cometMsg && cometMsg.contains(el)) continue
-          const nestedArticle = el.closest('div[role="article"]')
-          if (nestedArticle && nestedArticle !== primaryArticle) continue
-          const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
-          const aria = collectNestedAria(el)
-          if (txt.length > 80 && aria.length > 80) continue
-
-          const r = el.getBoundingClientRect()
-          if (r.width < 8 || r.height < 8 || r.height > 72) continue
-
-          const isCompactIconComment =
-            compactCountRe.test(txt) &&
-            /(?:bình\s*luận|binh\s*luan|comments?)/i.test(aria) &&
-            !/(?:chia\s*sẻ|shares?|thích|likes?|cảm\s*xúc|reactions?)/i.test(aria)
-
-          if (inlineExpandRe.test(txt) || inlineExpandRe.test(aria) || viewCountRe.test(txt) || viewCountRe.test(aria)) {
-            if (!inlineBtn) inlineBtn = el
-          } else if (statsCountRe.test(txt) || statsCountRe.test(aria) || isCompactIconComment) {
-            if (!statsBtn) statsBtn = el
-          }
-        }
-
-        if (!inlineBtn && !statsBtn) {
-          const statSpans = Array.from(card.querySelectorAll('span')) as HTMLElement[]
-          for (const sp of statSpans) {
-            if (cometMsg && cometMsg.contains(sp)) continue
-            if (sp.closest('ul, ol, form')) continue
-            const nestedArticle = sp.closest('div[role="article"]')
-            if (nestedArticle && nestedArticle !== primaryArticle) continue
-            const txt = (sp.innerText || sp.textContent || '').replace(/\s+/g, ' ').trim()
-            if (!statsCountRe.test(txt)) continue
-            const r = sp.getBoundingClientRect()
-            if (r.width >= 8 && r.height >= 8 && r.height <= 48) {
-              statsBtn = sp
-              break
+          // Tầng 3: nút số trần + icon bóng chat ("5 💬") nằm bên phải thanh stats ngay trên thanh hành động
+          if (!allowActionFallback && !inlineBtn && !statsBtn && actionBarTop !== null && cardRect.width > 0) {
+            const rightBoundary = cardRect.left + cardRect.width * 0.42
+            const rightCandidates: Array<{ el: HTMLElement; left: number }> = []
+            for (const el of controls) {
+              if (cometMsg && cometMsg.contains(el)) continue
+              const nestedArticle = el.closest('div[role="article"]')
+              if (nestedArticle && nestedArticle !== card) continue
+              const r = el.getBoundingClientRect()
+              if (r.width < 8 || r.height < 8 || r.height > 48) continue
+              if (r.bottom > actionBarTop + 12 || r.top < actionBarTop - 72) continue
+              if (r.left < rightBoundary) continue
+              const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+              const aria = collectNestedAria(el)
+              if (nonCommentStatsAriaRe.test(txt) || nonCommentStatsAriaRe.test(aria)) continue
+              if (!compactCountRe.test(txt)) continue
+              if (!el.querySelector('i, svg, img')) continue
+              rightCandidates.push({ el, left: r.left })
+            }
+            if (rightCandidates.length > 0) {
+              rightCandidates.sort((a, b) => a.left - b.left)
+              statsBtn = rightCandidates[0].el
             }
           }
-        }
 
-        const target = inlineBtn || statsBtn
-        if (!target) return null
+          if (!allowActionFallback && !inlineBtn && !statsBtn) {
+            const statSpans = Array.from(card.querySelectorAll('span')) as HTMLElement[]
+            for (const sp of statSpans) {
+              if (cometMsg && cometMsg.contains(sp)) continue
+              if (sp.closest('ul, ol, form')) continue
+              const nestedArticle = sp.closest('div[role="article"]')
+              if (nestedArticle && nestedArticle !== card) continue
+              const txt = (sp.innerText || sp.textContent || '').replace(/\s+/g, ' ').trim()
+              if (!statsCountRe.test(txt)) continue
+              const r = sp.getBoundingClientRect()
+              if (r.width >= 8 && r.height >= 8 && r.height <= 48) {
+                statsBtn = sp
+                break
+              }
+            }
+          }
 
-        const isInline = Boolean(inlineBtn && target === inlineBtn)
-        document.querySelectorAll('[data-agy-cmt-target]').forEach((el) => el.removeAttribute('data-agy-cmt-target'))
-        target.setAttribute('data-agy-cmt-target', '1')
+          const target = allowActionFallback ? actionCommentBtn : inlineBtn || statsBtn || actionCommentBtn
+          if (!target) return null
 
-        const rect = target.getBoundingClientRect()
-        if (rect.top < 80 || rect.bottom > window.innerHeight - 60) {
-          const w = window as any
-          w.__agy_bot_scrolling = true
-          w.__agy_bot_scroll_until = Date.now() + 2200
-          target.scrollIntoView({ behavior: 'smooth', block: 'center' })
-          return { needsScroll: true, isInline }
-        }
+          const isInline = Boolean(!allowActionFallback && inlineBtn && target === inlineBtn)
+          document.querySelectorAll('[data-agy-cmt-target]').forEach((el) => el.removeAttribute('data-agy-cmt-target'))
+          target.setAttribute('data-agy-cmt-target', '1')
 
-        if (rect.width < 10 || rect.height < 8) return null
-        return {
-          needsScroll: false,
-          x: rect.left + rect.width / 2,
-          y: rect.top + rect.height / 2,
-          isInline,
-        }
-      }, cardSelector).catch(() => null)
+          const rect = target.getBoundingClientRect()
+          if (rect.top < 80 || rect.bottom > window.innerHeight - 60) {
+            const w = window as any
+            w.__agy_bot_scrolling = true
+            w.__agy_bot_scroll_until = Date.now() + 2400
+            target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            return { needsScroll: true, isInline }
+          }
+
+          if (rect.width < 8 || rect.height < 8) return null
+          return {
+            needsScroll: false,
+            x: rect.left + rect.width / 2,
+            y: rect.top + rect.height / 2,
+            isInline,
+          }
+        },
+        { selector: cardSelector, allowActionFallback: preferActionBarFallback },
+      ).catch(() => null)
 
       if (!prep) return null
       if (!prep.needsScroll && prep.x !== undefined && prep.y !== undefined) {
         return { x: prep.x, y: prep.y, isInline: prep.isInline }
       }
 
-      // Chờ cuộn mượt hoàn tất rồi mới đo lại tọa độ thật để di chuột cong vào bấm
-      await sleep(randomBetween(480, 760))
+      // Chờ cuộn mượt hoàn tất; nếu máy chậm chưa cuộn hết thì căn giữa thêm 1 nhịp ngắn để không hụt click
+      await sleep(randomBetween(520, 780))
       const afterScroll = await page.evaluate((): { x: number; y: number } | null => {
         const w = window as any
-        w.__agy_bot_scrolling = false
         const target = document.querySelector('[data-agy-cmt-target="1"]') as HTMLElement | null
-        if (!target) return null
+        if (!target) {
+          w.__agy_bot_scrolling = false
+          return null
+        }
+        let r = target.getBoundingClientRect()
+        if (r.top < 20 || r.bottom > window.innerHeight - 10) {
+          target.scrollIntoView({ block: 'center' })
+          r = target.getBoundingClientRect()
+        }
         target.removeAttribute('data-agy-cmt-target')
-        const r = target.getBoundingClientRect()
-        if (r.width < 10 || r.height < 8) return null
-        if (r.top < 20 || r.bottom > window.innerHeight - 10) return null
+        w.__agy_bot_scrolling = false
+        if (r.width < 8 || r.height < 8) return null
+        if (r.top < 12 || r.bottom > window.innerHeight - 8) return null
         return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
       }).catch(() => null)
 
@@ -4497,14 +4653,42 @@ export class ScannerService {
         document.querySelectorAll('div[role="dialog"], div[aria-modal="true"]').forEach((el) => {
           el.setAttribute('data-agy-preexisting-dialog', '1')
         })
-      }).catch(() => {})
+      }).catch(() => { })
 
-      const trigger = await findBestCommentTriggerInCard()
+      const isNonCommentDialog = async (): Promise<boolean> => {
+        return page.evaluate(() => {
+          const modal = document.querySelector('[data-agy-active-post-modal="1"]') as HTMLElement | null
+          if (!modal) return false
+          const headText = (modal.innerText || '').slice(0, 260).toLowerCase()
+          return /(?:những người đã chia sẻ|people who shared|người đã bày tỏ cảm xúc|people who reacted|bày tỏ cảm xúc về)/i.test(
+            headText,
+          )
+        }).catch(() => false)
+      }
+
+      const trigger = await findBestCommentTriggerInCard(false)
       if (trigger) {
         await sleep(randomBetween(180, 380))
         await this.safeHumanClickPoint(page, trigger.x, trigger.y)
         await sleep(randomBetween(1150, 1850))
         openedModal = await detectAndTagNewPostModal()
+      } else {
+        this.log(`⚠️ [Bình luận bài HR] "${post.authorName}": chưa tìm thấy nút mở bình luận trong thẻ bài.`)
+      }
+
+      // Nếu lỡ mở nhầm hộp thoại "Những người đã chia sẻ / Cảm xúc" -> đóng ngay & bấm nút "Bình luận" ở thanh hành động!
+      if (openedModal && (await isNonCommentDialog())) {
+        await this.closeActivePostModalNaturally(page)
+        openedModal = false
+        if ((post.commentCount ?? 0) > 0) {
+          const actionFallback = await findBestCommentTriggerInCard(true)
+          if (actionFallback) {
+            await sleep(randomBetween(180, 350))
+            await this.safeHumanClickPoint(page, actionFallback.x, actionFallback.y)
+            await sleep(randomBetween(1150, 1850))
+            openedModal = await detectAndTagNewPostModal()
+          }
+        }
       }
 
       // Trường hợp 1: Bấm nút xem bình luận mở ra Post Detail Modal của Facebook
@@ -4534,7 +4718,27 @@ export class ScannerService {
         return await this.extractCommentsFromScope(page, modalSelector, post.postUrl, post.authorName)
       }
 
-      return await this.extractCommentsFromScope(page, cardSelector, post.postUrl, post.authorName)
+      let inlineComments = await this.extractCommentsFromScope(page, cardSelector, post.postUrl, post.authorName)
+
+      // Fallback cuối cùng: nếu bài CHẮC CHẮN có bình luận (commentCount > 0) nhưng bấm stats chưa mở được -> bấm nút "Bình luận" ở thanh hành động!
+      if (inlineComments.length === 0 && (post.commentCount ?? 0) > 0 && !page.isClosed()) {
+        const actionFallback = await findBestCommentTriggerInCard(true)
+        if (actionFallback) {
+          await sleep(randomBetween(200, 380))
+          await this.safeHumanClickPoint(page, actionFallback.x, actionFallback.y)
+          await sleep(randomBetween(1150, 1850))
+          openedModal = await detectAndTagNewPostModal()
+          if (openedModal && !(await isNonCommentDialog())) {
+            const modalSelector = '[data-agy-active-post-modal="1"]'
+            await this.switchCommentsToAll(page, 1, modalSelector)
+            await clickMoreCommentsInsideScope(modalSelector, 2)
+            return await this.extractCommentsFromScope(page, modalSelector, post.postUrl, post.authorName)
+          }
+          inlineComments = await this.extractCommentsFromScope(page, cardSelector, post.postUrl, post.authorName)
+        }
+      }
+
+      return inlineComments
     } catch {
       return []
     } finally {
@@ -4544,11 +4748,11 @@ export class ScannerService {
       await page.evaluate(() => {
         document.querySelectorAll('[data-agy-preexisting-dialog]').forEach((el) => el.removeAttribute('data-agy-preexisting-dialog'))
         document.querySelectorAll('[data-agy-active-post-modal]').forEach((el) => el.removeAttribute('data-agy-active-post-modal'))
-      }).catch(() => {})
+      }).catch(() => { })
 
       // Nếu Facebook điều hướng toàn trang khỏi feed nhóm -> quay lại ngay để tiếp tục luồng quét nhóm
       if (!page.isClosed() && page.url() !== urlBefore && /\/(?:posts|permalink)\/|multi_permalinks=/i.test(page.url())) {
-        await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => {})
+        await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => { })
         await sleep(randomBetween(900, 1450))
       }
     }
@@ -4581,7 +4785,7 @@ export class ScannerService {
         await this.safeHumanClickPoint(page, closePoint.x, closePoint.y)
         await sleep(randomBetween(380, 680))
       } else {
-        await page.keyboard.press('Escape').catch(() => {})
+        await page.keyboard.press('Escape').catch(() => { })
         await sleep(randomBetween(320, 580))
       }
 
@@ -4593,10 +4797,10 @@ export class ScannerService {
       }).catch(() => false)
 
       if (stillOpen) {
-        await page.keyboard.press('Escape').catch(() => {})
+        await page.keyboard.press('Escape').catch(() => { })
         await sleep(randomBetween(320, 550))
       }
-    } catch {}
+    } catch { }
   }
 
   /**
