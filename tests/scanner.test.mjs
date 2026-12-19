@@ -13,6 +13,7 @@ const {
   parsePostAgeDays,
   evaluateGroupFeedAgeStep,
   MAX_CONSECUTIVE_OLD_POSTS_STOP,
+  evaluatePostMatch,
   evaluateCandidateComment,
   isRecruiterCommentText,
   isAnonymousAuthorName,
@@ -465,6 +466,23 @@ test('parseCommentCountLabel & isViewCommentsButtonLabel identify comment trigge
     { text: '', aria: '', left: 168, top: 610, height: 32, hasIcon: true },
   ])
   assert.equal(row2026ZeroComments, null)
+
+  // Facebook 2026 4-icon / 5-icon row with right-side reaction badge & nested duplicate wrapper on Like/Comment
+  // Mirrors live screenshot: [👍 2] [💬 2] [↗️] ... [👍]
+  const row2026FourIconsWithNestedWrapper = pickInlineActionRowCommentBadgeIndex([
+    { text: '', aria: 'Thích', left: 24, top: 610, height: 32, hasIcon: true },
+    { text: '2', aria: 'Thích', left: 26, top: 610, height: 32, hasIcon: true }, // nested duplicate at same x
+    { text: '', aria: 'Bình luận', left: 96, top: 610, height: 32, hasIcon: true },
+    { text: '2', aria: 'Bình luận', left: 98, top: 610, height: 32, hasIcon: true }, // nested wrapper carrying count
+    { text: '', aria: 'Chia sẻ', left: 168, top: 610, height: 32, hasIcon: true },
+    { text: '', aria: 'Cảm xúc', left: 560, top: 610, height: 24, hasIcon: true }, // right-side blue thumb icon
+    { text: '', aria: 'Gửi', left: 224, top: 610, height: 32, hasIcon: true },
+  ])
+  assert.deepEqual(row2026FourIconsWithNestedWrapper, { index: 3, count: 2 })
+
+  // Label-before-count formats
+  assert.equal(parseCommentCountLabel('Bình luận 2'), 2)
+  assert.equal(parseCommentCountLabel('Comments (14)'), 14)
 })
 
 test('shouldInspectHrPostComments opens comments only on fresh HR posts that have comments and skips candidates/spam/old/zero-comment posts', () => {
@@ -800,4 +818,103 @@ test('own account identities, own recruitment post detection, and context-enrich
   })
   assert.match(ownCommentContent, /^\[Ứng viên bình luận bài nhà mình\]: "Cho em xin 1 slot ạ"/)
   assert.match(ownCommentContent, /📋 Ngữ cảnh bài gốc: "TUYỂN GẤP QISDA ĐV4 THƯỞNG 16\.55 TRIỆU"/)
+})
+
+test('short HR posts with phone/zalo/dotted phone stay eligible for comment inspection while true shop spam stays blocked', () => {
+  const scannerCfg = {
+    keywords: ['tìm việc', 'xin việc', 'cần việc'],
+    intentKeywords: [],
+    excludeKeywords: [],
+    autoFilterSpam: true,
+    maxPostLength: 30,
+    industryMode: 'RECRUITMENT',
+  }
+
+  // Exact live screenshot #2 HR post ("Linh Hoàng · 42 phút")
+  const linhHoangPost = 'cty mys tối nay cân 10 thời vụ in màu( k cần phỏng vấn ) nhắn e hỗ trợ ạ 0828931362'
+  const linhEval = evaluatePostMatch(linhHoangPost, scannerCfg, 'Linh Hoàng', 'Việc Làm Đồng Văn')
+  assert.equal(linhEval.matched, false)
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 0,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: linhEval.matched,
+      rejectReason: linhEval.rejectReason,
+      content: linhHoangPost,
+      industryMode: 'RECRUITMENT',
+      commentCount: 2,
+      hasCommentTrigger: true,
+      visibleCommentCount: 1,
+    }),
+    true,
+  )
+
+  // Short HR post with "lh 09..." and dotted phone "0828.931.362" MUST NOT be misclassified as shop spam
+  for (const hrText of [
+    'cty mys tối nay cần 10 thời vụ in màu ko cần pv lh 0828931362',
+    'Qisda ĐV4 thời vụ làm ngay đi làm luôn 0828.931.362',
+    'WNC Đồng Văn 3 nhận nam nữ chính thức zalo 0987.654.321',
+  ]) {
+    const res = evaluatePostMatch(hrText, scannerCfg, 'Ngọc Anh', 'Việc Làm Đồng Văn')
+    assert.equal(res.matched, false)
+    assert.equal(
+      shouldInspectHrPostComments({
+        scanCommentsEnabled: true,
+        isPreviouslyScanned: false,
+        ageDays: 0,
+        maxAgeDays: 3,
+        postMatchedAsCandidate: res.matched,
+        rejectReason: res.rejectReason,
+        content: hrText,
+        industryMode: 'RECRUITMENT',
+        commentCount: 3,
+        hasCommentTrigger: true,
+        visibleCommentCount: 0,
+      }),
+      true,
+      `HR post with phone must remain comment-inspectable: ${hrText}`,
+    )
+  }
+
+  // Real commercial shop post with hotline/freeship MUST STILL stay blocked from comment inspection
+  const shopPost = 'Thanh lý chăn ga gối đệm giá rẻ freeship toàn quốc hotline 0987654321'
+  const shopEval = evaluatePostMatch(shopPost, scannerCfg, 'Shop Chăn Ga', 'Việc Làm Đồng Văn')
+  assert.equal(shopEval.matched, false)
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 0,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: shopEval.matched,
+      rejectReason: shopEval.rejectReason,
+      content: shopPost,
+      industryMode: 'RECRUITMENT',
+      commentCount: 9,
+      hasCommentTrigger: true,
+      visibleCommentCount: 2,
+    }),
+    false,
+  )
+})
+
+test('evaluateCandidateComment matches short KCN shift-availability teencode questions like "lm 2 đêm dc k c"', () => {
+  for (const workerComment of [
+    'lm 2 đêm dc k c',
+    'làm 1 tuần đc ko ạ',
+    'tối nay đi làm luôn dc k b',
+    'mai đi lm đc ko ạ',
+    'cho e đi làm với ạ',
+    'pv mấy giờ vậy chị',
+    'nam 35 tuổi làm đc k',
+  ]) {
+    const res = evaluateCandidateComment(workerComment, 'Yen Do', [], 'RECRUITMENT')
+    assert.equal(res.matched, true, `Should match genuine KCN worker comment: ${workerComment}`)
+  }
+
+  // Rival recruiter comments remain strictly rejected
+  assert.equal(evaluateCandidateComment('Ib mình nhé 0867623893', 'Ngọc Lan', [], 'RECRUITMENT').matched, false)
+  assert.equal(evaluateCandidateComment('Còn phòng khép kín ko ạ', 'Minh Anh', [], 'RECRUITMENT').matched, false)
 })

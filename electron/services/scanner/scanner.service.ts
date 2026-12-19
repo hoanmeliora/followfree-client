@@ -27,6 +27,7 @@ interface RawPost {
   commentCount?: number
   hasCommentTrigger?: boolean
   hasCommentSortFilter?: boolean
+  debugControlHints?: string
 }
 
 const EN_MONTH_MAP: Record<string, number> = {
@@ -409,6 +410,15 @@ export const HARD_SELLER_PATTERNS = [
   /(?:0|\+84)[3|5|7|8|9]\d{1,2}[.-]\d{3}[.-]\d{3,4}/,
 ]
 
+/**
+ * Subset of HARD_SELLER_PATTERNS that unambiguously indicate commercial/shop product sales
+ * (excludes dotted phone numbers like 0828.931.362 because factory HR posts frequently format phone numbers with dots).
+ */
+const DOTTED_PHONE_SELLER_PATTERN = /(?:0|\+84)[3|5|7|8|9]\d{1,2}[.-]\d{3}[.-]\d{3,4}/
+const STRICT_SHOP_PRODUCT_PATTERNS = HARD_SELLER_PATTERNS.filter(
+  (p) => p.source !== DOTTED_PHONE_SELLER_PATTERN.source,
+)
+
 /** Các bài viết tin tức xã hội, tìm người thân/liệt sĩ, rơi đồ, tai nạn, từ thiện không liên quan đến tìm việc */
 export const COMMUNITY_NON_JOB_PATTERNS = [
   // Liệt sĩ, tâm linh, tìm mộ, hài cốt
@@ -789,13 +799,26 @@ export function evaluatePostMatch(
 
     // Bài bán hàng của shop:
     // Nếu ứng viên đang tìm việc để lại Zalo/SĐT để liên hệ, không chặn nhầm họ.
-    // Nhưng nếu có STK, link Shopee/Lazada, địa chỉ showroom/kho thì vẫn chặn bình thường.
+    // Nếu là bài tuyển dụng ngắn của HR kèm Hotline/Zalo/SĐT (nhưng KHÔNG có STK/Shopee/sản phẩm shop),
+    // gắn nhãn bài HR để vẫn được mở bình luận săn ứng viên bên dưới!
+    const hasStrictShopMarker =
+      SPAM_SELLER_PATTERNS.slice(1).some((p) => p.test(content)) ||
+      STRICT_SHOP_PRODUCT_PATTERNS.some((p) => p.test(normContent) || p.test(teencodeContent))
+    const hasRecruitmentSignal = RECRUITMENT_POST_SIGNAL_PATTERN.test(normContent)
+
     for (let i = 0; i < SPAM_SELLER_PATTERNS.length; i++) {
       const pattern = SPAM_SELLER_PATTERNS[i]
       if (i === 0 && isCandidateSeeking) {
         continue // Không chặn SĐT/Zalo của người tìm việc
       }
       if (pattern.test(content)) {
+        if (i === 0 && hasRecruitmentSignal && !hasStrictShopMarker) {
+          return {
+            matched: false,
+            matchedKeywords: [],
+            rejectReason: 'Phát hiện bài đăng tuyển dụng kèm SĐT/Zalo của HR',
+          }
+        }
         return {
           matched: false,
           matchedKeywords: [],
@@ -808,6 +831,17 @@ export function evaluatePostMatch(
     if (!isCandidateSeeking) {
       for (const pattern of HARD_SELLER_PATTERNS) {
         if (pattern.test(normContent) || pattern.test(teencodeContent)) {
+          if (
+            pattern.source === DOTTED_PHONE_SELLER_PATTERN.source &&
+            hasRecruitmentSignal &&
+            !hasStrictShopMarker
+          ) {
+            return {
+              matched: false,
+              matchedKeywords: [],
+              rejectReason: 'Phát hiện bài đăng tuyển dụng kèm SĐT của HR',
+            }
+          }
           return {
             matched: false,
             matchedKeywords: [],
@@ -1164,6 +1198,9 @@ export const CANDIDATE_COMMENT_PATTERNS = [
   /\b(?:chua\s*du\s*18|chưa\s*đủ\s*18|\b1[567]\s*(?:tuoi|t\b)|nam\s*(?:duoc|nhan)\s*(?:ko|k|khong|ạ)|nu\s*(?:duoc|nhan)\s*(?:ko|k|khong|ạ)|2k[56789]\s*(?:nhan|duoc)|cap\s*doi|ca\s*doi\s*(?:nhan|duoc))\b/i,
   // Câu hỏi thực tế của công nhân KCN về độ tuổi, điều kiện, công ty, ca làm, lương, KTX, xe đưa đón
   /\b(?:lay\s*tuoi\s*(?:bao\s*nhieu|bn|may|tu|den)|tuoi\s*(?:bao\s*nhieu|bn|tu\s*may)|(?:tu|den)\s*(?:bao\s*nhieu|bn|may)\s*tuoi|bao\s*nhieu\s*tuoi\s*(?:nhan|tuyen|lay|duoc|vay|the|a)?|\b[345]\d\s*(?:tuoi|t\b).*(?:nhan|duoc|lay|ko|k|khong)|sinh\s*nam\s*(?:19|20)?\d{2}.*(?:nhan|duoc|lay|ko|k|khong)|(?:co\s*)?(?:hinh\s*xam|xam\s*hinh|can\s*thi|mu\s*mau)\s*(?:co\s*)?(?:nhan|duoc|lam\s*duoc|ko|k|khong))\b/i,
+  // Câu hỏi ngắn/teencode thực tế về ca làm, số đêm/ngày làm, đi làm được không (VD: "lm 2 đêm dc k c", "làm 1 tuần đc ko ạ", "mai đi làm đc k")
+  /\b(?:(?:lm|lam)\s+(?:(?:\d+|vai|may|chuc|nua)\s*)?(?:dem|ngay|hom|ca|buoi|toi|sang|tuan|thang|hanh\s*chinh|xoay\s*ca|thoi\s*vu|chinh\s*thuc|part\s*time|full\s*time)|di\s*(?:lm|lam)\s*(?:luon|ngay|dc|duoc)?|(?:toi\s*nay|mai|ngay\s*mai|sang\s*mai)\s*(?:di\s*)?(?:lm|lam)).*?(?:duoc|dc|dk)\s*(?:khong|ko|k|kh|hok|hong)\b/i,
+  /\b(?:(?:co\s*)?nhan\s+(?:nguoi|nam|nu|thoi\s*vu|sinh\s*vien|hoc\s*sinh|cap\s*doi|ca\s*doi|2k\d|\d{2}\s*t)\s*(?:khong|ko|k|kh)|(?:nam|nu|1[567]\s*t|\d{2}\s*tuoi)\s*(?:lm|lam)?\s*(?:duoc|dc|dk)\s*(?:khong|ko|k|kh)|cho\s*e(?:m)?\s*(?:di\s*)?(?:lm|lam)\s*(?:voi|vs)|e(?:m)?\s*(?:dk|dang\s*ky)\s*(?:voi|vs|di\s*lam|nhu\s*nao)|(?:pv|phong\s*van)\s*(?:may\s*(?:gio|h)|o\s*dau|khi\s*nao))\b/i,
   /\b(?:cty\s*nao|cong\s*ty\s*nao|khu\s*nao\s*(?:vay|the|a)|dong\s*van\s*may|dv\s*may|lam\s*(?:dung\s*hay\s*ngoi|ngoi\s*hay\s*dung)|co\s*lam\s*ngoi|co\s*xe\s*dua\s*don|co\s*ktx|co\s*cho\s*o|luong\s*(?:sao|the\s*nao|bao\s*nhieu)|tu\s*van\s*(?:em|e|minh)|gui\s*(?:em|e|minh)\s*(?:tt|thong\s*tin))\b/i,
   /\b(?:xin\s*viec|xin\s*việc|tim\s*viec|tìm\s*việc|can\s*viec|cần\s*việc|xin\s*di\s*lam|xin\s*đi\s*làm|di\s*lam\s*ngay|đi\s*làm\s*ngay|nop\s*cv|nộp\s*cv|apply|muon\s*di\s*lam)\b/i,
   /\b(?:thoi\s*vu|thời\s*vụ|ca\s*ngay|ca\s*dem|ca\s*đêm|co\s*coc\s*ko|có\s*cọc\s*không|ho\s*tro\s*an\s*o|hỗ\s*trợ\s*ăn\s*ở|bao\s*an\s*o)\b/i,
@@ -1375,6 +1412,9 @@ export function shouldRescanHrPostComments(params: {
 const COMMENT_STATS_COUNT_PATTERN =
   /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:bình\s*luận|binh\s*luan|comments?)(?:\s*[·•,]?\s*\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|triệu)?\s*(?:lượt\s*)?(?:chia\s*sẻ|shares?))?$/i
 
+const COMMENT_PREFIX_COUNT_PATTERN =
+  /^(?:bình\s*luận|binh\s*luan|comments?)\s*(?:[:(·•-]\s*)?(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\)?$/i
+
 const COMMENT_VIEW_WITH_COUNT_PATTERN =
   /^(?:xem(?:\s+(?:thêm|them|tất\s*cả|tat\s*ca|các|cac))?|view(?:\s+(?:all|more))?)\s+(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:(?:more|previous|other|thêm|them|trước|truoc|khác|khac)\s+)?(?:bình\s*luận|binh\s*luan|comments?)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?(?:\s*(?:[·•(]?\s*\d+\s*(?:\/|trong\s*số|of)\s*\d+\)?|\(\d+\)))?$/i
 
@@ -1452,8 +1492,10 @@ export function pickStatsBarCommentCandidateIndex(params: {
 
 /**
  * Identifies Facebook 2026's unified compact icon action row (left-aligned:
- * `[👍 2]  [💬 3]  [↗️]`, with no literal "Thích / Bình luận / Chia sẻ" text).
- * Returns the middle `[💬 N]` button ONLY when it shows a positive comment count (N > 0).
+ * `[👍 2]  [💬 3]  [↗️]` or `[👍 2]  [💬 2]  [↗️] ... [👍]`, with no literal
+ * "Thích / Bình luận / Chia sẻ" text).
+ * Deduplicates nested/overlapping role="button" elements at the same (left, top)
+ * and returns the middle `[💬 N]` button ONLY when it shows a positive comment count (N > 0).
  */
 export function pickInlineActionRowCommentBadgeIndex(
   controls: readonly {
@@ -1467,7 +1509,7 @@ export function pickInlineActionRowCommentBadgeIndex(
 ): { index: number; count: number } | null {
   const iconButtons = controls
     .map((c, index) => ({ ...c, index }))
-    .filter((c) => c.hasIcon && c.height >= 18 && c.height <= 56)
+    .filter((c) => c.hasIcon && c.height >= 16 && c.height <= 56)
 
   // Group icon buttons that sit on the same horizontal row (|topA - topB| <= 14px)
   const rows: Array<typeof iconButtons> = []
@@ -1480,17 +1522,41 @@ export function pickInlineActionRowCommentBadgeIndex(
     }
   }
 
-  for (const row of rows) {
-    if (row.length < 3 || row.length > 4) continue
-    const sorted = [...row].sort((a, b) => a.left - b.left)
-    const gap01 = sorted[1].left - sorted[0].left
-    const gap12 = sorted[2].left - sorted[1].left
+  for (const rawRow of rows) {
+    // Deduplicate nested/overlapping button wrappers sharing the same horizontal position (|leftA - leftB| <= 18px)
+    const sortedRaw = [...rawRow].sort((a, b) => a.left - b.left)
+    const deduped: typeof sortedRaw = []
+    for (const item of sortedRaw) {
+      const prev = deduped[deduped.length - 1]
+      if (prev && Math.abs(item.left - prev.left) <= 18) {
+        const prevText = (prev.text || '').replace(/\s+/g, ' ').trim()
+        const curText = (item.text || '').replace(/\s+/g, ' ').trim()
+        const prevHasNum = COMPACT_COUNT_PATTERN.test(prevText)
+        const curHasNum = COMPACT_COUNT_PATTERN.test(curText)
+        const prevHasCmtAria = /(?:bình\s*luận|binh\s*luan|comments?)/i.test(prev.aria || '')
+        const curHasCmtAria = /(?:bình\s*luận|binh\s*luan|comments?)/i.test(item.aria || '')
+        if ((!prevHasNum && curHasNum) || (prevHasNum === curHasNum && !prevHasCmtAria && curHasCmtAria)) {
+          deduped[deduped.length - 1] = item
+        }
+        continue
+      }
+      deduped.push(item)
+    }
+
+    if (deduped.length < 3 || deduped.length > 6) continue
+    const gap01 = deduped[1].left - deduped[0].left
+    const gap12 = deduped[2].left - deduped[1].left
     if (gap01 <= 0 || gap12 <= 0 || gap01 > 220 || gap12 > 220) continue
 
-    const middle = sorted[1]
+    const middle = deduped[1]
     const cleanText = (middle.text || '').replace(/\s+/g, ' ').trim()
     const cleanAria = (middle.aria || '').replace(/\s+/g, ' ').trim()
     if (NON_COMMENT_STATS_ARIA.test(cleanText) || NON_COMMENT_STATS_ARIA.test(cleanAria)) continue
+
+    const directCount = parseCommentCountLabel(cleanText) || parseCommentCountLabel(cleanAria)
+    if (directCount > 0) {
+      return { index: middle.index, count: directCount }
+    }
 
     const numMatch = cleanText.match(COMPACT_COUNT_PATTERN)
     if (!numMatch) continue
@@ -1531,6 +1597,11 @@ export function parseCommentCountLabel(label?: string): number {
   const statsMatch = clean.match(COMMENT_STATS_COUNT_PATTERN)
   if (statsMatch) {
     return parseScaledCount(statsMatch[1], statsMatch[2])
+  }
+
+  const prefixMatch = clean.match(COMMENT_PREFIX_COUNT_PATTERN)
+  if (prefixMatch) {
+    return parseScaledCount(prefixMatch[1], prefixMatch[2])
   }
 
   const viewMatch = clean.match(COMMENT_VIEW_WITH_COUNT_PATTERN)
@@ -1607,7 +1678,7 @@ export function isHrRecruitmentPostCandidateForComments(params: {
   if (isRoomRentalPost(normContent, teencodeContent) || isTransportServicePost(normContent, teencodeContent)) {
     return false
   }
-  if (HARD_SELLER_PATTERNS.some((p) => p.test(normContent) || p.test(teencodeContent))) {
+  if (STRICT_SHOP_PRODUCT_PATTERNS.some((p) => p.test(normContent) || p.test(teencodeContent))) {
     return false
   }
 
@@ -2737,7 +2808,7 @@ export class ScannerService {
         for (const el of dirEls) {
           const t = (el.innerText || el.textContent || '').trim()
           if (!t || t === authorName) continue
-          if (/^(?:thích|phản hồi|chia sẻ|like|reply|share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần))/i.test(t)) continue
+          if (/^(?:thích|phản hồi|trả lời|chia sẻ|like|reply|share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần))/i.test(t)) continue
           content = t
           break
         }
@@ -2949,6 +3020,9 @@ export class ScannerService {
     const skippedOldOrSpamPostIds = new Set<string>()
     const previouslyScannedInSessionIds = new Set<string>()
     const MAX_HR_COMMENT_EXPANSIONS_PER_ROUND = 3
+    const MAX_DIAGNOSTIC_LOGS_PER_GROUP = 5
+    let diagnosticLoggedCount = 0
+    let loggedMissingUrlHint = false
     const ownIdentities = buildOwnAccountIdentities([
       ...this.store.getAccounts(),
       ...this.store.getAiAccounts(),
@@ -2998,6 +3072,15 @@ export class ScannerService {
 
       const posts = await this.extractPosts(page)
       this.log(`[Debug] Lượt này bóc được ${posts.length} bài trên màn hình, tổng đã gom: ${collected.size + posts.length}`)
+      if (posts.length === 0 && !loggedMissingUrlHint) {
+        const domCardCount = await page
+          .evaluate(() => document.querySelectorAll('div[role="article"], div[aria-posinset]').length)
+          .catch(() => 0)
+        if (domCardCount > 0) {
+          loggedMissingUrlHint = true
+          this.log(`⚠️ [Debug DOM] Thấy ${domCardCount} thẻ bài trên màn hình nhưng chưa lộ link bài viết (postUrl) -> tiếp tục cuộn/hover...`)
+        }
+      }
 
       let hrCommentExpansionsThisRound = 0
 
@@ -3394,6 +3477,15 @@ export class ScannerService {
             } else if (evalResult.rejectReason) {
               const cmtDiag = `${post.commentCount ?? 0} cmt${post.hasCommentTrigger ? '/có nút' : ''}${post.postTimeText ? ` · ${post.postTimeText}` : ''}`
               this.log(`🛡️ [Né bài] "${post.authorName}" (${cmtDiag}): ${evalResult.rejectReason}`)
+              if (
+                diagnosticLoggedCount < MAX_DIAGNOSTIC_LOGS_PER_GROUP &&
+                (post.commentCount ?? 0) === 0 &&
+                !post.hasCommentTrigger &&
+                post.debugControlHints
+              ) {
+                diagnosticLoggedCount++
+                this.log(`🔍 [Debug nút bài] "${post.authorName}": ${post.debugControlHints}`)
+              }
             }
           }
         }
@@ -3897,29 +3989,78 @@ export class ScannerService {
 
   /**
    * Facebook lazy-populates permalink hrefs on timestamp anchors ("1 phút", "2 giờ", ...)
-   * only after pointer hover/focus. Smoothly move cursor over visible lazy timestamps in viewport.
+   * only after pointer hover/focus. Inspects each visible post card that still lacks a real
+   * permalink URL and smoothly moves the cursor over its header timestamp anchor (using
+   * visible `innerText` rather than obfuscated `textContent`, with header-position fallback).
    */
   private async revealLazyPostLinks(page: Page): Promise<void> {
     if (page.isClosed()) return
     try {
       const hoverPoints = await page.evaluate((): Array<{ x: number; y: number }> => {
-        const anchors = Array.from(
-          document.querySelectorAll(
-            'div[role="article"] a[href="#"], div[aria-posinset] a[href="#"], div[role="article"] a[role="link"][tabindex="0"], div[aria-posinset] a[role="link"][tabindex="0"]',
-          ),
-        ) as HTMLAnchorElement[]
+        const isCommentArticleEl = (el: Element): boolean => {
+          const aria = (el.getAttribute('aria-label') || '').toLowerCase()
+          if (/bình\s*luận|binh\s*luan|comment|phản\s*hồi|phan\s*hoi|reply/i.test(aria)) return true
+          if (el.closest('ul, ol, form')) return true
+          return false
+        }
+        const postPermalinkRe = /\/(?:posts|permalink)\/[a-zA-Z0-9]+|multi_permalinks=|story_fbid=|[?&]set=gm\./i
+        const timestampRe =
+          /(?:vừa xong|just now|hôm qua|yesterday|\b\d+\s*(?:phút|giờ|ngày|tuần|tháng|thg\.?|năm|mins?|hrs?|days?|weeks?|months?|years?|m|h|d|w|y)\b|\d{1,2}\s+(?:tháng|thg\.?)\s+\d{1,2}|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}|\d{1,2}\/\d{1,2})/i
+
+        const cards = Array.from(document.querySelectorAll('div[role="article"], div[aria-posinset]')) as HTMLElement[]
         const pts: Array<{ x: number; y: number }> = []
-        for (const a of anchors) {
+
+        for (const card of cards) {
           if (pts.length >= 8) break
-          const href = a.getAttribute('href') || ''
-          if (/\/(?:posts|permalink)\/[a-zA-Z0-9]+/i.test(href)) continue
-          const text = ((a.textContent || '') + ' ' + (a.getAttribute('aria-label') || '')).trim()
-          const isTimestamp = /(?:vừa xong|just now|hôm qua|yesterday|\b\d+\s*(?:phút|giờ|ngày|tuần|tháng|thg\.?|năm|mins?|hrs?|days?|weeks?|months?|years?|m|h|d|w|y)\b|\d{1,2}\s+(?:tháng|thg\.?)\s+\d{1,2}|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}|\d{1,2}\/\d{1,2})/i.test(text)
-          if (!isTimestamp) continue
-          const r = a.getBoundingClientRect()
-          if (r.width < 4 || r.height < 4) continue
-          if (r.top < 15 || r.bottom > window.innerHeight - 15) continue
-          pts.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 })
+          if (isCommentArticleEl(card)) continue
+          if (card.parentElement?.closest('div[role="article"]')) continue
+          if (card.getAttribute('role') !== 'article') {
+            const innerArticles = Array.from(card.querySelectorAll('div[role="article"]'))
+            if (innerArticles.some((a) => !isCommentArticleEl(a))) continue
+          }
+
+          const cardRect = card.getBoundingClientRect()
+          if (cardRect.bottom < 15 || cardRect.top > window.innerHeight - 15) continue
+
+          const anchors = Array.from(card.querySelectorAll('a')) as HTMLAnchorElement[]
+          if (anchors.some((a) => postPermalinkRe.test(a.href || a.getAttribute('href') || ''))) {
+            continue
+          }
+
+          let chosen: HTMLAnchorElement | null = null
+          let headerFallback: HTMLAnchorElement | null = null
+
+          for (const a of anchors) {
+            if (a.closest('ul, ol, form')) continue
+            const nestedArticle = a.closest('div[role="article"]')
+            if (nestedArticle && nestedArticle !== card) continue
+            const r = a.getBoundingClientRect()
+            if (r.width < 8 || r.height < 8 || r.height > 44) continue
+            if (r.top < 15 || r.bottom > window.innerHeight - 15) continue
+
+            const visibleText = ((a.innerText || '') + ' ' + (a.getAttribute('aria-label') || '') + ' ' + (a.getAttribute('title') || '')).trim()
+            if (timestampRe.test(visibleText)) {
+              chosen = a
+              break
+            }
+
+            // Fallback: Facebook 2026 may obfuscate timestamp text with hidden spans;
+            // pick the compact non-profile anchor in the top 150px header of the post card.
+            if (!headerFallback && r.top - cardRect.top <= 150 && r.width <= 200) {
+              const rawHref = a.getAttribute('href') || a.href || ''
+              const isProfileLink = /\/user\/|profile\.php/i.test(rawHref) || Boolean(a.closest('h2, h3, h4, strong'))
+              const isAvatarOrMedia = Boolean(a.querySelector('svg, img, image'))
+              if (!isProfileLink && !isAvatarOrMedia) {
+                headerFallback = a
+              }
+            }
+          }
+
+          const target = chosen || headerFallback
+          if (target) {
+            const r = target.getBoundingClientRect()
+            pts.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 })
+          }
         }
         return pts
       }).catch(() => [] as Array<{ x: number; y: number }>)
@@ -3927,7 +4068,7 @@ export class ScannerService {
       for (const pt of hoverPoints) {
         if (page.isClosed()) break
         await humanMoveTo(page, pt.x, pt.y)
-        await sleep(randomBetween(90, 210))
+        await sleep(randomBetween(130, 240))
       }
     } catch { }
   }
@@ -4250,6 +4391,8 @@ export class ScannerService {
 
         const statsCountRe =
           /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:bình\s*luận|binh\s*luan|comments?)(?:\s*[·•,]?\s*\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|triệu)?\s*(?:lượt\s*)?(?:chia\s*sẻ|shares?))?$/i
+        const statsCountPrefixRe =
+          /^(?:bình\s*luận|binh\s*luan|comments?)\s*(?:[:(·•-]\s*)?(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\)?$/i
         const viewCountRe =
           /^(?:xem(?:\s+(?:thêm|them|tất\s*cả|tat\s*ca|các|cac))?|view(?:\s+(?:all|more))?)\s+(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:(?:more|previous|other|thêm|them|trước|truoc|khác|khac)\s+)?(?:bình\s*luận|binh\s*luan|comments?)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?(?:\s*(?:[·•(]?\s*\d+\s*(?:\/|trong\s*số|of)\s*\d+\)?|\(\d+\)))?$/i
         const inlineExpandRe =
@@ -4267,9 +4410,44 @@ export class ScannerService {
         const parseDomCommentCount = (label: string): number => {
           const clean = label.replace(/\s+/g, ' ').trim()
           if (!clean || clean.length > 80) return 0
-          const m = clean.match(statsCountRe) || clean.match(viewCountRe)
+          const m = clean.match(statsCountRe) || clean.match(statsCountPrefixRe) || clean.match(viewCountRe)
           if (!m) return 0
           return parseScaledDomNum(m[1], m[2])
+        }
+
+        const hasIconVisual = (el: HTMLElement): boolean =>
+          el.getAttribute('data-visualcompletion') === 'css-img' ||
+          Boolean(el.querySelector('i, svg, img, [data-visualcompletion="css-img"]'))
+
+        const readSiblingOrCompactCount = (el: HTMLElement): number => {
+          const ownTxt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+          const ownMatch = ownTxt.match(compactCountRe)
+          if (ownMatch) return parseScaledDomNum(ownMatch[1], ownMatch[2])
+
+          const rect = el.getBoundingClientRect()
+          for (const sib of [el.nextElementSibling, el.previousElementSibling] as Array<HTMLElement | null>) {
+            if (!sib) continue
+            const sr = sib.getBoundingClientRect()
+            if (sr.width <= 0 || sr.height <= 0 || Math.abs(sr.top - rect.top) > 14) continue
+            const horizGap = Math.max(sr.left - rect.right, rect.left - sr.right)
+            if (horizGap > 28) continue
+            const st = (sib.innerText || sib.textContent || '').replace(/\s+/g, ' ').trim()
+            const sm = st.match(compactCountRe)
+            if (sm) return parseScaledDomNum(sm[1], sm[2])
+          }
+
+          const parent = el.parentElement
+          if (parent && parent !== postCard) {
+            const pr = parent.getBoundingClientRect()
+            if (pr.width > 0 && pr.width <= 150 && pr.height > 0 && pr.height <= 56) {
+              const pt = (parent.innerText || parent.textContent || '').replace(/\s+/g, ' ').trim()
+              const pm = pt.match(compactCountRe)
+              if (pm) return parseScaledDomNum(pm[1], pm[2])
+              const pc = parseDomCommentCount(pt)
+              if (pc > 0) return pc
+            }
+          }
+          return 0
         }
 
         const collectNestedAria = (el: HTMLElement): string => {
@@ -4299,6 +4477,7 @@ export class ScannerService {
         let hasCommentSortFilter = false
         let actionBarTop: number | null = null
         const rightStatsCandidates: Array<{ left: number; count: number; explicitComment: boolean }> = []
+        const debugHints: string[] = []
         const cardRect = postCard.getBoundingClientRect()
 
         const interactiveControls = Array.from(
@@ -4311,6 +4490,17 @@ export class ScannerService {
           const txt = (ctrl.innerText || ctrl.textContent || '').replace(/\s+/g, ' ').trim()
           const aria = collectNestedAria(ctrl)
           const r = ctrl.getBoundingClientRect()
+          if (
+            debugHints.length < 6 &&
+            r.width >= 10 &&
+            r.height >= 12 &&
+            r.height <= 64 &&
+            !ctrl.closest('form') &&
+            (txt || aria)
+          ) {
+            const label = `${txt ? `"${txt.slice(0, 22)}"` : ''}${aria ? `[${aria.slice(0, 24)}]` : ''}`
+            if (label && !debugHints.includes(label)) debugHints.push(label)
+          }
           if (actionBarTop === null && actionCommentBtnRe.test(txt) && r.height >= 20 && r.height <= 60) {
             actionBarTop = r.top
           }
@@ -4318,10 +4508,9 @@ export class ScannerService {
             hasCommentSortFilter = true
           }
           let detectedCount = Math.max(parseDomCommentCount(txt), parseDomCommentCount(aria))
-          // Hỗ trợ layout Facebook Comet mới: số trần + icon bình luận có aria-label chứa "bình luận"/"comment"
-          if (detectedCount === 0 && compactCountRe.test(txt) && /(?:bình\s*luận|binh\s*luan|comments?)/i.test(aria) && !nonCommentStatsAriaRe.test(aria)) {
-            const cm = txt.match(compactCountRe)
-            if (cm) detectedCount = parseScaledDomNum(cm[1], cm[2])
+          // Hỗ trợ layout Facebook Comet 2025-2026: số trần nằm trong hoặc ngay cạnh icon bình luận có aria-label "bình luận"/"comment"
+          if (detectedCount === 0 && /(?:bình\s*luận|binh\s*luan|comments?)/i.test(aria) && !nonCommentStatsAriaRe.test(aria)) {
+            detectedCount = readSiblingOrCompactCount(ctrl)
           }
           if (detectedCount > commentCount) {
             commentCount = detectedCount
@@ -4348,11 +4537,9 @@ export class ScannerService {
             const txt = (ctrl.innerText || ctrl.textContent || '').replace(/\s+/g, ' ').trim()
             const aria = collectNestedAria(ctrl)
             if (nonCommentStatsAriaRe.test(txt) || nonCommentStatsAriaRe.test(aria)) continue
-            const cm = txt.match(compactCountRe)
-            if (!cm) continue
-            const countVal = parseScaledDomNum(cm[1], cm[2])
+            const countVal = readSiblingOrCompactCount(ctrl)
             if (countVal <= 0) continue
-            const hasIcon = Boolean(ctrl.querySelector('i, svg, img'))
+            const hasIcon = hasIconVisual(ctrl)
             const explicitComment = /(?:bình\s*luận|binh\s*luan|comments?)/i.test(aria)
             if (!hasIcon && !explicitComment) continue
             rightStatsCandidates.push({ left: r.left, count: countVal, explicitComment })
@@ -4367,22 +4554,25 @@ export class ScannerService {
           }
         }
 
-        // Tầng 4: Giao diện Facebook 2026 gộp thành 1 hàng 3 nút icon bên trái: [👍 2] [💬 3] [↗️]
+        // Tầng 4: Giao diện Facebook 2026 gộp thành 1 hàng nút icon bên trái: [👍 2] [💬 3] [↗️] (... [👍])
         if (commentCount === 0) {
-          const iconRowItems: Array<{ text: string; aria: string; left: number; top: number; height: number }> = []
+          const iconRowItems: Array<{ el: HTMLElement; text: string; aria: string; left: number; top: number; height: number; siblingCount: number }> = []
           for (const ctrl of interactiveControls) {
             if (cometMsg && cometMsg.contains(ctrl)) continue
+            if (ctrl.closest('form')) continue
             const nestedArticle = ctrl.closest('div[role="article"]')
             if (nestedArticle && nestedArticle !== postCard) continue
             const r = ctrl.getBoundingClientRect()
-            if (r.width < 12 || r.height < 18 || r.height > 56) continue
-            if (!ctrl.querySelector('i, svg, img')) continue
+            if (r.width < 12 || r.height < 16 || r.height > 56) continue
+            if (!hasIconVisual(ctrl)) continue
             iconRowItems.push({
+              el: ctrl,
               text: (ctrl.innerText || ctrl.textContent || '').replace(/\s+/g, ' ').trim(),
               aria: collectNestedAria(ctrl),
               left: r.left,
               top: r.top,
               height: r.height,
+              siblingCount: readSiblingOrCompactCount(ctrl),
             })
           }
           const rows: Array<typeof iconRowItems> = []
@@ -4391,17 +4581,30 @@ export class ScannerService {
             if (foundRow) foundRow.push(item)
             else rows.push([item])
           }
-          for (const row of rows) {
-            if (row.length < 3 || row.length > 4) continue
-            const sorted = [...row].sort((a, b) => a.left - b.left)
-            const gap01 = sorted[1].left - sorted[0].left
-            const gap12 = sorted[2].left - sorted[1].left
+          for (const rawRow of rows) {
+            const sortedRaw = [...rawRow].sort((a, b) => a.left - b.left)
+            const deduped: typeof sortedRaw = []
+            for (const item of sortedRaw) {
+              const prev = deduped[deduped.length - 1]
+              if (prev && Math.abs(item.left - prev.left) <= 18) {
+                const prevHasNum = prev.siblingCount > 0
+                const curHasNum = item.siblingCount > 0
+                const prevHasCmtAria = /(?:bình\s*luận|binh\s*luan|comments?)/i.test(prev.aria)
+                const curHasCmtAria = /(?:bình\s*luận|binh\s*luan|comments?)/i.test(item.aria)
+                if ((!prevHasNum && curHasNum) || (prevHasNum === curHasNum && !prevHasCmtAria && curHasCmtAria)) {
+                  deduped[deduped.length - 1] = item
+                }
+                continue
+              }
+              deduped.push(item)
+            }
+            if (deduped.length < 3 || deduped.length > 6) continue
+            const gap01 = deduped[1].left - deduped[0].left
+            const gap12 = deduped[2].left - deduped[1].left
             if (gap01 <= 0 || gap12 <= 0 || gap01 > 220 || gap12 > 220) continue
-            const mid = sorted[1]
+            const mid = deduped[1]
             if (nonCommentStatsAriaRe.test(mid.text) || nonCommentStatsAriaRe.test(mid.aria)) continue
-            const cm = mid.text.match(compactCountRe)
-            if (!cm) continue
-            const countVal = parseScaledDomNum(cm[1], cm[2])
+            const countVal = Math.max(parseDomCommentCount(mid.text), parseDomCommentCount(mid.aria), mid.siblingCount)
             if (countVal > 0) {
               commentCount = countVal
               hasCommentTrigger = true
@@ -4439,6 +4642,7 @@ export class ScannerService {
         const cNodes = Array.from(postCard.querySelectorAll('ul > li, div[role="article"], div[aria-label*="bình luận" i], div[aria-label*="comment" i]')) as HTMLElement[]
         for (const cNode of cNodes) {
           if (cNode === postCard) continue
+          if (cNode.closest('form')) continue
           if (cNode.querySelector('div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="story_message"]')) continue
           const cText = (cNode.innerText || '').trim()
           if (cText.length < 1 || cText.length > 500) continue
@@ -4471,12 +4675,12 @@ export class ScannerService {
           for (const el of dirCandidates) {
             const t = (el.innerText || el.textContent || '').trim()
             if (!t || t === cAuthor) continue
-            if (/^(?:thích|phản hồi|chia sẻ|like|reply|share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần))/i.test(t)) continue
+            if (/^(?:thích|phản hồi|trả lời|chia sẻ|like|reply|share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần))/i.test(t)) continue
             commentText = t
             break
           }
           if (!commentText) {
-            commentText = cText.replace(cAuthor, '').replace(/\n\s*(?:Thích|Phản hồi|Chia sẻ|Like|Reply|Share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần)).*$/is, '').trim()
+            commentText = cText.replace(cAuthor, '').replace(/\n\s*(?:Thích|Phản hồi|Trả lời|Chia sẻ|Like|Reply|Share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần)).*$/is, '').trim()
           }
           if (!commentText) commentText = cText
 
@@ -4505,6 +4709,7 @@ export class ScannerService {
           commentCount: commentCount > 0 ? commentCount : undefined,
           hasCommentTrigger: hasCommentTrigger || undefined,
           hasCommentSortFilter: hasCommentSortFilter || undefined,
+          debugControlHints: debugHints.length > 0 ? debugHints.join(' | ').slice(0, 140) : undefined,
         })
       })
 
@@ -4536,6 +4741,8 @@ export class ScannerService {
 
           const statsCountRe =
             /^(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:bình\s*luận|binh\s*luan|comments?)(?:\s*[·•,]?\s*\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|triệu)?\s*(?:lượt\s*)?(?:chia\s*sẻ|shares?))?$/i
+          const statsCountPrefixRe =
+            /^(?:bình\s*luận|binh\s*luan|comments?)\s*(?:[:(·•-]\s*)?(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\)?$/i
           const viewCountRe =
             /^(?:xem(?:\s+(?:thêm|them|tất\s*cả|tat\s*ca|các|cac))?|view(?:\s+(?:all|more))?)\s+(\d+(?:[.,]\d+)?)\s*(k|m|nghìn|nghin|triệu|trieu|tr)?\s*(?:(?:more|previous|other|thêm|them|trước|truoc|khác|khac)\s+)?(?:bình\s*luận|binh\s*luan|comments?)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?(?:\s*(?:[·•(]?\s*\d+\s*(?:\/|trong\s*số|of)\s*\d+\)?|\(\d+\)))?$/i
           const inlineExpandRe =
@@ -4544,6 +4751,34 @@ export class ScannerService {
           const nonCommentStatsAriaRe =
             /(?:chia\s*sẻ|chia\s*se|shares?|lượt\s*xem|luot\s*xem|views?|thích|thich|likes?|cảm\s*xúc|cam\s*xuc|reactions?)/i
           const actionCommentBtnRe = /^(?:bình\s*luận|binh\s*luan|comment)$/i
+
+          const hasIconVisual = (el: HTMLElement): boolean =>
+            el.getAttribute('data-visualcompletion') === 'css-img' ||
+            Boolean(el.querySelector('i, svg, img, [data-visualcompletion="css-img"]'))
+
+          const hasSiblingOrOwnCompactCount = (el: HTMLElement): boolean => {
+            const ownTxt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+            if (compactCountRe.test(ownTxt) || statsCountRe.test(ownTxt) || statsCountPrefixRe.test(ownTxt)) return true
+            const rect = el.getBoundingClientRect()
+            for (const sib of [el.nextElementSibling, el.previousElementSibling] as Array<HTMLElement | null>) {
+              if (!sib) continue
+              const sr = sib.getBoundingClientRect()
+              if (sr.width <= 0 || sr.height <= 0 || Math.abs(sr.top - rect.top) > 14) continue
+              const horizGap = Math.max(sr.left - rect.right, rect.left - sr.right)
+              if (horizGap > 28) continue
+              const st = (sib.innerText || sib.textContent || '').replace(/\s+/g, ' ').trim()
+              if (compactCountRe.test(st)) return true
+            }
+            const parent = el.parentElement
+            if (parent && parent !== card) {
+              const pr = parent.getBoundingClientRect()
+              if (pr.width > 0 && pr.width <= 150 && pr.height > 0 && pr.height <= 56) {
+                const pt = (parent.innerText || parent.textContent || '').replace(/\s+/g, ' ').trim()
+                if (compactCountRe.test(pt) || statsCountRe.test(pt) || statsCountPrefixRe.test(pt)) return true
+              }
+            }
+            return false
+          }
 
           const collectNestedAria = (el: HTMLElement): string => {
             const parts: string[] = []
@@ -4575,6 +4810,7 @@ export class ScannerService {
 
           for (const el of controls) {
             if (cometMsg && cometMsg.contains(el)) continue
+            if (el.closest('form')) continue
             const nestedArticle = el.closest('div[role="article"]')
             if (nestedArticle && nestedArticle !== card) continue
             const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
@@ -4590,13 +4826,19 @@ export class ScannerService {
             }
 
             const isCompactIconComment =
-              compactCountRe.test(txt) &&
               /(?:bình\s*luận|binh\s*luan|comments?)/i.test(aria) &&
-              !nonCommentStatsAriaRe.test(aria)
+              !nonCommentStatsAriaRe.test(aria) &&
+              hasSiblingOrOwnCompactCount(el)
 
             if (inlineExpandRe.test(txt) || inlineExpandRe.test(aria) || viewCountRe.test(txt) || viewCountRe.test(aria)) {
               if (!inlineBtn) inlineBtn = el
-            } else if (statsCountRe.test(txt) || statsCountRe.test(aria) || isCompactIconComment) {
+            } else if (
+              statsCountRe.test(txt) ||
+              statsCountRe.test(aria) ||
+              statsCountPrefixRe.test(txt) ||
+              statsCountPrefixRe.test(aria) ||
+              isCompactIconComment
+            ) {
               if (!statsBtn) statsBtn = el
             }
           }
@@ -4607,6 +4849,7 @@ export class ScannerService {
             const rightCandidates: Array<{ el: HTMLElement; left: number }> = []
             for (const el of controls) {
               if (cometMsg && cometMsg.contains(el)) continue
+              if (el.closest('form')) continue
               const nestedArticle = el.closest('div[role="article"]')
               if (nestedArticle && nestedArticle !== card) continue
               const r = el.getBoundingClientRect()
@@ -4616,8 +4859,8 @@ export class ScannerService {
               const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
               const aria = collectNestedAria(el)
               if (nonCommentStatsAriaRe.test(txt) || nonCommentStatsAriaRe.test(aria)) continue
-              if (!compactCountRe.test(txt)) continue
-              if (!el.querySelector('i, svg, img')) continue
+              if (!hasSiblingOrOwnCompactCount(el)) continue
+              if (!hasIconVisual(el)) continue
               rightCandidates.push({ el, left: r.left })
             }
             if (rightCandidates.length > 0) {
@@ -4626,22 +4869,24 @@ export class ScannerService {
             }
           }
 
-          // Tầng 4: Giao diện Facebook 2026 gộp 1 hàng 3 nút icon [👍 2] [💬 3] [↗️] bên trái
+          // Tầng 4: Giao diện Facebook 2026 gộp 1 hàng nút icon [👍 2] [💬 3] [↗️] (... [👍]) bên trái
           if (!inlineBtn && !statsBtn) {
-            const iconRowItems: Array<{ el: HTMLElement; text: string; aria: string; left: number; top: number }> = []
+            const iconRowItems: Array<{ el: HTMLElement; text: string; aria: string; left: number; top: number; hasCount: boolean }> = []
             for (const el of controls) {
               if (cometMsg && cometMsg.contains(el)) continue
+              if (el.closest('form')) continue
               const nestedArticle = el.closest('div[role="article"]')
               if (nestedArticle && nestedArticle !== card) continue
               const r = el.getBoundingClientRect()
-              if (r.width < 12 || r.height < 18 || r.height > 56) continue
-              if (!el.querySelector('i, svg, img')) continue
+              if (r.width < 12 || r.height < 16 || r.height > 56) continue
+              if (!hasIconVisual(el)) continue
               iconRowItems.push({
                 el,
                 text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(),
                 aria: collectNestedAria(el),
                 left: r.left,
                 top: r.top,
+                hasCount: hasSiblingOrOwnCompactCount(el),
               })
             }
             const rows: Array<typeof iconRowItems> = []
@@ -4650,16 +4895,29 @@ export class ScannerService {
               if (foundRow) foundRow.push(item)
               else rows.push([item])
             }
-            for (const row of rows) {
-              if (row.length < 3 || row.length > 4) continue
-              const sorted = [...row].sort((a, b) => a.left - b.left)
-              const gap01 = sorted[1].left - sorted[0].left
-              const gap12 = sorted[2].left - sorted[1].left
+            for (const rawRow of rows) {
+              const sortedRaw = [...rawRow].sort((a, b) => a.left - b.left)
+              const deduped: typeof sortedRaw = []
+              for (const item of sortedRaw) {
+                const prev = deduped[deduped.length - 1]
+                if (prev && Math.abs(item.left - prev.left) <= 18) {
+                  const prevHasCmtAria = /(?:bình\s*luận|binh\s*luan|comments?)/i.test(prev.aria)
+                  const curHasCmtAria = /(?:bình\s*luận|binh\s*luan|comments?)/i.test(item.aria)
+                  if ((!prev.hasCount && item.hasCount) || (prev.hasCount === item.hasCount && !prevHasCmtAria && curHasCmtAria)) {
+                    deduped[deduped.length - 1] = item
+                  }
+                  continue
+                }
+                deduped.push(item)
+              }
+              if (deduped.length < 3 || deduped.length > 6) continue
+              const gap01 = deduped[1].left - deduped[0].left
+              const gap12 = deduped[2].left - deduped[1].left
               if (gap01 <= 0 || gap12 <= 0 || gap01 > 220 || gap12 > 220) continue
-              const mid = sorted[1]
+              const mid = deduped[1]
               if (nonCommentStatsAriaRe.test(mid.text) || nonCommentStatsAriaRe.test(mid.aria)) continue
               if (!actionCommentBtn) actionCommentBtn = mid.el
-              if (!allowActionFallback && compactCountRe.test(mid.text)) {
+              if (!allowActionFallback && mid.hasCount) {
                 statsBtn = mid.el
                 break
               }
@@ -4767,12 +5025,15 @@ export class ScannerService {
           if (!scope) return null
           const inlineExpandRe =
             /^(?:xem\s+(?:(?:thêm|them|tất\s*cả|tat\s*ca|các|cac)\s+)?(?:\d+(?:[.,]\d+)?\s*(?:k|m|nghìn|nghin|triệu|trieu|tr)?\s*)?(?:(?:thêm|them|trước|truoc|khác|khac)\s+)?(?:bình\s*luận|binh\s*luan)(?:\s+(?:trước|truoc|khác|khac|nữa|nua))?|view\s+(?:(?:all|more|previous|other)\s+)?(?:\d+(?:[.,]\d+)?\s*[km]?\s+)?(?:(?:more|previous|other)\s+)?comments?)(?:\s*(?:[·•(]?\s*\d+\s*(?:\/|trong\s*số|of)\s*\d+\)?|\(\d+\)))?$/i
-          const buttons = Array.from(scope.querySelectorAll('div[role="button"], span[role="button"], button')) as HTMLElement[]
+          const buttons = Array.from(
+            scope.querySelectorAll('div[role="button"], span[role="button"], button, div[tabindex="0"], span'),
+          ) as HTMLElement[]
           for (const btn of buttons) {
+            if (btn.closest('form')) continue
             const txt = (btn.innerText || btn.textContent || '').replace(/\s+/g, ' ').trim()
-            if (!inlineExpandRe.test(txt)) continue
+            if (!txt || txt.length > 80 || !inlineExpandRe.test(txt)) continue
             const r = btn.getBoundingClientRect()
-            if (r.width < 12 || r.height < 10 || r.height > 64) continue
+            if (r.width < 12 || r.height < 10 || r.height > 56) continue
             document.querySelectorAll('[data-agy-cmt-more]').forEach((el) => el.removeAttribute('data-agy-cmt-more'))
             btn.setAttribute('data-agy-cmt-more', '1')
             if (r.top < 70 || r.bottom > window.innerHeight - 50) {
@@ -4997,6 +5258,7 @@ export class ScannerService {
 
         for (const node of nodes) {
           if (node === scope) continue
+          if (node.closest('form')) continue
           // Bỏ qua khối chứa nội dung bài viết chính (tránh nhầm thân bài HR là bình luận)
           if (node.querySelector('div[data-ad-preview="message"], div[data-ad-comet-preview="message"], div[data-ad-rendering-role="story_message"]')) {
             continue
@@ -5047,7 +5309,7 @@ export class ScannerService {
           for (const el of dirCandidates) {
             const t = (el.innerText || el.textContent || '').trim()
             if (!t || t === authorName) continue
-            if (/^(?:thích|phản hồi|chia sẻ|like|reply|share|tác giả|author|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần))/i.test(t)) {
+            if (/^(?:thích|phản hồi|trả lời|chia sẻ|like|reply|share|tác giả|author|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần))/i.test(t)) {
               continue
             }
             commentText = t
@@ -5056,7 +5318,7 @@ export class ScannerService {
           if (!commentText) {
             commentText = rawText
               .replace(authorName, '')
-              .replace(/\n\s*(?:Thích|Phản hồi|Chia sẻ|Like|Reply|Share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần)).*$/is, '')
+              .replace(/\n\s*(?:Thích|Phản hồi|Trả lời|Chia sẻ|Like|Reply|Share|\d+\s*(?:giờ|ngày|phút|h|d|m|w|tuần)).*$/is, '')
               .trim()
           }
           if (!commentText) commentText = rawText
