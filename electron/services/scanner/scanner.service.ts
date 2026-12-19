@@ -3904,7 +3904,9 @@ export class ScannerService {
     try {
       const hoverPoints = await page.evaluate((): Array<{ x: number; y: number }> => {
         const anchors = Array.from(
-          document.querySelectorAll('div[role="article"] a[href="#"], div[aria-posinset] a[href="#"], div[role="article"] a[role="link"][tabindex="0"]'),
+          document.querySelectorAll(
+            'div[role="article"] a[href="#"], div[aria-posinset] a[href="#"], div[role="article"] a[role="link"][tabindex="0"], div[aria-posinset] a[role="link"][tabindex="0"]',
+          ),
         ) as HTMLAnchorElement[]
         const pts: Array<{ x: number; y: number }> = []
         for (const a of anchors) {
@@ -4410,10 +4412,13 @@ export class ScannerService {
 
         if (commentCount === 0 || !hasCommentTrigger) {
           // Fallback: một số layout đặt "Xem thêm bình luận" hoặc "5 bình luận" trong <span>/<div> không có role="button"
+          // (lưu ý: nút "Xem thêm bình luận" thường nằm trong <ul> / container bình luận nên KHÔNG loại trừ closest('ul'))
           const statSpans = Array.from(postCard.querySelectorAll('span, div[tabindex="0"]')) as HTMLElement[]
           for (const sp of statSpans) {
             if (cometMsg && cometMsg.contains(sp)) continue
-            if (isInsideCommentArea(sp)) continue
+            if (sp.closest('form')) continue
+            const nestedArticle = sp.closest('div[role="article"]')
+            if (nestedArticle && nestedArticle !== postCard) continue
             const txt = (sp.innerText || sp.textContent || '').replace(/\s+/g, ' ').trim()
             if (!txt || txt.length > 80) continue
             const detected = parseDomCommentCount(txt)
@@ -4665,7 +4670,7 @@ export class ScannerService {
             const statSpans = Array.from(card.querySelectorAll('span, div[tabindex="0"]')) as HTMLElement[]
             for (const sp of statSpans) {
               if (cometMsg && cometMsg.contains(sp)) continue
-              if (sp.closest('ul, ol, form')) continue
+              if (sp.closest('form')) continue
               const nestedArticle = sp.closest('div[role="article"]')
               if (nestedArticle && nestedArticle !== card) continue
               const txt = (sp.innerText || sp.textContent || '').replace(/\s+/g, ' ').trim()
