@@ -33,6 +33,8 @@ const {
   extractFacebookPostId,
   isExactPostUrl,
   extractPostUrlFromCandidatePayload,
+  parseGroupMemberCount,
+  MIN_GROUP_MEMBERS,
 } = require('../dist-electron/services/scanner/scanner.service.js')
 const { isSameLead } = require('../dist-electron/services/store.service.js')
 
@@ -1047,4 +1049,15 @@ test('evaluateCandidateComment uses teencode and short-word boundary matching fo
   assert.equal(evaluateCandidateComment('bai nay vibe tot qua', 'Minh Anh', ['ib'], 'RECRUITMENT').matched, false)
   assert.equal(evaluateCandidateComment('giá 10.000đ', 'Minh Anh', ['.'], 'RECRUITMENT').matched, false)
   assert.equal(evaluateCandidateComment('.', 'Minh Anh', ['.'], 'RECRUITMENT').matched, true)
+})
+
+test('parseGroupMemberCount parses Vietnamese/English member counts accurately for 10k filter', () => {
+  assert.equal(MIN_GROUP_MEMBERS, 10000)
+  assert.equal(parseGroupMemberCount('4,2K thành viên'), 4200)
+  assert.equal(parseGroupMemberCount('4.500 thành viên'), 4500)
+  assert.equal(parseGroupMemberCount('9.9K members'), 9900)
+  assert.equal(parseGroupMemberCount('10K thành viên'), 10000)
+  assert.equal(parseGroupMemberCount('12.5K members'), 12500)
+  assert.equal(parseGroupMemberCount('1,2 triệu thành viên'), 1200000)
+  assert.equal(parseGroupMemberCount('Nhóm Công khai'), null)
 })

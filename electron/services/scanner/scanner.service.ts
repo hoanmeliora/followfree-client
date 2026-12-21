@@ -190,6 +190,33 @@ export function evaluateGroupFeedAgeStep(params: {
   }
 }
 
+export const MIN_GROUP_MEMBERS = 10_000
+
+/**
+ * Parses a Facebook group member count label (e.g. "4,2K thành viên", "12.5K members",
+ * "1,2 triệu thành viên", "4.500 thành viên") into an integer, or null if not matched.
+ */
+export function parseGroupMemberCount(text?: string | null): number | null {
+  if (!text) return null
+  const match = text.match(/([\d.,]+)\s*(k|m|n|triệu|trieu|tr|nghin|nghìn)?\+?\s*(?:members|thành\s*viên|thanh\s*vien)/i)
+  if (!match) return null
+
+  const rawNum = match[1]
+  const unit = (match[2] || '').toLowerCase()
+  let num: number
+  if (unit) {
+    // With a unit (e.g. "4,2K", "12.5K"), comma/dot is a decimal separator
+    num = parseFloat(rawNum.replace(',', '.'))
+    if (unit === 'k' || unit === 'n' || unit === 'nghin' || unit === 'nghìn') num *= 1_000
+    else if (unit === 'm' || unit === 'trieu' || unit === 'triệu' || unit === 'tr') num *= 1_000_000
+  } else {
+    // Without a unit (e.g. "4.500 thành viên" or "12,345 members"), dot/comma is thousands separator
+    num = parseInt(rawNum.replace(/[.,]/g, ''), 10)
+  }
+
+  return Number.isFinite(num) ? Math.round(num) : null
+}
+
 const MIN_INTERVAL_MINUTES = 1
 const MAX_GROUPS = 50
 const MIN_GROUPS_PER_ACCOUNT_TURN = 3
@@ -3096,6 +3123,25 @@ export class ScannerService {
         this.log(`⏭️ Bỏ qua nhóm ${groupUrl}: tài khoản chưa tham gia hoặc yêu cầu vẫn đang chờ duyệt.`)
         return { postsRead: 0, newLeads: [], skippedNotJoined: true }
       }
+    }
+
+    // Lọc nhóm dưới 10.000 thành viên (chỉ bỏ qua khi đọc được rõ số thành viên < 10.000)
+    const memberCountText = await page.evaluate(() => {
+      const header = document.querySelector('div[role="main"]') || document.body
+      const candidates = Array.from(header.querySelectorAll('a, span, div')).slice(0, 120)
+      for (const el of candidates) {
+        const txt = ((el as HTMLElement).innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+        if (txt.length > 0 && txt.length <= 50 && /(?:members|thành\s*viên)/i.test(txt) && /\d/.test(txt)) {
+          return txt
+        }
+      }
+      return ''
+    }).catch(() => '')
+
+    const memberCount = parseGroupMemberCount(memberCountText)
+    if (memberCount !== null && memberCount < MIN_GROUP_MEMBERS) {
+      this.log(`⏭️ Bỏ qua nhóm ${groupUrl}: chỉ có ${memberCount.toLocaleString()} thành viên (< ${MIN_GROUP_MEMBERS.toLocaleString()}).`)
+      return { postsRead: 0, newLeads: [] }
     }
 
     // Kích hoạt bộ cảm biến phát hiện người dùng chạm/thao tác màn hình để tạm dừng 30s
