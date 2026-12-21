@@ -1349,14 +1349,9 @@ export function evaluateCandidateComment(
       }
     }
 
-    // 5. Kiểm tra từ khóa riêng người dùng nhập
+    // 5. Kiểm tra từ khóa riêng người dùng nhập (dùng chung chuẩn hoá dấu, teencode và ranh giới từ ngắn như quét bài viết)
     if (customKeywords && customKeywords.length > 0) {
-      for (const kw of customKeywords) {
-        const nkw = normalizeText(kw.trim())
-        if (nkw && (norm.includes(nkw) || teencode.includes(nkw))) {
-          matchedKeywords.push(kw.trim())
-        }
-      }
+      matchedKeywords.push(...findMatchedKeywords(content, customKeywords))
     }
 
     // 6. Kiểm tra số điện thoại / Zalo để lại
@@ -1406,14 +1401,9 @@ export function evaluateCandidateComment(
     }
   }
 
-  // 5. Kiểm tra từ khóa bình luận người dùng cài đặt riêng (nếu có)
+  // 5. Kiểm tra từ khóa bình luận người dùng cài đặt riêng (dùng chung chuẩn hoá dấu, teencode và ranh giới từ ngắn như quét bài viết)
   if (customKeywords && customKeywords.length > 0) {
-    for (const kw of customKeywords) {
-      const nkw = normalizeText(kw.trim())
-      if (nkw && (norm.includes(nkw) || teencode.includes(nkw))) {
-        matchedKeywords.push(kw.trim())
-      }
-    }
+    matchedKeywords.push(...findMatchedKeywords(content, customKeywords))
   }
 
   // 6. Chỉ ghi nhận SĐT/Zalo khi bình luận ĐÃ có ngữ cảnh ứng viên tìm việc rõ ràng (tránh bắt nhầm HR thả SĐT mời ib)
@@ -1751,13 +1741,28 @@ const SPA_COMPETITOR_REJECT_MARKERS = [
   'dài hơn',
 ] as const
 
+const HR_EXCLUDE_ALLOW_COMMENTS_PATTERN =
+  /^(?:tuyen\s*dung|tuyen\s*gap|thu\s*nhap|muc\s*luong|luong\s*co\s*ban|lcb|phu\s*cap|quyen\s*loi|yeu\s*cau\s*ho\s*so|yeu\s*cau\s*cong\s*viec|yeu\s*cau\s*ung\s*vien|mo\s*ta\s*cong\s*viec|nop\s*ho\s*so|ung\s*tuyen|pvtt|phong\s*van|tang\s*ca|thoi\s*vu|chinh\s*thuc|cong\s*nhan|lao\s*dong|viec\s*lam|kcn)$/i
+
+function isAllowedHrExcludeRejectReason(rejectReason?: string): boolean {
+  if (!rejectReason) return false
+  const m = rejectReason.match(/từ khóa loại trừ:\s*"([^"]+)"/i)
+  if (!m) return false
+  return HR_EXCLUDE_ALLOW_COMMENTS_PATTERN.test(normalizeText(m[1]))
+}
+
 export function isHrRecruitmentPostCandidateForComments(params: {
   content: string
   rejectReason?: string
   industryMode?: 'RECRUITMENT' | 'SPA_BEAUTY'
 }): boolean {
   const lowerReason = (params.rejectReason || '').toLowerCase()
-  if (lowerReason.includes('từ khóa loại trừ')) return false
+  const isExcludeReject = lowerReason.includes('từ khóa loại trừ')
+  const allowHrExcludeComments =
+    isExcludeReject &&
+    params.industryMode !== 'SPA_BEAUTY' &&
+    isAllowedHrExcludeRejectReason(params.rejectReason)
+  if (isExcludeReject && !allowHrExcludeComments) return false
   if (isSellerOrSpamRejectReason(params.rejectReason)) return false
 
   const rawContent = params.content || ''
@@ -1772,6 +1777,10 @@ export function isHrRecruitmentPostCandidateForComments(params: {
 
   if (params.industryMode === 'SPA_BEAUTY') {
     return SPA_COMPETITOR_REJECT_MARKERS.some((marker) => lowerReason.includes(marker))
+  }
+
+  if (allowHrExcludeComments) {
+    return true
   }
 
   if (HR_REJECT_REASON_MARKERS.some((marker) => lowerReason.includes(marker))) {
@@ -3107,7 +3116,6 @@ export class ScannerService {
     const matchedPostIds = new Set<string>()
     const skippedOldOrSpamPostIds = new Set<string>()
     const previouslyScannedInSessionIds = new Set<string>()
-    const MAX_HR_COMMENT_EXPANSIONS_PER_ROUND = 3
     const MAX_DIAGNOSTIC_LOGS_PER_GROUP = 5
     let diagnosticLoggedCount = 0
     let loggedMissingUrlHint = false
@@ -3194,8 +3202,6 @@ export class ScannerService {
         }
       }
 
-      let hrCommentExpansionsThisRound = 0
-
       const harvestCandidateCommentsForHrPost = async (
         post: RawPost,
         cleanUrl: string,
@@ -3232,21 +3238,19 @@ export class ScannerService {
           (expectedCount > 0 && visibleCount < expectedCount),
         )
 
-        const underRoundQuota = isOwnPost || hrCommentExpansionsThisRound < MAX_HR_COMMENT_EXPANSIONS_PER_ROUND
         if (
           needsClickExpansion &&
           !inspectedCommentPostKeys.has(cleanUrl) &&
-          underRoundQuota &&
           this.isRunning() &&
           !page.isClosed()
         ) {
           inspectedCommentPostKeys.add(cleanUrl)
-          if (!isOwnPost) hrCommentExpansionsThisRound++
           const countHint = post.commentCount && post.commentCount > 0 ? ` (${post.commentCount} bình luận)` : ''
           const postTag = isOwnPost ? 'Bài nhà mình có bình luận' : 'Bài HR có bình luận'
           this.log(`💬 [${postTag}] "${post.authorName}"${countHint} -> bấm xem bình luận tìm ứng viên...`)
 
           const expandedComments = await this.inspectCommentsForHrPost(page, post)
+          await sleep(randomBetween(450, 850))
           for (const expanded of expandedComments) {
             if (
               !mergedRawComments.some(

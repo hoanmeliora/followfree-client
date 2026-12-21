@@ -983,3 +983,68 @@ test('extractPostUrlFromCandidatePayload and set=pcb links recover exact post UR
     null,
   )
 })
+
+test('shouldInspectHrPostComments still opens comments for HR posts rejected by HR excludeKeywords', () => {
+  for (const kw of ['tuyển dụng', 'tuyển gấp', 'thu nhập', 'mức lương', 'yêu cầu hồ sơ', 'lcb', 'phụ cấp', 'quyền lợi']) {
+    assert.equal(
+      shouldInspectHrPostComments({
+        scanCommentsEnabled: true,
+        isPreviouslyScanned: false,
+        ageDays: 0,
+        maxAgeDays: 3,
+        postMatchedAsCandidate: false,
+        rejectReason: `Trúng từ khóa loại trừ: "${kw}"`,
+        content: 'Công ty KCN Đồng Văn cần công nhân nam nữ đi làm ngay',
+        industryMode: 'RECRUITMENT',
+        commentCount: 5,
+        hasCommentTrigger: true,
+        visibleCommentCount: 0,
+      }),
+      true,
+      `Should still open comments when rejected by HR keyword: ${kw}`,
+    )
+  }
+
+  // Must still block room rental, transport, shop posts even if rejected by an HR keyword
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 0,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Trúng từ khóa loại trừ: "tuyển dụng"',
+      content: 'Cho thuê phòng trọ khép kín gần KCN, điện 4k nước 25k',
+      industryMode: 'RECRUITMENT',
+      commentCount: 5,
+      hasCommentTrigger: true,
+      visibleCommentCount: 0,
+    }),
+    false,
+  )
+
+  // Non-HR exclude keyword stays blocked
+  assert.equal(
+    shouldInspectHrPostComments({
+      scanCommentsEnabled: true,
+      isPreviouslyScanned: false,
+      ageDays: 0,
+      maxAgeDays: 3,
+      postMatchedAsCandidate: false,
+      rejectReason: 'Trúng từ khóa loại trừ: "xả kho"',
+      content: 'Xả kho quần áo tuyển cộng tác viên bán hàng',
+      industryMode: 'RECRUITMENT',
+      commentCount: 5,
+      hasCommentTrigger: true,
+      visibleCommentCount: 0,
+    }),
+    false,
+  )
+})
+
+test('evaluateCandidateComment uses teencode and short-word boundary matching for customKeywords', () => {
+  assert.equal(evaluateCandidateComment('e dang tim vc ca toi a', 'Minh Anh', ['tìm việc'], 'RECRUITMENT').matched, true)
+  assert.equal(evaluateCandidateComment('bai nay vibe tot qua', 'Minh Anh', ['ib'], 'RECRUITMENT').matched, false)
+  assert.equal(evaluateCandidateComment('giá 10.000đ', 'Minh Anh', ['.'], 'RECRUITMENT').matched, false)
+  assert.equal(evaluateCandidateComment('.', 'Minh Anh', ['.'], 'RECRUITMENT').matched, true)
+})
